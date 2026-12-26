@@ -320,7 +320,7 @@ struct StyleThumbnailStrip: View {
                             LinearGradient(
                                 colors: item.isMonochrome
                                     ? [.white, .gray]
-                                    : [Color.sunset, Color(red: 0.85, green: 0.25, blue: 0.15)],
+                                    : [ColorColor.sunset, Color(red: 0.85, green: 0.25, blue: 0.15)],
                                 startPoint: .topLeading, endPoint: .bottomTrailing)
                         }
                     }
@@ -328,18 +328,18 @@ struct StyleThumbnailStrip: View {
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(selected ? Color.sunset : .white.opacity(0.25),
+                            .strokeBorder(selected ? ColorColor.sunset : .white.opacity(0.25),
                                           lineWidth: selected ? 2.5 : 1))
                     if selected {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 17, weight: .bold))
-                            .foregroundStyle(.black, .sunset)
+                            .foregroundStyle(.black, Color.sunset)
                             .offset(x: 5, y: -5)
                     }
                 }
                 Text(item.name)
                     .font(.caption2.weight(selected ? .bold : .regular))
-                    .foregroundStyle(selected ? .sunset : .white.opacity(0.65))
+                    .foregroundStyle(selected ? Color.sunset : .white.opacity(0.65))
                     .lineLimit(1).minimumScaleFactor(0.75)
                     .frame(width: 68, height: 14)
             }
@@ -447,7 +447,7 @@ struct PalettePadView: View {
                         ForEach(0..<21, id: \.self) { i in
                             Capsule()
                                 .fill(Double(i) * 5 <= adj.paletteIntensity
-                                      ? Color.sunset : Color.white.opacity(0.3))
+                                      ? ColorColor.sunset : Color.white.opacity(0.3))
                                 .frame(width: 2.5, height: i % 5 == 0 ? 16 : 11)
                             if i < 20 { Spacer() }
                         }
@@ -573,7 +573,7 @@ struct NativeEditTabBar: View {
                         Image(systemName: "arrowtriangle.down.fill")
                             .font(.system(size: 7))
                             .frame(height: 8)
-                            .foregroundStyle(.sunset)
+                            .foregroundStyle(Color.sunset)
                             .opacity(selection == tab ? 1 : 0)
                         Image(systemName: tab.icon)
                             .font(.system(size: 20, weight: .medium))
@@ -898,7 +898,7 @@ struct ContentView: View {
             VStack {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.sunset)
+                        .foregroundStyle(Color.sunset)
                     Text(message).font(.footnote).foregroundStyle(.white)
                     Button {
                         camera.errorMessage = nil
@@ -1038,12 +1038,12 @@ struct ContentView: View {
                 }
                 Text(pages[guidePage].0 == "ƒ" ? "ƒ" : "")
                     .font(.system(size: 44, weight: .medium, design: .serif)).italic()
-                    .foregroundStyle(.sunset)
+                    .foregroundStyle(Color.sunset)
                     .frame(height: pages[guidePage].0 == "ƒ" ? 54 : 0)
                 if pages[guidePage].0 != "ƒ" {
                     Image(systemName: pages[guidePage].0)
                         .font(.system(size: 44, weight: .light))
-                        .foregroundStyle(.sunset)
+                        .foregroundStyle(Color.sunset)
                         .frame(height: 54)
                 }
                 Text(pages[guidePage].1).font(.title3.bold()).foregroundStyle(.white)
@@ -1053,7 +1053,7 @@ struct ContentView: View {
                     .frame(minHeight: 66)
                 HStack(spacing: 6) {
                     ForEach(0..<pages.count, id: \.self) { i in
-                        Circle().fill(i == guidePage ? Color.sunset : .white.opacity(0.3))
+                        Circle().fill(i == guidePage ? ColorColor.sunset : .white.opacity(0.3))
                             .frame(width: 7, height: 7)
                     }
                 }
@@ -1065,7 +1065,7 @@ struct ContentView: View {
                     Text(guidePage < pages.count - 1 ? "下一步" : "开始拍摄")
                         .font(.headline).foregroundStyle(.black)
                         .frame(maxWidth: .infinity).padding(.vertical, 13)
-                        .background(Color.sunset, in: Capsule())
+                        .background(ColorColor.sunset, in: Capsule())
                 }
             }
             .padding(24)
@@ -1167,7 +1167,7 @@ struct ContentView: View {
                     .font(.system(size: 9, weight: .semibold))
                     .lineLimit(1)
             }
-            .foregroundStyle(enabled && level != .off ? .sunset : .gray)
+            .foregroundStyle(enabled && level != .off ? Color.sunset : .gray)
             .frame(width: 46, height: 48)
             .contentShape(Rectangle())
         }
@@ -1182,7 +1182,7 @@ struct ContentView: View {
             Haptics.impact(.light)
         } label: {
             Image(systemName: camera.torchOn ? "bolt.fill" : "bolt.slash.fill")
-                .foregroundStyle(camera.torchOn ? .sunset : .gray)
+                .foregroundStyle(camera.torchOn ? Color.sunset : .gray)
                 .frame(width: 44, height: 48)
                 .contentShape(Rectangle())
         }
@@ -1252,7 +1252,7 @@ struct ContentView: View {
                     Spacer()
                     Text(String(format: "ƒ/%.1f", adj.aperture))
                         .font(.subheadline.bold().monospacedDigit())
-                        .foregroundStyle(.sunset)
+                        .foregroundStyle(Color.sunset)
                     Button {
                         withAnimation(glassSpring) { showAperturePanel = false }
                     } label: {
@@ -1270,7 +1270,7 @@ struct ContentView: View {
                         get: { log2(adj.aperture) },
                         set: { adj.aperture = pow(2, $0) }),
                            in: log2(1.4)...4)
-                        .tint(.sunset)
+                        .tint(Color.sunset)
                     Text("ƒ/16").font(.caption2).foregroundStyle(.white.opacity(0.6))
                 }
                 Text("f 值越小边缘虚化越强，ƒ/8 以上全清晰")
@@ -1309,7 +1309,7 @@ struct ContentView: View {
         } label: {
             ZStack(alignment: .bottomTrailing) {
                 Image(systemName: camera.flashMode == .off ? "bolt.slash.fill" : "bolt.fill")
-                    .foregroundStyle(camera.flashMode == .off ? .gray : .sunset)
+                    .foregroundStyle(camera.flashMode == .off ? .gray : Color.sunset)
                 if camera.flashMode == .auto {
                     Text("A").font(.system(size: 9, weight: .bold))
                         .foregroundStyle(.black)
@@ -1332,7 +1332,7 @@ struct ContentView: View {
                       : "Live Photo 关，防抖随之关闭")
         } label: {
             Image(systemName: camera.livePhotoEnabled ? "livephoto" : "livephoto.slash")
-                .foregroundStyle(camera.livePhotoEnabled ? .sunset : .gray)
+                .foregroundStyle(camera.livePhotoEnabled ? Color.sunset : .gray)
                 .frame(width: 44, height: 48)
                 .contentShape(Rectangle())
         }
@@ -1374,7 +1374,7 @@ struct ContentView: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.75))
             }
-            .foregroundStyle(camera.rawEnabled ? .sunset : .white)
+            .foregroundStyle(camera.rawEnabled ? Color.sunset : .white)
             .frame(width: 56, height: 44)
             .liquidGlass(cornerRadius: 999, interactive: true)
             .glassMorphID(showFormatPanel ? nil : "formatPanel", in: glassNamespace)
@@ -1397,7 +1397,7 @@ struct ContentView: View {
                         .font(.system(size: 24, weight: .bold))
                 }
             }
-            .foregroundStyle(camera.hdrEnabled ? .sunset : .gray)
+            .foregroundStyle(camera.hdrEnabled ? Color.sunset : .gray)
             .frame(width: 46, height: 48)
             .contentShape(Rectangle())
         }
@@ -1429,7 +1429,7 @@ struct ContentView: View {
                 camera.setRawEnabled(false)
                 showToast("普通格式（只存胶片成片）")
             }
-            segmentButton("RAW", selected: camera.rawEnabled, tint: .sunset) {
+            segmentButton("RAW", selected: camera.rawEnabled, tint: Color.sunset) {
                 camera.setRawEnabled(true)
                 showToast(camera.rawEnabled
                           ? "RAW（存胶片成片 + RAW 原片两张）" : "当前不支持 RAW")
@@ -1474,7 +1474,7 @@ struct ContentView: View {
 
     /// 玻璃胶囊内的分段选项：选中黄色实色（原生选择态），未选中透明
     private func segmentButton(_ title: String, selected: Bool,
-                               tint: Color = .sunset,
+                               tint: Color = Color.sunset,
                                action: @escaping () -> Void) -> some View {
         Button {
             Haptics.impact(.light)
@@ -1520,7 +1520,7 @@ struct ContentView: View {
             }
             if let focusPoint {
                 RoundedRectangle(cornerRadius: 6)
-                    .stroke(Color.sunset, lineWidth: 1.5)
+                    .stroke(ColorColor.sunset, lineWidth: 1.5)
                     .frame(width: 72, height: 72)
                     .position(focusPoint)
                     .allowsHitTesting(false)
@@ -1609,11 +1609,11 @@ struct ContentView: View {
             Spacer()
             VStack(spacing: 10) {
                 Image(systemName: "sun.max.fill")
-                    .font(.caption).foregroundStyle(.sunset)
+                    .font(.caption).foregroundStyle(Color.sunset)
                 Slider(value: Binding(
                     get: { Double(camera.exposureBias) },
                     set: { camera.setExposureBias(Float($0)) }), in: -2...2)
-                    .tint(.sunset)
+                    .tint(Color.sunset)
                     .frame(width: 150)
                     .rotationEffect(.degrees(-90))
                     .frame(width: 44, height: 150)
@@ -1640,7 +1640,7 @@ struct ContentView: View {
                 } label: {
                     Text(stop == 0.5 ? ".5" : stop == 1 ? "1×" : "\(Int(stop))")
                         .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(selected ? .sunset : .white)
+                        .foregroundStyle(selected ? Color.sunset : .white)
                         .frame(width: 42, height: 42)
                         .background(selected ? Color.white.opacity(0.18) : Color.clear,
                                     in: Circle())
@@ -1683,7 +1683,7 @@ struct ContentView: View {
                     .font(.system(size: 20, weight: .medium, design: .serif))
                     .italic()
                     .foregroundStyle(showAperturePanel || adj.aperture < 7.9
-                                     ? .sunset : .white)
+                                     ? Color.sunset : .white)
                     .frame(width: 64, height: 64)
                     .liquidGlass(cornerRadius: 999, interactive: true)
             }
@@ -1753,7 +1753,7 @@ struct ContentView: View {
                         }
                     }
                     .foregroundStyle(showControlPanel || adj.texture != .standard
-                                     ? .sunset : .white)
+                                     ? Color.sunset : .white)
                     .frame(width: 64, height: 64)
                     .liquidGlass(cornerRadius: 999, interactive: true)
                     .glassMorphID(showControlPanel ? nil : "controlPanel",
@@ -1799,7 +1799,7 @@ struct ContentView: View {
                         Text(mode.rawValue)
                             .font(.subheadline.bold())
                             .foregroundStyle(captureMode == mode
-                                             ? .sunset : .white.opacity(0.85))
+                                             ? Color.sunset : .white.opacity(0.85))
                             .padding(.horizontal, 20).padding(.vertical, 10)
                             .background(captureMode == mode
                                         ? Color.white.opacity(0.16) : Color.clear,
@@ -1966,7 +1966,7 @@ struct ContentView: View {
             } label: {
                 Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
                     .padding(.horizontal, 18).padding(.vertical, 8)
-                    .background(Color.sunset, in: Capsule())
+                    .background(ColorColor.sunset, in: Capsule())
             }
         }
     }
@@ -1974,7 +1974,7 @@ struct ContentView: View {
     @ViewBuilder private var filmDrawerContent: some View {
         if adj.originalMode {
             Text("原片开启中：相机模拟不生效，关原片后恢复")
-                .font(.subheadline).foregroundStyle(.sunset)
+                .font(.subheadline).foregroundStyle(Color.sunset)
                 .padding(.vertical, 24)
         } else if drawerShowsPalette {
             // 自定义二维调色板，取景实时预览
@@ -1993,7 +1993,7 @@ struct ContentView: View {
             HStack(spacing: 12) {
                 Text("模拟强度").font(.subheadline).foregroundStyle(.white)
                     .frame(width: 76, alignment: .leading)
-                Slider(value: $adj.strength, in: 0...0.8).tint(.sunset)
+                Slider(value: $adj.strength, in: 0...0.8).tint(Color.sunset)
                 Text("\(Int((adj.strength / 0.8 * 100).rounded()))")
                     .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.75))
                     .frame(width: 36, alignment: .trailing)
@@ -2097,7 +2097,7 @@ struct ContentView: View {
             // 原片单独开关（不与胶片/质感连体）
             HStack(spacing: 6) {
                 Text("原片").font(.subheadline.bold())
-                    .foregroundStyle(adj.originalMode ? .sunset : .white.opacity(0.85))
+                    .foregroundStyle(adj.originalMode ? Color.sunset : .white.opacity(0.85))
                 Toggle("", isOn: Binding(
                     get: { adj.originalMode },
                     set: { on in
@@ -2107,7 +2107,7 @@ struct ContentView: View {
                                      : "原片关：相机模拟生效")
                     }))
                     .labelsHidden()
-                    .tint(.sunset)
+                    .tint(Color.sunset)
                     .scaleEffect(0.82)
                     .frame(width: 44)
             }
@@ -2151,7 +2151,7 @@ struct ContentView: View {
             Text("模拟强度").font(.subheadline).foregroundStyle(.white)
                 .lineLimit(1)
                 .frame(width: 76, alignment: .leading)
-            Slider(value: $adj.strength, in: 0...0.8).tint(.sunset)
+            Slider(value: $adj.strength, in: 0...0.8).tint(Color.sunset)
             Text("\(Int((adj.strength / 0.8 * 100).rounded()))")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.white.opacity(0.75))
@@ -2167,7 +2167,7 @@ struct ContentView: View {
             Toggle(isOn: $adj.sharpeningEnabled) {
                 Text("锐化").font(.subheadline).foregroundStyle(.white)
             }
-            .tint(.sunset)
+            .tint(Color.sunset)
             HStack {
                 Text("像素").font(.subheadline).foregroundStyle(.white)
                 Spacer()
@@ -2192,13 +2192,13 @@ struct ContentView: View {
                 set: { camera.hdrEnabled = $0 })) {
                 Text("HDR").font(.subheadline).foregroundStyle(.white)
             }
-            .tint(.sunset)
+            .tint(Color.sunset)
             Toggle(isOn: Binding(
                 get: { camera.livePhotoEnabled },
                 set: { camera.setLivePhotoEnabled($0) })) {
                 Text("Live Photo").font(.subheadline).foregroundStyle(.white)
             }
-            .tint(.sunset)
+            .tint(Color.sunset)
         }
     }
 
@@ -2211,7 +2211,7 @@ struct ContentView: View {
             if adj.originalMode {
                 originalPanel
                 Text("原片开启中：下方相机风格不生效，关原片后恢复")
-                    .font(.caption).foregroundStyle(.sunset)
+                    .font(.caption).foregroundStyle(Color.sunset)
             }
             colorConfigSection
             qualitySection
@@ -2226,7 +2226,7 @@ struct ContentView: View {
             HStack(spacing: 14) {
                 Image(systemName: "camera.fill")
                     .font(.system(size: 30, weight: .medium))
-                    .foregroundStyle(.sunset)
+                    .foregroundStyle(Color.sunset)
                     .frame(width: 64, height: 64)
                     .liquidGlass(cornerRadius: 20)
                 VStack(alignment: .leading, spacing: 6) {
@@ -2263,7 +2263,7 @@ struct ContentView: View {
                             ZStack(alignment: .bottomTrailing) {
                                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                                     .fill(LinearGradient(
-                                        colors: [.sunset,
+                                        colors: [Color.sunset,
                                                  Color(red: 0.85, green: 0.25, blue: 0.15)],
                                         startPoint: .topLeading, endPoint: .bottomTrailing))
                                     .frame(height: 64)
@@ -2273,7 +2273,7 @@ struct ContentView: View {
                                     .padding(10)
                                 if selected {
                                     Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(.black, Color.sunset)
+                                        .foregroundStyle(.black, ColorColor.sunset)
                                         .offset(x: 6, y: 6)
                                 }
                             }
@@ -2317,11 +2317,11 @@ struct ContentView: View {
                 })) {
                 Text("颗粒感").font(.subheadline).foregroundStyle(.white)
             }
-            .tint(.sunset)
+            .tint(Color.sunset)
             if adj.grainEnabled {
                 HStack(spacing: 12) {
                     Text("颗粒强度").font(.caption).foregroundStyle(.white.opacity(0.75))
-                    Slider(value: $adj.grain, in: 0...1).tint(.sunset)
+                    Slider(value: $adj.grain, in: 0...1).tint(Color.sunset)
                     Text("\(Int((adj.grain * 100).rounded()))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.75))
@@ -2331,11 +2331,11 @@ struct ContentView: View {
             Toggle(isOn: $adj.watermark) {
                 Text("水印").font(.subheadline).foregroundStyle(.white)
             }
-            .tint(.sunset)
+            .tint(Color.sunset)
             Toggle(isOn: $adj.dateStamp) {
                 Text("日期戳").font(.subheadline).foregroundStyle(.white)
             }
-            .tint(.sunset)
+            .tint(Color.sunset)
         }
         .disabled(adj.originalMode)
         .opacity(adj.originalMode ? 0.4 : 1)
@@ -2356,7 +2356,7 @@ struct ContentView: View {
                             .font(.headline)
                             .foregroundStyle(selected ? .black : .white)
                             .frame(maxWidth: .infinity).padding(.vertical, 16)
-                            .background(selected ? Color.sunset : .white.opacity(0.10),
+                            .background(selected ? ColorColor.sunset : .white.opacity(0.10),
                                         in: RoundedRectangle(cornerRadius: 16,
                                                              style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 16,
@@ -2386,14 +2386,14 @@ struct ContentView: View {
                             VStack(spacing: 8) {
                                 Image(systemName: "camera.fill")
                                     .font(.system(size: 24, weight: .medium))
-                                    .foregroundStyle(selected ? .sunset : .white.opacity(0.8))
+                                    .foregroundStyle(selected ? Color.sunset : .white.opacity(0.8))
                                     .frame(width: 72, height: 52)
                                     .liquidGlass(cornerRadius: 16, interactive: true)
                                 Text(cameraItem.name)
                                     .font(.caption.bold())
                                     .foregroundStyle(selected ? .black : .white)
                                     .padding(.horizontal, 12).padding(.vertical, 5)
-                                    .background(selected ? Color.sunset : .clear,
+                                    .background(selected ? ColorColor.sunset : .clear,
                                                 in: Capsule())
                             }
                         }
@@ -2631,7 +2631,7 @@ struct SettingsView: View {
                         Button { dismiss() } label: {
                             Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
                                 .padding(.horizontal, 18).padding(.vertical, 8)
-                                .background(Color.sunset, in: Capsule())
+                                .background(ColorColor.sunset, in: Capsule())
                         }
                     }
                     .padding(.horizontal, 20).padding(.top, 18)
@@ -2758,7 +2758,7 @@ struct SettingsView: View {
         Toggle(isOn: binding) {
             Label(title, systemImage: icon).foregroundStyle(.white)
         }
-        .tint(.sunset)
+        .tint(Color.sunset)
     }
 
     private func pickerRow<T: Hashable>(_ title: String, _ icon: String,
@@ -2779,7 +2779,7 @@ struct SettingsView: View {
                                              ? .black : .white.opacity(0.85))
                             .padding(.horizontal, 11).padding(.vertical, 6)
                             .background(selection.wrappedValue == value
-                                        ? Color.sunset : Color.clear, in: Capsule())
+                                        ? ColorColor.sunset : Color.clear, in: Capsule())
                     }
                 }
             }

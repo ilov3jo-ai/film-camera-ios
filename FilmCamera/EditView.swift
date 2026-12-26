@@ -128,11 +128,11 @@ struct EditView: View {
                 if isSaving {
                     ProgressView().tint(.black)
                         .padding(.horizontal, 18).padding(.vertical, 8)
-                        .background(Color.sunset, in: Capsule())
+                        .background(ColorColor.sunset, in: Capsule())
                 } else {
                     Text("保存").font(.subheadline.bold()).foregroundStyle(.black)
                         .padding(.horizontal, 18).padding(.vertical, 8)
-                        .background(Color.sunset, in: Capsule())
+                        .background(ColorColor.sunset, in: Capsule())
                 }
             }
             .disabled(isSaving)
@@ -165,7 +165,7 @@ struct EditView: View {
                         Text("模拟强度").font(.subheadline).foregroundStyle(.white)
                             .lineLimit(1)
                             .frame(width: 84, alignment: .leading)
-                        Slider(value: $adj.strength, in: 0...0.8).tint(.sunset)
+                        Slider(value: $adj.strength, in: 0...0.8).tint(Color.sunset)
                         Text("\(Int((adj.strength / 0.8 * 100).rounded()))")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.white.opacity(0.75))
@@ -260,21 +260,21 @@ struct EditView: View {
             Toggle(isOn: $adj.originalMode) {
                 Text("原片（关模拟直拍）").font(.subheadline)
             }
-            .tint(.sunset)
+            .tint(Color.sunset)
             .padding(.top, 6)
             Toggle(isOn: $adj.sharpeningEnabled) {
                 Text("锐化").font(.subheadline)
             }
-            .tint(.sunset)
+            .tint(Color.sunset)
             Toggle(isOn: $adj.dateStamp) {
                 Text("日期戳").font(.subheadline)
             }
-            .tint(.sunset)
+            .tint(Color.sunset)
             .padding(.top, 6)
             Toggle(isOn: $adj.watermark) {
                 Text("水印").font(.subheadline)
             }
-            .tint(.sunset)
+            .tint(Color.sunset)
             Button {
                 adj = FilmAdjustments()
                 Haptics.impact(.medium)
@@ -282,7 +282,7 @@ struct EditView: View {
                 Label("重置参数", systemImage: "arrow.counterclockwise")
                     .font(.subheadline)
             }
-            .foregroundStyle(.sunset)
+            .foregroundStyle(Color.sunset)
             .padding(.top, 8)
         }
         .foregroundStyle(.white)
@@ -307,7 +307,7 @@ struct EditView: View {
             .lineLimit(1)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 13)
-            .background(Color.sunset, in: Capsule())
+            .background(ColorColor.sunset, in: Capsule())
         }
         .disabled(isSaving)
         .opacity(isSaving ? 0.7 : 1)
@@ -323,7 +323,7 @@ struct EditView: View {
             Text(title).font(.subheadline)
                 .lineLimit(1).minimumScaleFactor(0.8)
                 .frame(width: 84, alignment: .leading)
-            Slider(value: value, in: range).tint(.sunset)
+            Slider(value: value, in: range).tint(Color.sunset)
             Text(format(value.wrappedValue))
                 .font(.caption.monospacedDigit())
                 .lineLimit(1)
@@ -510,7 +510,7 @@ struct AlbumView: View {
                 }
                 .font(.subheadline.bold()).foregroundStyle(.black)
                 .padding(.horizontal, 20).padding(.vertical, 10)
-                .background(Color.sunset, in: Capsule())
+                .background(ColorColor.sunset, in: Capsule())
             }
             .padding(28)
             Spacer()
@@ -709,7 +709,7 @@ private struct PhotoViewerView: View {
                     Label("编辑", systemImage: "slider.horizontal.3")
                         .font(.headline).foregroundStyle(.black)
                         .padding(.horizontal, 34).padding(.vertical, 13)
-                        .background(Color.sunset, in: Capsule())
+                        .background(ColorColor.sunset, in: Capsule())
                 }
                 .accessibilityLabel("编辑这张照片")
             }
