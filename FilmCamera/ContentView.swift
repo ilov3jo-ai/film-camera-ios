@@ -6,6 +6,8 @@ import MetalKit
 import UIKit
 import UniformTypeIdentifiers
 import ImageIO
+import Photos
+import CoreLocation
 
 extension Color {
     /// 落日橙黄：与 App 图标落日同色（RGB 255,140,60），全界面统一选中色
@@ -2800,12 +2802,12 @@ struct ContentView: View {
             StyleThumbnailStrip(
                 stock: $stock, adj: adj, cubeCache: cubeCache,
                 baseImage: drawerSnapshot, refreshToken: drawerSnapshotToken,
-                precache: true,
                 onCustomize: {
                     withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
                         drawerShowsPalette = true
                     }
-                })
+                },
+                precache: true)
             // 模拟强度：拖动时取景预览实时变化
             HStack(spacing: 12) {
                 Text("模拟强度").font(.subheadline).foregroundStyle(.white)
@@ -3591,6 +3593,37 @@ struct SettingsView: View {
     @AppStorage("setHaptics") private var haptics = true
     @State private var cacheMessage: String?
     @State private var showVersionNotes = false
+    // 权限开关与系统授权状态同步（进设置页/从系统设置回来时刷新）
+    @State private var photoStatus: PHAuthorizationStatus = PhotoSaver.authorizationStatus
+    @State private var locationStatus: CLAuthorizationStatus = .notDetermined
+    @State private var permissionAlert: PermissionAlert?
+    @Environment(\.scenePhase) private var scenePhase
+
+    private struct PermissionAlert: Identifiable {
+        let id = UUID()
+        let title: String
+        let message: String
+    }
+
+    private var photoAuthorized: Bool {
+        photoStatus == .authorized || photoStatus == .limited
+    }
+    private var locationAuthorized: Bool {
+        locationStatus == .authorizedWhenInUse || locationStatus == .authorizedAlways
+    }
+
+    /// 相册开关直接反映系统权限：打开未授权→弹系统弹窗/提示去设置；
+    /// 已授权想关→iOS 不允许 App 内撤销，提示去系统设置（开关保持真实状态）。
+    private var photoBinding: Binding<Bool> {
+        Binding(get: { photoAuthorized },
+                set: { on in handlePhotoToggle(on) })
+    }
+
+    /// 位置开关 = 用户意愿（setLocation）且系统已授权，两者都真才亮。
+    private var locationBinding: Binding<Bool> {
+        Binding(get: { location && locationAuthorized },
+                set: { on in handleLocationToggle(on) })
+    }
 
     private var versionText: String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.2"
@@ -3622,6 +3655,7 @@ struct SettingsView: View {
                     ScrollView {
                         VStack(spacing: 16) {
                             viewfinderSettingsCard
+                            permissionSettingsCard
                             shootingSettingsCard
                             soundSettingsCard
                             generalSettingsCard
@@ -3635,6 +3669,101 @@ struct SettingsView: View {
         .presentationBackground(.black)
         .sheet(isPresented: $showVersionNotes) {
             VersionNotesView()
+        }
+        .onAppear { syncPermissionStatus() }
+        .onChange(of: scenePhase) { _, phase in
+            // 从系统设置改完权限回来，开关立刻同步真实状态
+            if phase == .active { syncPermissionStatus() }
+        }
+        .alert(item: $permissionAlert) { alert in
+            Alert(title: Text(alert.title),
+                  message: Text(alert.message),
+                  primaryButton: .default(Text("去系统设置")) {
+                      if let url = URL(string: UIApplication.openSettingsURLString) {
+                          UIApplication.shared.open(url)
+                      }
+                  },
+                  secondaryButton: .cancel(Text("取消")))
+        }
+    }
+
+    private func syncPermissionStatus() {
+        photoStatus = PhotoSaver.authorizationStatus
+        locationStatus = LocationTracker.shared.authorizationStatus
+    }
+
+    private func handlePhotoToggle(_ on: Bool) {
+        Haptics.impact(.light)
+        if on {
+            Task { @MainActor in
+                photoStatus = await PhotoSaver.requestAuthorizationStatus()
+                if photoStatus == .denied || photoStatus == .restricted {
+                    permissionAlert = PermissionAlert(
+                        title: "相册权限未开启",
+                        message: "没有相册权限，照片没法保存到系统相册。请在系统设置里允许 Lumen Film 访问照片。")
+                }
+            }
+        } else if photoAuthorized {
+            permissionAlert = PermissionAlert(
+                title: "在系统设置里关闭",
+                message: "相册权限只能在系统设置里关闭。关闭后照片将无法保存到系统相册。")
+        }
+    }
+
+    private func handleLocationToggle(_ on: Bool) {
+        Haptics.impact(.light)
+        if on {
+            LocationTracker.shared.requestAuthorization { status in
+                locationStatus = status
+                switch status {
+                case .authorizedWhenInUse, .authorizedAlways:
+                    location = true
+                    LocationTracker.shared.refresh()
+                case .denied, .restricted:
+                    location = false
+                    permissionAlert = PermissionAlert(
+                        title: "位置权限未开启",
+                        message: "没有位置权限，照片没法记录拍摄地点。请在系统设置里允许 Lumen Film 使用位置。")
+                default:
+                    break
+                }
+            }
+        } else {
+            location = false
+            LocationTracker.shared.stop()
+        }
+    }
+
+    private var photoStatusText: String {
+        switch photoStatus {
+        case .authorized: return "已授权：可保存到系统相册"
+        case .limited: return "仅所选照片：建议在系统设置改成全部照片"
+        case .denied, .restricted: return "未授权：打开开关去系统设置开启"
+        case .notDetermined: return "未询问：打开开关弹出授权"
+        @unknown default: return "状态未知"
+        }
+    }
+
+    private var locationStatusText: String {
+        switch locationStatus {
+        case .authorizedWhenInUse, .authorizedAlways:
+            return location ? "已授权：照片写入拍摄地点" : "已授权但开关关：不记录位置"
+        case .denied, .restricted: return "未授权：打开开关去系统设置开启"
+        case .notDetermined: return "未询问：打开开关弹出授权"
+        @unknown default: return "状态未知"
+        }
+    }
+
+    private var permissionSettingsCard: some View {
+        card("权限") {
+            toggleRow("相册权限", "photo.on.rectangle", photoBinding)
+            Text(photoStatusText)
+                .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            toggleRow("地理位置", "location.fill", locationBinding)
+            Text(locationStatusText)
+                .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -3650,14 +3779,8 @@ struct SettingsView: View {
 
     private var shootingSettingsCard: some View {
         card("拍摄") {
-            // 格式/像素/Live/防抖/HDR 在拍摄菜单里调，设置页不重复
-            toggleRow("地理位置", "location.fill", $location)
-                .onChange(of: location) { _, on in
-                    if on { LocationTracker.shared.refresh() }
-                }
-            Text("开：照片写入拍摄地点，可在相册地图里看；关：不记录位置")
-                .font(.caption2).foregroundStyle(.white.opacity(0.5))
-                .frame(maxWidth: .infinity, alignment: .leading)
+            // 格式/像素/Live/防抖/HDR 在拍摄菜单里调，设置页不重复；
+            // 地理位置在上方「权限」卡（与系统授权同步）
             toggleRow("保留设置", "pin.fill", $retain)
             Text("保留设置关：每次打开回到默认格式/像素/影调开关")
                 .font(.caption2).foregroundStyle(.white.opacity(0.5))
@@ -3771,6 +3894,7 @@ struct VersionNotesView: View {
             "调整面板去掉水印、时间、原片无锐化选项",
             "胶片缩略图预缓存：打开菜单即显示，不再现算",
             "版本更新页每版可折叠展开",
+            "权限开关修复：设置新增相册/地理位置权限开关，与系统授权同步，未授权弹授权、已拒绝提示去系统设置",
         ]),
         ("色彩", [
             "滤镜色彩往回收：默认强度降低，拉到满格也封顶在好看上限，不再过艳发红",

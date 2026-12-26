@@ -27,8 +27,19 @@ enum PhotoSaver {
         return options
     }
 
+    /// 当前系统相册授权状态（设置页开关与系统同步用，不弹窗）
+    static var authorizationStatus: PHAuthorizationStatus {
+        PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    }
+
+    /// 显式请求相册权限并返回最终状态：未决定弹系统弹窗，
+    /// 已拒绝直接返回 .denied（设置页据此提示去系统设置）。
+    static func requestAuthorizationStatus() async -> PHAuthorizationStatus {
+        await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+    }
+
     static func requestAuthorization() async -> Bool {
-        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        let status = await requestAuthorizationStatus()
         return status == .authorized || status == .limited
     }
 

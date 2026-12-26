@@ -89,6 +89,13 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     private var manager: CLLocationManager?
     private let lock = NSLock()
     private var last: CLLocation?
+    /// 设置页请求权限后的回调（主线程），用于同步开关/弹提示
+    private var pendingAuthorizationCompletion: ((CLAuthorizationStatus) -> Void)?
+
+    /// 当前系统定位授权状态（设置页开关与系统同步用）
+    var authorizationStatus: CLAuthorizationStatus {
+        ensureManager().authorizationStatus
+    }
 
     static var isEnabled: Bool {
         UserDefaults.standard.object(forKey: "setLocation") as? Bool ?? true
@@ -127,8 +134,32 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
             case .authorizedWhenInUse, .authorizedAlways:
                 m.startUpdatingLocation()
             default:
-                break   // 拒绝/受限：静默无定位，不打扰拍摄
+                m.stopUpdatingLocation()   // 拒绝/受限：拍摄时静默无定位，设置页会提示去系统设置
             }
+        }
+    }
+
+    /// 设置页开关打开时显式请求权限：未决定弹系统弹窗，
+    /// 已决定直接回当前状态（拒绝时由设置页提示去系统设置）。
+    func requestAuthorization(completion: @escaping (CLAuthorizationStatus) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let m = self.ensureManager()
+            guard m.authorizationStatus == .notDetermined else {
+                completion(m.authorizationStatus)
+                return
+            }
+            self.pendingAuthorizationCompletion = completion
+            m.requestWhenInUseAuthorization()
+        }
+    }
+
+    /// 设置页开关关闭：立即停定位并清掉缓存位置
+    func stop() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.manager?.stopUpdatingLocation()
+            self.lock.lock(); self.last = nil; self.lock.unlock()
         }
     }
 
@@ -143,6 +174,12 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
            manager.authorizationStatus == .authorizedWhenInUse
             || manager.authorizationStatus == .authorizedAlways {
             manager.startUpdatingLocation()
+        } else {
+            manager.stopUpdatingLocation()
+        }
+        if let completion = pendingAuthorizationCompletion {
+            pendingAuthorizationCompletion = nil
+            completion(manager.authorizationStatus)
         }
     }
 }
