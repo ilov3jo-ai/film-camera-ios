@@ -136,6 +136,7 @@ final class CameraManager: NSObject, ObservableObject {
     /// 最近一帧（供风格抽屉生成实时缩略图），帧回调线程写、主线程读，加锁
     private let frameLock = NSLock()
     private var lastFrame: CIImage?
+    private var loggedFirstFrameAttachments = false
 
     /// 取景帧快照：渲染成小图拷贝，避免长期占着像素缓冲池。
     /// 相机未运行时返回 nil，UI 走渐变占位，不崩。
@@ -350,7 +351,22 @@ final class CameraManager: NSObject, ObservableObject {
         do {
             try device.lockForConfiguration()
             if device.activeFormat != best.format { device.activeFormat = best.format }
+            // 预览与成片一致：强制 SDR + sRGB 视频帧。
+            // 默认 automaticallyAdjustsVideoHDREnabled=true，夜间系统会自动开
+            // 视频 HDR，帧是 HLG/线性编码；CIImage 按 sRGB gamma 解码会二次
+            // 解码 → 暗部压死、高光溢出、红色过饱和（真机预览严重过曝发红，
+            // 而照片走 Smart HDR 成片正常）。关掉视频 HDR 并锁定 sRGB 后，
+            // 预览帧与成片（renderJPEG 输出 DeviceRGB）同一色彩编码。
+            // 照片 HDR 不受影响：仍由 photoQualityPrioritization=.quality 决定。
+            device.automaticallyAdjustsVideoHDREnabled = false
+            if best.format.isVideoHDRSupported {
+                device.isVideoHDREnabled = false
+            }
+            if best.format.supportedColorSpaces.contains(.sRGB) {
+                device.activeColorSpace = .sRGB
+            }
             device.unlockForConfiguration()
+            BootLog.write("applyFormat colorSpace=\(device.activeColorSpace.rawValue) videoHDR=\(device.isVideoHDREnabled)")
         } catch {
             BootLog.write("applyFormat lock failed: \(error)")
             return nil
@@ -810,7 +826,15 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                        didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        var image = CIImage(cvPixelBuffer: pixelBuffer)
+        // 明确指定输入色彩空间 sRGB（与 applyFormat 锁定的 activeColorSpace 一致），
+        // 不依赖像素缓冲附件猜测，避免附件缺失/为 HLG 时被错误解码导致过曝发红。
+        var image = CIImage(cvPixelBuffer: pixelBuffer, options: [
+            .colorSpace: CGColorSpaceCreateDeviceRGB()])
+        if !loggedFirstFrameAttachments {
+            loggedFirstFrameAttachments = true
+            let attachments = CVBufferCopyAttachments(pixelBuffer, .shouldPropagate)
+            BootLog.write("first frame pixelFormat=\(CVPixelBufferGetPixelFormatType(pixelBuffer)) attachments=\(String(describing: attachments))")
+        }
         if currentPosition == .front && queueMirrorFront {
             image = image.transformed(by: CGAffineTransform(scaleX: -1, y: 1)
                 .translatedBy(x: -image.extent.width, y: 0))

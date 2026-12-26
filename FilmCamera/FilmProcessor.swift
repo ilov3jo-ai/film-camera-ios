@@ -343,7 +343,11 @@ final class FilmProcessor {
         return renderer.image { _ in
             image.draw(at: .zero)
             let formatter = DateFormatter()
-            formatter.dateFormat = "'\u{2019}yy MM dd"
+            // 引号必须成对闭合：'\u{2019}' 是字面量 ’，yy MM dd 才是格式字段。
+            // 之前写成 "'\u{2019}yy MM dd" 引号未闭合，整串被当字面量输出。
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.dateFormat = "'\u{2019}'yy MM dd"
             let text = formatter.string(from: Date())
             let fontSize = max(28, size.width * 0.032)
             let font = UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .bold)
