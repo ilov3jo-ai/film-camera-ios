@@ -44,6 +44,16 @@ enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
     }
 }
 
+/// 视频格式档位（仅视频模式顶栏显示/可调，拍照界面不出现）
+enum VideoFormatOption: String, CaseIterable, Identifiable {
+    case hd30 = "1080p30", hd60 = "1080p60", uhd30 = "4K30", uhd60 = "4K60"
+    var id: String { rawValue }
+    var label: String { rawValue }
+    var width: Int32 { self == .uhd30 || self == .uhd60 ? 3840 : 1920 }
+    var height: Int32 { self == .uhd30 || self == .uhd60 ? 2160 : 1080 }
+    var fps: Double { self == .hd60 || self == .uhd60 ? 60 : 30 }
+}
+
 /// 一次拍摄的完整结果：方向校正后的原图 + 可选 RAW 原片 + Live 视频，
 /// 交给拍后编辑页重新选影调/调参数后再保存。
 struct CapturedPhoto: Identifiable {
@@ -92,6 +102,12 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var maxPhotoSizeText = "—"
     @Published var lastCaptureInfo = ""
     @Published var errorMessage: String?
+    /// 视频模式（原始相机录制，不套胶片/颗粒）；录制状态与时长
+    @Published var isVideoMode = false
+    @Published var isRecording = false
+    @Published var recordingSeconds = 0
+    @Published var videoFormat: VideoFormatOption = .hd30
+    @Published var torchOn = false
     /// 启动状态机：首帧只渲染 UI，start() 后才碰相机硬件
     enum State: Equatable { case idle, requestingPermission, configuring, running, denied, failed(String) }
     @Published var state: State = .idle
@@ -104,11 +120,16 @@ final class CameraManager: NSObject, ObservableObject {
     var onResolutionMessage: ((String) -> Void)?
     /// 防抖切换/降级提示，UI 显示 toast
     var onStabilizationMessage: ((String) -> Void)?
+    /// 视频录制/保存提示，UI 显示 toast
+    var onVideoMessage: ((String) -> Void)?
 
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "film.camera.session")
     private let videoOutput = AVCaptureVideoDataOutput()
     private let photoOutput = AVCapturePhotoOutput()
+    private let movieOutput = AVCaptureMovieFileOutput()
+    private var audioInput: AVCaptureDeviceInput?
+    private var recordTimer: Timer?
     private var device: AVCaptureDevice?
     private var pendingStill: (data: Data, size: CGSize, image: CIImage)?
     private var pendingRawData: Data?
@@ -123,6 +144,9 @@ final class CameraManager: NSObject, ObservableObject {
     private var queueRawEnabled = false
     private var queueStabilization: LiveStabilizationLevel = .level1
     private var queueMirrorFront = true
+    private var queueLiveEnabled = true
+    private var queueVideoMode = false
+    private var queueVideoFormat: VideoFormatOption = .hd30
     private var lastZoomApplied: CGFloat = 0
     private var lastExposureApplied: Float = .nan
 
@@ -240,12 +264,32 @@ final class CameraManager: NSObject, ObservableObject {
 
     /// 主线程把设置同步到会话队列副本（调用方在主线程）
     private func syncQueueCopies() {
-        let res = resolution, raw = rawEnabled, stab = stabilization, mirror = mirrorFront
+        let res = resolution, raw = rawEnabled, stab = stabilization
+        let mirror = mirrorFront, live = livePhotoEnabled
         sessionQueue.async {
             self.queueResolution = res
             self.queueRawEnabled = raw
             self.queueStabilization = stab
             self.queueMirrorFront = mirror
+            self.queueLiveEnabled = live
+        }
+    }
+
+    /// 实际生效防抖（会话队列读）：拍照时 Live 关 -> 防抖随之关闭（Fu 要求，
+    /// 偏好档位保留，Live 重新打开自动恢复）；视频模式防抖按偏好生效。
+    private var effectiveStabilization: LiveStabilizationLevel {
+        if queueVideoMode { return queueStabilization }
+        return queueLiveEnabled ? queueStabilization : .off
+    }
+
+    /// Live 开关统一入口：关 Live 时防抖立即随之关闭，开 Live 恢复偏好档位
+    func setLivePhotoEnabled(_ enabled: Bool) {
+        guard enabled != livePhotoEnabled else { return }
+        livePhotoEnabled = enabled
+        BootLog.write("setLivePhotoEnabled \(enabled)")
+        sessionQueue.async {
+            self.queueLiveEnabled = enabled
+            self.applyStabilization(self.effectiveStabilization, notify: false)
         }
     }
 
@@ -301,8 +345,17 @@ final class CameraManager: NSObject, ObservableObject {
                 conn.videoRotationAngle = 90   // 竖屏
             }
         }
-        // Live 防抖（默认一级）：应用到视频数据输出 + Live 配对视频路径
-        applyStabilization(queueStabilization, notify: false)
+        // 若进入视频模式时相机还没就绪，configure 时一并挂 movie 输出
+        if queueVideoMode {
+            if session.canAddOutput(movieOutput) { session.addOutput(movieOutput) }
+            applyVideoFormat(queueVideoFormat)
+            if let conn = movieOutput.connection(with: .video),
+               conn.isVideoRotationAngleSupported(90) {
+                conn.videoRotationAngle = 90
+            }
+        }
+        // 防抖：拍照随 Live，视频按偏好
+        applyStabilization(effectiveStabilization, notify: false)
         session.commitConfiguration()
         updateMaxPhotoText()
         BootLog.write("configure: commit done, startRunning")
@@ -394,7 +447,8 @@ final class CameraManager: NSObject, ObservableObject {
     /// 切换像素档位：会话队列里平滑 reconfig，预览流不中断；
     /// 失败自动回退到原档位并提示，绝不让会话停在半配置状态。
     func setResolution(_ target: PhotoResolution) {
-        guard target != resolution, !isSwitchingResolution, state == .running else { return }
+        guard target != resolution, !isSwitchingResolution, state == .running,
+              !isVideoMode else { return }
         isSwitchingResolution = true
         let previous = resolution
         BootLog.write("setResolution \(previous.label) -> \(target.label)")
@@ -472,7 +526,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
         sessionQueue.async {
             self.queueStabilization = level
-            self.applyStabilization(level, notify: true)
+            self.applyStabilization(self.effectiveStabilization, notify: true)
         }
     }
 
@@ -482,7 +536,7 @@ final class CameraManager: NSObject, ObservableObject {
     /// - 系统实际生效档位低于所选（activeVideoStabilizationMode）→ 提示实际档位，
     ///   保留用户选择，换格式/摄像头后可能恢复。
     private func applyStabilization(_ level: LiveStabilizationLevel, notify: Bool) {
-        let connections = [videoOutput, photoOutput]
+        let connections = [videoOutput, photoOutput, movieOutput]
             .compactMap { $0.connection(with: .video) }
         guard !connections.isEmpty else { return }
         let supported = connections.filter { $0.isVideoStabilizationSupported }
@@ -592,8 +646,16 @@ final class CameraManager: NSObject, ObservableObject {
                 conn.videoRotationAngle = 90
             }
         }
+        // 视频模式换镜头后恢复视频 format（applyFormat 刚按拍照档位设过）
+        if queueVideoMode {
+            applyVideoFormat(queueVideoFormat)
+            if let conn = movieOutput.connection(with: .video),
+               conn.isVideoRotationAngleSupported(90) {
+                conn.videoRotationAngle = 90
+            }
+        }
         // 新镜头重新应用防抖等级（不支持时降级提示）
-        applyStabilization(queueStabilization, notify: false)
+        applyStabilization(effectiveStabilization, notify: false)
         session.commitConfiguration()
         updateMaxPhotoText()
         return true
@@ -605,7 +667,7 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     func switchCamera() {
-        guard !isSwitchingLens else { return }
+        guard !isSwitchingLens, !isRecording else { return }
         isSwitchingLens = true
         sessionQueue.async {
             defer { self.isSwitchingLens = false }
@@ -717,7 +779,7 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: 拍照
 
     func capturePhoto() {
-        guard !isCapturing, !isSwitchingResolution else { return }
+        guard !isCapturing, !isSwitchingResolution, !isVideoMode else { return }
         isCapturing = true
         if shutterSound { AudioServicesPlaySystemSound(1108) }
         let wantRaw = rawEnabled && rawSupported
@@ -896,7 +958,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             finishIfReady()
             return
         }
-        guard let ci = CIImage(data: data) else {
+        guard let ci = CIImage(data: data, options: [.colorSpace: CGColorSpaceCreateDeviceRGB()]) else {
             expectingLive = false; expectingRaw = false
             captureTimeout?.cancel(); currentCaptureID = nil
             pendingRawData = nil; pendingLiveURL = nil
@@ -927,5 +989,225 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             expectingLive = false
         }
         finishIfReady()
+    }
+}
+
+// MARK: - 视频模式（原始相机录制，不套胶片/颗粒）
+
+extension CameraManager {
+    /// 进入/退出视频模式：进时挂 movie 输出并按视频格式选 format，
+    /// 退时摘掉 movie 输出并恢复拍照 format/像素。预览帧仍走 videoOutput，
+    /// UI 在视频模式直通原帧（不套滤镜颗粒）。
+    func setVideoMode(_ enabled: Bool) {
+        guard enabled != isVideoMode, !isRecording else { return }
+        isVideoMode = enabled
+        if !enabled && torchOn { setTorch(false) }
+        BootLog.write("setVideoMode \(enabled)")
+        let format = videoFormat
+        sessionQueue.async {
+            self.queueVideoMode = enabled
+            self.queueVideoFormat = format
+            guard self.isConfigured else { return }
+            self.session.beginConfiguration()
+            if enabled {
+                if self.session.canAddOutput(self.movieOutput) {
+                    self.session.addOutput(self.movieOutput)
+                }
+                self.applyVideoFormat(format)
+                if let conn = self.movieOutput.connection(with: .video),
+                   conn.isVideoRotationAngleSupported(90) {
+                    conn.videoRotationAngle = 90
+                }
+            } else {
+                if self.session.outputs.contains(self.movieOutput) {
+                    self.session.removeOutput(self.movieOutput)
+                }
+                // 退出视频摘掉麦克风输入，避免拍照时仍占麦克风亮橙点
+                if let audioInput = self.audioInput {
+                    self.session.removeInput(audioInput)
+                    self.audioInput = nil
+                }
+                if let device = self.device {
+                    Self.applyFormat(to: device, photoOutput: self.photoOutput,
+                                     resolution: self.queueResolution)
+                    self.refreshCapabilities(device: device)
+                }
+            }
+            self.applyStabilization(self.effectiveStabilization, notify: false)
+            self.session.commitConfiguration()
+            self.updateMaxPhotoText()
+        }
+    }
+
+    func setVideoFormat(_ option: VideoFormatOption) {
+        guard option != videoFormat else { return }
+        videoFormat = option
+        BootLog.write("setVideoFormat \(option.label)")
+        guard isVideoMode, !isRecording else {
+            onVideoMessage?("视频格式 \(option.label)")
+            return
+        }
+        sessionQueue.async {
+            self.queueVideoFormat = option
+            self.session.beginConfiguration()
+            let ok = self.applyVideoFormat(option)
+            if let conn = self.movieOutput.connection(with: .video),
+               conn.isVideoRotationAngleSupported(90) {
+                conn.videoRotationAngle = 90
+            }
+            self.applyStabilization(self.effectiveStabilization, notify: false)
+            self.session.commitConfiguration()
+            DispatchQueue.main.async {
+                self.onVideoMessage?(ok ? "视频格式 \(option.label)"
+                                        : "当前镜头不支持 \(option.label)，已用最接近的格式")
+            }
+        }
+    }
+
+    /// 按视频格式选 device format（会话队列调用，调用方已 beginConfiguration）：
+    /// 优先尺寸精确匹配且帧率范围覆盖目标 fps，其次尺寸不小于目标的最小者。
+    @discardableResult
+    private func applyVideoFormat(_ option: VideoFormatOption) -> Bool {
+        guard let device else { return false }
+        var best: (format: AVCaptureDevice.Format, score: Double)?
+        for format in device.formats {
+            let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            guard dims.width >= option.width, dims.height >= option.height else { continue }
+            let fpsOK = format.videoSupportedFrameRateRanges.contains {
+                $0.maxFrameRate >= option.fps - 0.5
+            }
+            guard fpsOK else { continue }
+            let excess = Double(dims.width - option.width) + Double(dims.height - option.height)
+            let score = excess + (dims.width == option.width && dims.height == option.height ? 0 : 10000)
+            if best == nil || score < best!.score { best = (format, score) }
+        }
+        guard let best else { return false }
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = best.format
+            let duration = CMTime(value: 1, timescale: Int32(option.fps))
+            device.activeVideoMinFrameDuration = duration
+            device.activeVideoMaxFrameDuration = duration
+            device.automaticallyAdjustsVideoHDREnabled = false
+            if best.format.isVideoHDRSupported { device.isVideoHDREnabled = false }
+            if best.format.supportedColorSpaces.contains(.sRGB) {
+                device.activeColorSpace = .sRGB
+            }
+            device.unlockForConfiguration()
+        } catch {
+            BootLog.write("applyVideoFormat lock failed: \(error)")
+            return false
+        }
+        return best.score < 10000
+    }
+
+    /// 视频闪光灯（常亮 torch）
+    func setTorch(_ on: Bool) {
+        sessionQueue.async {
+            guard let device = self.device, device.hasTorch else {
+                DispatchQueue.main.async { self.onVideoMessage?("当前摄像头没有闪光灯") }
+                return
+            }
+            do {
+                try device.lockForConfiguration()
+                device.torchMode = on ? .on : .off
+                device.unlockForConfiguration()
+                DispatchQueue.main.async { self.torchOn = on }
+            } catch {}
+        }
+    }
+
+    /// 开始/停止录制。首次录制请求麦克风权限；拒绝则无声录制不崩。
+    func toggleRecording() {
+        if isRecording {
+            movieOutput.stopRecording()
+            return
+        }
+        guard isVideoMode, state == .running else { return }
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            startRecording(withAudio: true)
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                DispatchQueue.main.async { self?.startRecording(withAudio: granted) }
+            }
+        default:
+            startRecording(withAudio: false)
+        }
+    }
+
+    private func startRecording(withAudio: Bool) {
+        sessionQueue.async {
+            guard self.queueVideoMode, !self.movieOutput.isRecording else { return }
+            if withAudio, self.audioInput == nil,
+               let mic = AVCaptureDevice.default(for: .audio),
+               let input = try? AVCaptureDeviceInput(device: mic) {
+                self.session.beginConfiguration()
+                if self.session.canAddInput(input) {
+                    self.session.addInput(input)
+                    self.audioInput = input
+                }
+                self.session.commitConfiguration()
+            }
+            if let conn = self.movieOutput.connection(with: .video) {
+                if conn.isVideoRotationAngleSupported(90) { conn.videoRotationAngle = 90 }
+                if conn.isVideoStabilizationSupported {
+                    conn.preferredVideoStabilizationMode = self.queueStabilization.mode
+                }
+            }
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("video-\(UUID().uuidString).mov")
+            self.movieOutput.startRecording(to: url, recordingDelegate: self)
+            DispatchQueue.main.async {
+                self.isRecording = true
+                self.recordingSeconds = 0
+                self.recordTimer?.invalidate()
+                self.recordTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                    self?.recordingSeconds += 1
+                }
+                self.onVideoMessage?(withAudio ? "录制中" : "录制中（无麦克风权限，无声）")
+            }
+        }
+    }
+}
+
+extension CameraManager: AVCaptureFileOutputRecordingDelegate {
+    func fileOutput(_ output: AVCaptureFileOutput,
+                    didFinishRecordingTo outputFileURL: URL,
+                    from connections: [AVCaptureConnection], error: Error?) {
+        DispatchQueue.main.async {
+            self.isRecording = false
+            self.recordTimer?.invalidate()
+            self.recordTimer = nil
+            self.recordingSeconds = 0
+        }
+        if let error {
+            BootLog.write("movie record error: \(error)")
+            // 部分文件仍可保存时系统也会带 error，先尝试保存，失败再提示
+            Task {
+                do {
+                    try await PhotoSaver.saveVideo(url: outputFileURL)
+                    await MainActor.run { self.onVideoMessage?("视频已保存到相册") }
+                } catch {
+                    try? FileManager.default.removeItem(at: outputFileURL)
+                    await MainActor.run { self.onVideoMessage?("录制失败，请重试") }
+                }
+            }
+            return
+        }
+        Task {
+            do {
+                guard await PhotoSaver.requestAuthorization() else {
+                    await MainActor.run { self.onVideoMessage?("相册权限未开启，视频未保存") }
+                    try? FileManager.default.removeItem(at: outputFileURL)
+                    return
+                }
+                try await PhotoSaver.saveVideo(url: outputFileURL)
+                await MainActor.run { self.onVideoMessage?("视频已保存到相册") }
+            } catch {
+                try? FileManager.default.removeItem(at: outputFileURL)
+                await MainActor.run { self.onVideoMessage?("视频保存失败，请重试") }
+            }
+        }
     }
 }

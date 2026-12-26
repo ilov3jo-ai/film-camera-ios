@@ -72,6 +72,19 @@ enum PhotoSaver {
         }
     }
 
+    /// 保存原始视频（视频模式录制，不套胶片），原生文件名 IMG_XXXX.MOV
+    static func saveVideo(url: URL) async throws {
+        let base = nextBaseFilename()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetCreationRequest.forAsset()
+            request.creationDate = Date()
+            let opts = options(filename: "\(base).MOV")
+            opts.shouldMoveFile = false
+            request.addResource(with: .video, fileURL: url, options: opts)
+        }
+    }
+
     static func saveStill(jpeg: Data) async throws {
         let base = nextBaseFilename()
         try await PHPhotoLibrary.shared().performChanges {
@@ -90,7 +103,8 @@ enum PhotoSaver {
         let items = (try? FileManager.default.contentsOfDirectory(
             at: tmp, includingPropertiesForKeys: [.fileSizeKey])) ?? []
         for url in items where url.lastPathComponent.hasPrefix("live-")
-            || url.lastPathComponent.hasPrefix("live-film-") {
+            || url.lastPathComponent.hasPrefix("live-film-")
+            || url.lastPathComponent.hasPrefix("video-") {
             freed += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
             try? FileManager.default.removeItem(at: url)
         }

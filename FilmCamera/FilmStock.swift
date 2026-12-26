@@ -36,18 +36,18 @@ extension FilmStock {
     static let all: [FilmStock] = [
         FilmStock(
             id: "portra400", name: "Portra 400", note: "人像首选 · 肤色柔和 · 低对比",
-            temperatureShift: 350, tintShift: 4, saturation: 0.92, contrast: 0.94, brightness: 0.02,
-            matrix: [1.02, 0.02, -0.01, 0.01,
+            temperatureShift: 180, tintShift: 2, saturation: 0.90, contrast: 0.94, brightness: 0.02,
+            matrix: [1.01, 0.01, -0.01, 0.00,
                      0.00, 1.00, 0.01, 0.00,
-                     -0.02, 0.01, 0.94, 0.02],
+                     -0.01, 0.01, 0.97, 0.01],
             toneCurve: [(0, 0.04), (0.25, 0.27), (0.5, 0.52), (0.75, 0.76), (1, 0.97)],
             grain: 0.35, halation: 0.25, cubeName: "Portra400"),
         FilmStock(
             id: "gold200", name: "Gold 200", note: "暖黄怀旧 · 日常快照感",
-            temperatureShift: 700, tintShift: 2, saturation: 1.08, contrast: 1.02, brightness: 0.01,
+            temperatureShift: 380, tintShift: 1, saturation: 1.04, contrast: 1.02, brightness: 0.01,
             matrix: [1.06, 0.03, -0.02, 0.02,
                      0.01, 1.00, 0.00, 0.00,
-                     -0.04, 0.00, 0.88, 0.01],
+                     -0.02, 0.00, 0.93, 0.00],
             toneCurve: [(0, 0.03), (0.25, 0.26), (0.5, 0.51), (0.75, 0.77), (1, 0.98)],
             grain: 0.45, halation: 0.35, cubeName: "Gold200"),
         FilmStock(
@@ -68,7 +68,7 @@ extension FilmStock {
             grain: 0.15, halation: 0.10, cubeName: "Velvia"),
         FilmStock(
             id: "classicchrome", name: "Classic Chrome", note: "低饱和纪实 · 沉稳影调",
-            temperatureShift: 150, tintShift: -2, saturation: 0.78, contrast: 1.05, brightness: 0,
+            temperatureShift: 80, tintShift: -1, saturation: 0.80, contrast: 1.05, brightness: 0,
             matrix: [0.98, 0.01, 0.00, 0.01,
                      0.00, 1.00, 0.01, 0.00,
                      0.01, 0.01, 0.96, 0.01],
@@ -91,17 +91,17 @@ extension FilmStock {
     ]
 }
 
-/// iPhone 18 Pro 原生摄影风格「质感」四档：标准/柔肤/光晕/胶片。
-/// 颗粒为独立开关，可叠加任意质感（与原生一致）。
+/// 质感四档：标准/柔肤/光晕/颗粒（Fu 要求：原「胶片」档换成颗粒，
+/// 选颗粒档后下方滑杆直接调颗粒强度，不再有独立颗粒按钮与六点菜单重合）。
 enum TextureStyle: String, CaseIterable, Identifiable, Equatable {
-    case standard, softSkin, glow, film
+    case standard, softSkin, glow, grain
     var id: String { rawValue }
     var label: String {
         switch self {
         case .standard: return "标准"
         case .softSkin: return "柔肤"
         case .glow: return "光晕"
-        case .film: return "胶片"
+        case .grain: return "颗粒"
         }
     }
     var icon: String {
@@ -109,7 +109,7 @@ enum TextureStyle: String, CaseIterable, Identifiable, Equatable {
         case .standard: return "circle"
         case .softSkin: return "face.smiling"
         case .glow: return "sun.max.fill"
-        case .film: return "film.fill"
+        case .grain: return "circle.grid.3x3.fill"
         }
     }
     /// 原生刻度滑杆标题（标准档无滑杆）
@@ -118,7 +118,7 @@ enum TextureStyle: String, CaseIterable, Identifiable, Equatable {
         case .standard: return "标准"
         case .softSkin: return "柔肤强度"
         case .glow: return "光晕强度"
-        case .film: return "胶片强度"
+        case .grain: return "颗粒强度"
         }
     }
 }
@@ -127,18 +127,19 @@ enum TextureStyle: String, CaseIterable, Identifiable, Equatable {
 struct FilmAdjustments: Equatable {
     var grain: Double = 0.5        // 颗粒强度 0...1
     var grainSize: Double = 0.5    // 颗粒大小 0...1（与强度分开调）
-    var halation: Double = 0.5     // 高光红晕 0...1
-    var vignette: Double = 0.35    // 暗角 0...1
+    var halation: Double = 0.25     // 高光红晕 0...1
+    var vignette: Double = 0.25    // 暗角 0...1
     var lightLeak: Double = 0.0    // 漏光 0...1
     var dateStamp: Bool = true
     var watermark: Bool = false    // 右下角小水印（设置页开关）
-    var strength: Double = 1.0     // 影调强度 0...1（与原图混合，实时预览）
+    var strength: Double = 0.85     // 影调强度 0...1（与原图混合，实时预览）
     var exposure: Double = 0       // 后期曝光 EV -2...2
     var contrast: Double = 1.0     // 对比倍率 0.7...1.3
     var saturation: Double = 1.0   // 饱和倍率 0...2
     var texture: TextureStyle = .standard  // 质感四档（原生摄影风格）
-    var textureIntensity: Double = 0.5     // 质感强度 0...1（刻度滑杆）
-    var grainEnabled: Bool = true          // 颗粒独立开关（强度用 grain 数值）
+    var textureIntensity: Double = 0.35    // 质感强度 0...0.65（65% 封顶，UI 按 0...100 显示）
+    var grainEnabled: Bool = false         // 颗粒开关：选质感「颗粒」档时开启，滑杆调 grain
+    var aperture: Double = 8.0             // 模拟光圈 f 值 1.4...16（ƒ 按钮调，8=全清晰，越小边缘虚化越强）
     // 「自定义」二维调色板（原生摄影风格）：方形点阵板拖动圆点
     var paletteTone: Double = 0            // 色调 -100...100（纵轴：冷暖/曲线偏移）
     var paletteColor: Double = 0           // 颜色 -100...100（横轴：饱和/色偏）

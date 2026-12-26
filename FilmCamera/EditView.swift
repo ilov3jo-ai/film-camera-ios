@@ -209,14 +209,14 @@ struct EditView: View {
                 ProgressView().tint(.white).padding(60)
             }
         }
-        .frame(minHeight: 200, maxHeight: 400)
-        .layoutPriority(1)
+        .frame(minHeight: 320, maxHeight: 560)
+        .layoutPriority(2)
         .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
                 .strokeBorder(.white.opacity(0.18), lineWidth: 1))
         .overlay(alignment: .bottomLeading) {
-            Text("\(stock.name) · \(adj.texture.label)质感\(adj.grainEnabled ? " · 颗粒" : "")")
+            Text("\(stock.name) · \(adj.texture.label)质感\(adj.grainEnabled && adj.texture != .grain ? " · 颗粒" : "")")
                 .font(.caption.bold()).foregroundStyle(.white)
                 .padding(.horizontal, 12).padding(.vertical, 6)
                 .liquidGlass(cornerRadius: 999)
@@ -248,6 +248,8 @@ struct EditView: View {
                      format: { String(format: "%.2f", $0) })
             paramRow("饱和", value: $adj.saturation, range: 0...2,
                      format: { String(format: "%.2f", $0) })
+            paramRow("光圈", value: $adj.aperture, range: 1.4...16,
+                     format: { String(format: "ƒ/%.1f", $0) })
             Divider().overlay(.white.opacity(0.15)).padding(.vertical, 6)
             paramRow("颗粒强度", value: $adj.grain, range: 0...1, format: percent)
             paramRow("颗粒大小", value: $adj.grainSize, range: 0...1, format: percent)
@@ -414,6 +416,7 @@ struct AlbumView: View {
     @State private var authStatus: PHAuthorizationStatus = .notDetermined
     @State private var isLoading = true
     @State private var editingCapture: CapturedPhoto?
+    @State private var viewing: ViewingAsset?
     @State private var openingID: String?
     @State private var toast: String?
 
@@ -439,6 +442,15 @@ struct AlbumView: View {
         .fullScreenCover(item: $editingCapture) { capture in
             EditView(capture: capture, cubeCache: cubeCache, stock: stock, adj: adj)
         }
+        .fullScreenCover(item: $viewing) { item in
+            PhotoViewerView(asset: item.asset) {
+                // 先关看图页，再进编辑页，避免两个全屏呈现冲突
+                viewing = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    open(item.asset)
+                }
+            }
+        }
         .onChange(of: editingCapture?.id) { _, newID in
             // 编辑保存返回后刷新网格，新照片出现在最前面
             if newID == nil { Task { await load(requestAuth: false) } }
@@ -458,7 +470,7 @@ struct AlbumView: View {
             .accessibilityLabel("关闭相册")
             VStack(alignment: .leading, spacing: 2) {
                 Text("相册").font(.headline).foregroundStyle(.white)
-                Text("点照片编辑胶片、颗粒和调整，保存为新照片")
+                Text("点照片先看大图，点「编辑」再调胶片、颗粒和参数")
                     .font(.caption2).foregroundStyle(.white.opacity(0.55))
                     .lineLimit(1).minimumScaleFactor(0.8)
             }
@@ -502,7 +514,7 @@ struct AlbumView: View {
                     ForEach(assets, id: \.localIdentifier) { asset in
                         AlbumThumbnailView(asset: asset,
                                            isOpening: openingID == asset.localIdentifier)
-                            .onTapGesture { open(asset) }
+                            .onTapGesture { viewing = ViewingAsset(asset: asset) }
                     }
                 }
                 .padding(.horizontal, 3)
@@ -545,7 +557,8 @@ struct AlbumView: View {
             openingID = nil
             guard let data,
                   let ci = CIImage(data: data,
-                                   options: [.applyOrientationProperty: true]) else {
+                                   options: [.applyOrientationProperty: true,
+                                             .colorSpace: CGColorSpaceCreateDeviceRGB()]) else {
                 toast = "这张照片无法读取，请重试"
                 return
             }
@@ -631,5 +644,90 @@ private struct AlbumThumbnailView: View {
             guard let result else { return }
             DispatchQueue.main.async { image = result }
         }
+    }
+}
+
+/// 相册看图项（PHAsset 非 Identifiable，包一层供 fullScreenCover）
+private struct ViewingAsset: Identifiable {
+    let asset: PHAsset
+    var id: String { asset.localIdentifier }
+}
+
+/// 相册大图预览：先看图（可捏合放大），点「编辑」才进编辑页（Fu 要求）
+private struct PhotoViewerView: View {
+    let asset: PHAsset
+    var onEdit: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var image: UIImage?
+    @State private var scale: CGFloat = 1
+    @State private var baseScale: CGFloat = 1
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let image {
+                Image(uiImage: image)
+                    .resizable().scaledToFit()
+                    .scaleEffect(scale)
+                    .gesture(MagnificationGesture()
+                        .onChanged { scale = min(max(baseScale * $0, 1), 4) }
+                        .onEnded { _ in baseScale = scale })
+                    .onTapGesture(count: 2) {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                            scale = scale > 1 ? 1 : 2
+                            baseScale = scale
+                        }
+                    }
+            } else {
+                ProgressView().tint(.white)
+            }
+            VStack {
+                HStack {
+                    Button { dismiss() } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .liquidGlass(cornerRadius: 999, interactive: true)
+                    }
+                    .accessibilityLabel("返回相册")
+                    Spacer()
+                }
+                Spacer()
+                Button { onEdit() } label: {
+                    Label("编辑", systemImage: "slider.horizontal.3")
+                        .font(.headline).foregroundStyle(.black)
+                        .padding(.horizontal, 34).padding(.vertical, 13)
+                        .background(Color.yellow, in: Capsule())
+                }
+                .accessibilityLabel("编辑这张照片")
+            }
+            .padding(.horizontal, 18).padding(.vertical, 14)
+        }
+        .task { await loadImage() }
+    }
+
+    private func loadImage() async {
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .highQualityFormat
+        options.isNetworkAccessAllowed = true
+        let result: UIImage? = await withCheckedContinuation { continuation in
+            var resumed = false
+            let lock = NSLock()
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: CGSize(width: 1800, height: 1800),
+                contentMode: .aspectFit,
+                options: options) { image, info in
+                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                if degraded { return }
+                lock.lock()
+                let shouldResume = !resumed
+                resumed = true
+                lock.unlock()
+                if shouldResume { continuation.resume(returning: image) }
+            }
+        }
+        image = result
     }
 }

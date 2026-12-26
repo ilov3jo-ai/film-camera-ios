@@ -13,10 +13,15 @@ final class FilmProcessor {
     let context: CIContext
 
     private init() {
+        let srgb = CGColorSpaceCreateDeviceRGB()
         if let device = Self.metalDevice {
-            context = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
+            context = CIContext(mtlDevice: device, options: [
+                .cacheIntermediates: false,
+                .workingColorSpace: srgb, .outputColorSpace: srgb])
         } else {
-            context = CIContext(options: [.useSoftwareRenderer: false])
+            context = CIContext(options: [
+                .useSoftwareRenderer: false,
+                .workingColorSpace: srgb, .outputColorSpace: srgb])
         }
     }
 
@@ -86,20 +91,20 @@ final class FilmProcessor {
         img = applyPalette(img, adj: adj)
 
         // 5) Halation：提取高光 → 大半径模糊 → 染红 → 滤色叠加
-        let halationAmount = stock.halation * adj.halation * 2
+        let halationAmount = stock.halation * adj.halation * 1.2
         if halationAmount > 0.01 {
             var glow = img.applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": CIVector(x: 1.6, y: 0, z: 0, w: 0),
-                "inputGVector": CIVector(x: 0, y: 0.55, z: 0, w: 0),
-                "inputBVector": CIVector(x: 0, y: 0, z: 0.25, w: 0),
+                "inputRVector": CIVector(x: 1.35, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: 0.6, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 0.35, w: 0),
                 "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
-                "inputBiasVector": CIVector(x: -0.85, y: -0.85, z: -0.85, w: 0)])
+                "inputBiasVector": CIVector(x: -0.9, y: -0.9, z: -0.9, w: 0)])
             let radius = max(extent.width, extent.height) * 0.012
             glow = glow.clampedToExtent()
                 .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
                 .cropped(to: extent)
             glow = glow.applyingFilter("CIColorControls", parameters: [
-                kCIInputBrightnessKey: -0.55 + halationAmount * 0.35])
+                kCIInputBrightnessKey: -0.68 + halationAmount * 0.3])
             img = glow.applyingFilter("CIScreenBlendMode",
                                      parameters: [kCIInputBackgroundImageKey: img])
                 .cropped(to: extent)
@@ -145,8 +150,13 @@ final class FilmProcessor {
         // 与胶片影调/参数面板共存不冲突
         img = applyTexture(img, adj: adj, extent: extent)
 
+        // 9.6) 模拟光圈（ƒ 按钮，仿原生景深控制）：f 值越小边缘虚化越强，
+        // 中心保持清晰；f/8 及以上不处理（最自然全清晰）
+        img = applyAperture(img, adj: adj, extent: extent)
+
         // 10) 颗粒（独立开关，可叠加任意质感；强度沿用参数面板数值）：随机噪声 → 单色 → 按亮度加权（中间调最明显，模拟卤化银统计）
-        let grainAmount = adj.grainEnabled ? stock.grain * adj.grain * 2 : 0
+        let grainAmount = adj.grainEnabled
+            ? (adj.texture == .grain ? adj.grain * 1.1 : stock.grain * adj.grain * 2) : 0
         if grainAmount > 0.01 {
             guard var noise = CIFilter(name: "CIRandomGenerator")?.outputImage else {
                 return img.cropped(to: extent)
@@ -239,7 +249,7 @@ final class FilmProcessor {
 
     private func applyTexture(_ img: CIImage, adj: FilmAdjustments,
                               extent: CGRect) -> CIImage {
-        let t = CGFloat(min(max(adj.textureIntensity, 0), 1))
+        let t = CGFloat(min(max(adj.textureIntensity, 0), 0.65))   // 65% 封顶（Fu：原 65% 即最高）
         guard adj.texture != .standard, t > 0.01 else { return img }
         let maxSide = max(extent.width, extent.height)
         switch adj.texture {
@@ -268,29 +278,37 @@ final class FilmProcessor {
                 "inputAVector": CIVector(x: 0, y: 0, z: 0, w: t * 0.85)])
             return highlights.applyingFilter("CIScreenBlendMode",
                 parameters: [kCIInputBackgroundImageKey: img]).cropped(to: extent)
-        case .film:
-            // 用户主动选「胶片」质感才降锐 + 高反差边缘轻微 halation
-            let blurred = img.clampedToExtent()
-                .applyingFilter("CIGaussianBlur",
-                                parameters: [kCIInputRadiusKey: maxSide * 0.0026 * (0.4 + t)])
-                .cropped(to: extent)
-            var out = blend(blurred, over: img, alpha: t * 0.55, extent: extent)
-            var glow = img.applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": CIVector(x: 1.6, y: 0, z: 0, w: 0),
-                "inputGVector": CIVector(x: 0, y: 0.55, z: 0, w: 0),
-                "inputBVector": CIVector(x: 0, y: 0, z: 0.25, w: 0),
-                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
-                "inputBiasVector": CIVector(x: -0.85, y: -0.85, z: -0.85, w: 0)])
-            glow = glow.clampedToExtent()
-                .applyingFilter("CIGaussianBlur",
-                                parameters: [kCIInputRadiusKey: maxSide * 0.010 * (0.4 + t)])
-                .cropped(to: extent)
-                .applyingFilter("CIColorMatrix", parameters: [
-                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: t * 0.7)])
-            out = glow.applyingFilter("CIScreenBlendMode",
-                parameters: [kCIInputBackgroundImageKey: out]).cropped(to: extent)
-            return out
+        case .grain:
+            // 颗粒档本身不做模糊/红晕，颗粒在主管线第 10 步按 grain 强度叠加
+            return img
         }
+    }
+
+    /// 模拟光圈景深：径向遮罩混合模糊层（中心清晰、边缘虚化）。
+    /// 真镜头光圈固定，这是仿原生 ƒ 景深滑杆的近似效果。
+    private func applyAperture(_ img: CIImage, adj: FilmAdjustments,
+                               extent: CGRect) -> CIImage {
+        let f = min(max(adj.aperture, 1.4), 16)
+        guard f < 7.9 else { return img }
+        // f/1.4 -> 1（最虚），f/8 -> 0
+        let amount = CGFloat((log2(8.0) - log2(f)) / (log2(8.0) - log2(1.4)))
+        let maxSide = max(extent.width, extent.height)
+        let blurred = img.clampedToExtent()
+            .applyingFilter("CIGaussianBlur",
+                            parameters: [kCIInputRadiusKey: maxSide * 0.012 * amount])
+            .cropped(to: extent)
+        // 径向遮罩：中心 alpha 0（清晰），边缘 alpha=amount*0.9（虚化）
+        guard let mask = CIFilter(name: "CIRadialGradient", parameters: [
+            "inputCenter": CIVector(x: extent.midX, y: extent.midY),
+            "inputRadius0": min(extent.width, extent.height) * 0.28,
+            "inputRadius1": maxSide * 0.72,
+            "inputColor0": CIColor(red: 0, green: 0, blue: 0, alpha: 0),
+            "inputColor1": CIColor(red: 0, green: 0, blue: 0, alpha: amount * 0.9)])?.outputImage
+        else { return img }
+        let keyed = blurred.applyingFilter("CIBlendWithAlphaMask", parameters: [
+            kCIInputBackgroundImageKey: img,
+            "inputMaskImage": mask.cropped(to: extent)])
+        return keyed.cropped(to: extent)
     }
 
     private func blend(_ top: CIImage, over base: CIImage,
