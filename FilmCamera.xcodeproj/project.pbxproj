@@ -13,6 +13,7 @@
 		BB0000000000000000000004 /* FilmProcessor.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000004 /* FilmProcessor.swift */; };
 		BB0000000000000000000005 /* PhotoSaver.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000005 /* PhotoSaver.swift */; };
 		BB0000000000000000000006 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000006 /* Assets.xcassets */; };
+		BB0000000000000000000007 /* EditView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000007 /* EditView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -23,6 +24,7 @@
 		AA0000000000000000000004 /* FilmProcessor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilmProcessor.swift; sourceTree = "<group>"; };
 		AA0000000000000000000005 /* PhotoSaver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoSaver.swift; sourceTree = "<group>"; };
 		AA0000000000000000000006 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		AA0000000000000000000007 /* EditView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditView.swift; sourceTree = "<group>"; };
 		CC0000000000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		CC0000000000000000000002 /* FilmCamera.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FilmCamera.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -55,6 +57,7 @@
 				AA0000000000000000000003 /* FilmStock.swift */,
 				AA0000000000000000000004 /* FilmProcessor.swift */,
 				AA0000000000000000000005 /* PhotoSaver.swift */,
+				AA0000000000000000000007 /* EditView.swift */,
 				CC0000000000000000000001 /* Info.plist */,
 				AA0000000000000000000006 /* Assets.xcassets */,
 			);
@@ -144,6 +147,7 @@
 				BB0000000000000000000003 /* FilmStock.swift in Sources */,
 				BB0000000000000000000004 /* FilmProcessor.swift in Sources */,
 				BB0000000000000000000005 /* PhotoSaver.swift in Sources */,
+				BB0000000000000000000007 /* EditView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
