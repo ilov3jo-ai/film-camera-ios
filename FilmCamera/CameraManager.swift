@@ -828,7 +828,11 @@ final class CameraManager: NSObject, ObservableObject {
             // 深度变焦范围可能是离散的（如 [2...2, 4...4]），
             // 范围外设 zoom 抛异常（Apple 文档）：开启深度前
             // 把当前 zoom 吸附到最近的深度支持范围
-            if preferDepth {
+            // supportedVideoZoomRangesForDepthDataDelivery iOS 17.2+
+            // （Apple 文档），部署目标 17.0 必须可用性判断；
+            // 17.0/17.1 无此查询，跳过吸附（深度 zoom 范围外
+            // 风险由系统默认 zoom 承担，不猜接口）
+            if preferDepth, #available(iOS 17.2, *) {
                 let ranges = candidate.format
                     .supportedVideoZoomRangesForDepthDataDelivery
                 if !ranges.isEmpty,
@@ -1539,7 +1543,8 @@ final class CameraManager: NSObject, ObservableObject {
             // 深度开启时 zoom 只能落在深度支持范围内（离散范围
             // 外设值抛异常），吸附到最近范围界
             var target = clamped
-            if self.photoOutput.isDepthDataDeliveryEnabled {
+            if self.photoOutput.isDepthDataDeliveryEnabled,
+               #available(iOS 17.2, *) {
                 let ranges = device.activeFormat
                     .supportedVideoZoomRangesForDepthDataDelivery
                 if !ranges.isEmpty,
@@ -1964,7 +1969,8 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         // 按成片实际应用的 EXIF 方向变换深度图，保证与
         // orientedImage 对齐；统一转 disparity（1/米）供
         // FilmProcessor 解读（LiDAR 绝对深度在此转换）。
-        // converting 只能转 availableDepthDataTypes 内的类型，
+        // converting 只能转 availableDepthDataTypes 内的类型
+        // （Swift 中为 [OSType]，直接 contains OSType，勿包 NSNumber），
         // 否则抛异常，先查再转；不可转则丢弃深度走回退。
         pendingDepthImage = nil
         if let depthData = photo.depthData {
@@ -1976,8 +1982,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             }
             let disparityType = kCVPixelFormatType_DisparityFloat16
             if depthData.depthDataType == disparityType
-                || depthData.availableDepthDataTypes.contains(
-                    NSNumber(value: disparityType)) {
+                || depthData.availableDepthDataTypes.contains(disparityType) {
                 let converted = depthData.depthDataType == disparityType
                     ? depthData
                     : depthData.converting(toDepthDataType: disparityType)

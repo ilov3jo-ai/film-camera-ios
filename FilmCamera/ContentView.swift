@@ -2114,6 +2114,7 @@ struct ContentView: View {
             .padding(.horizontal, 28)
             // 引导卡上移，不与取景变焦倍数重叠（Fu 反馈）
             .padding(.top, 72)
+            .simultaneousGesture(swipeDownToDismiss { finishGuide() })
         }
     }
 
@@ -2214,6 +2215,18 @@ struct ContentView: View {
         withAnimation(glassSpring) { topMenu = nil }
     }
 
+    /// 任何菜单下滑返回上一级/隐藏（Fu 要求）：纵向下滑过阈值
+    /// 且纵向占主导才触发，不抢横滑/滑杆；simultaneous 不挡按钮。
+    private func swipeDownToDismiss(_ action: @escaping () -> Void) -> some Gesture {
+        DragGesture(minimumDistance: 30)
+            .onEnded { value in
+                if value.translation.height > 60,
+                   value.translation.height > abs(value.translation.width) {
+                    action()
+                }
+            }
+    }
+
     /// 二级菜单浮层：顶栏高度区域不拦截点按（可直接切换/收起菜单），
     /// 其余区域点按收起；选择卡贴顶栏正下方展开，不压底部控件。
     private func topMenuPanel(_ menu: TopMenu) -> some View {
@@ -2225,6 +2238,7 @@ struct ContentView: View {
                     .onTapGesture { closeTopMenu() }
             }
             topMenuCard(menu)
+                .simultaneousGesture(swipeDownToDismiss { closeTopMenu() })
                 .padding(.top, 66)
                 .frame(maxWidth: .infinity, alignment: menu.alignment)
                 .padding(.horizontal, 16)
@@ -2595,6 +2609,9 @@ struct ContentView: View {
             .padding(.horizontal, 14)
             // 坐在底部控件上方，不遮快门/模式行
             .padding(.bottom, 196)
+            .simultaneousGesture(swipeDownToDismiss {
+                withAnimation(glassSpring) { showAperturePanel = false }
+            })
         }
     }
 
@@ -3378,8 +3395,11 @@ struct ContentView: View {
             .liquidGlass(cornerRadius: 34)
             .glassMorphID("filmDrawer", in: glassNamespace)
             .padding(.horizontal, 10).padding(.bottom, 8)
-            .gesture(DragGesture(minimumDistance: 30).onEnded { value in
-                if value.translation.height > 60 { closeFilmDrawer() }
+            .simultaneousGesture(swipeDownToDismiss {
+                // 下滑返回上一级：调色盘先回风格条，再下滑才关闭
+                if drawerShowsPalette {
+                    withAnimation(glassSpring) { drawerShowsPalette = false }
+                } else { closeFilmDrawer() }
             })
         }
         .background(Color.black.opacity(0.25).ignoresSafeArea()
