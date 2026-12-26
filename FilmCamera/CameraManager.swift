@@ -670,24 +670,16 @@ final class CameraManager: NSObject, ObservableObject {
                                     photoOutput: AVCapturePhotoOutput,
                                     resolution: PhotoResolution,
                                     preferLive: Bool = true) -> CMVideoDimensions? {
-        var candidates = device.formats.filter { format in
+        let candidates = device.formats.filter { format in
             let video = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             return !format.videoSupportedFrameRateRanges.isEmpty
                 && video.width >= 1280 && video.height >= 720
                 && !format.supportedMaxPhotoDimensions.isEmpty
         }
-        // Live 不生效根源之一：高像素 format 常不支持 Live Photo，
-        // 旧评分不看此项，选中的 format 让 isLivePhotoCaptureSupported
-        // 为 false，Live 静默失效。Live 开时优先只在支持 Live 的
-        // format 里选（无一支持才退回全池，拍照不中断）。
-        if preferLive {
-            let livePool = candidates.filter { $0.isLivePhotoCaptureSupported }
-            if !livePool.isEmpty { candidates = livePool }
-        }
         let pool = candidates.isEmpty ? device.formats : candidates
         // 每个 (format, 尺寸) 打分：与目标像素的相对偏差越小越好；
         // 同等偏差时偏好视频流分辨率更高的 format（预览更清晰）
-        var best: (format: AVCaptureDevice.Format, dim: CMVideoDimensions, score: Double)?
+        var scored: [(format: AVCaptureDevice.Format, dim: CMVideoDimensions, score: Double)] = []
         for format in pool {
             let video = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             let videoPixels = Double(video.width) * Double(video.height)
@@ -700,15 +692,40 @@ final class CameraManager: NSObject, ObservableObject {
                 // 同像素档优先支持强防抖的 format（更稳），不为防抖牺牲像素档
                 let stabBonus = format.isVideoStabilizationModeSupported(.cinematicExtended) ? 0.02 : 0
                 let score = deviation - min(videoPixels / 100_000_000, 0.05) - stabBonus
-                if best == nil || score < best!.score {
-                    best = (format, dim, score)
-                }
+                scored.append((format, dim, score))
             }
         }
-        guard let best else { return nil }
+        scored.sort { $0.score < $1.score }
+        guard let fallback = scored.first else { return nil }
+        var best = fallback
         do {
             try device.lockForConfiguration()
-            if device.activeFormat != best.format { device.activeFormat = best.format }
+            // Live 支持没有 per-format 属性可查：isLivePhotoCaptureSupported
+            // 只在 AVCapturePhotoOutput 上，反映当前会话配置（activeFormat、
+            // 是否挂了 movie 输出等）。Live 开时按评分顺序逐个激活候选
+            // format 实测，首个支持 Live 的胜出；试满上限或无一支持则
+            // 回退评分最佳，拍照不中断。调用方均已把 device 输入与
+            // photoOutput 挂上会话、且处于 beginConfiguration 事务内。
+            if preferLive {
+                var tried = Set<ObjectIdentifier>()
+                for candidate in scored {
+                    guard tried.count < 10 else { break }
+                    guard tried.insert(ObjectIdentifier(candidate.format)).inserted else { continue }
+                    if device.activeFormat != candidate.format {
+                        device.activeFormat = candidate.format
+                    }
+                    if photoOutput.isLivePhotoCaptureSupported {
+                        best = candidate
+                        break
+                    }
+                }
+                if device.activeFormat != best.format {
+                    device.activeFormat = best.format
+                }
+                BootLog.write("applyFormat live probe tried=\(tried.count) supported=\(photoOutput.isLivePhotoCaptureSupported)")
+            } else if device.activeFormat != best.format {
+                device.activeFormat = best.format
+            }
             // 预览与成片一致：强制 SDR + sRGB 视频帧。
             // 默认 automaticallyAdjustsVideoHDREnabled=true，夜间系统会自动开
             // 视频 HDR，帧是 HLG/线性编码；CIImage 按 sRGB gamma 解码会二次

@@ -1172,6 +1172,30 @@ enum CaptureMode: String, CaseIterable {
     case video = "视频", photo = "照片", portrait = "人像"
 }
 
+/// 取景框顶部按钮的二级菜单（防抖/闪光/Live/画幅/格式像素/HDR/常亮灯/视频格式）：
+/// 点顶栏按钮在顶栏正下方展开液态玻璃选择卡，一次只开一个、互不重叠；
+/// 再点同一按钮或点菜单外区域收起，点其他顶栏按钮直接切换。
+enum TopMenu: Equatable {
+    case stabilization, flash, live, aspect, format, hdr, torch, videoFormat
+    /// 选择卡横向锚点：靠左的按钮卡片靠左，靠右的靠右，中间的居中，
+    /// 卡片始终在顶栏下方，不压顶栏、不与底部控件重叠
+    var alignment: Alignment {
+        switch self {
+        case .stabilization, .flash, .torch: return .leading
+        case .live, .aspect: return .center
+        case .format, .hdr, .videoFormat: return .trailing
+        }
+    }
+    var cardWidth: CGFloat {
+        switch self {
+        case .videoFormat: return 292
+        case .stabilization, .aspect: return 320
+        case .format: return 292
+        case .flash, .live, .hdr, .torch: return 264
+        }
+    }
+}
+
 /// 拍摄页：按原生相机排布——顶栏小图标、全屏取景（网格/水平仪/变焦胶囊）、
 /// ƒ 光圈 / 大快门 / 六点面板、相册缩略图 / 模式胶囊 / 翻转。
 /// 防抖放顶栏最前面（与 Live 解耦，独立开关），像素/格式收进顶栏胶囊弹窗。
@@ -1192,18 +1216,16 @@ struct ContentView: View {
     @State private var showControlPanel = false
     /// 二级菜单上拉展开三级（相机介绍/色彩/画质/画幅/相机条）
     @State private var controlExpanded = false
-    /// 顶栏格式胶囊弹窗：普通/RAW + 12/24/48MP
-    @State private var showFormatPanel = false
+    /// 顶栏二级菜单（一次只开一个，见 TopMenu）
+    @State private var topMenu: TopMenu?
     /// 拍摄模式（视频=原始录制不套胶片；照片=胶片；人像占位）
     @State private var captureMode: CaptureMode = .photo
-    /// ƒ 光圈滑杆面板 / 视频格式弹窗（仅视频模式）
+    /// ƒ 光圈滑杆面板
     @State private var showAperturePanel = false
-    @State private var showVideoFormatPanel = false
 
     /// 任一菜单/面板打开：底部主界面控件整体隐藏，防透底重合（Fu 反馈）
     private var anyPanelOpen: Bool {
-        showFilmDrawer || showControlPanel || showFormatPanel
-            || showVideoFormatPanel || showGuide
+        showFilmDrawer || showControlPanel || topMenu != nil || showGuide
     }
     /// 画幅 / 网格 / 水平仪 / 曝光滑杆（点按对焦后短暂出现，原生式）
     /// 前置与后置同一套画幅（4:3/3:2/1:1/16:9 全开放可切）
@@ -1403,8 +1425,8 @@ struct ContentView: View {
                     VStack(spacing: 0) {
                         // 层级淡化：一级菜单（顶栏/底部）被二级面板压住时淡化
                         topBar
-                            .opacity(anyPanelOpen ? 0.3 : 1)
-                            .allowsHitTesting(!anyPanelOpen)
+                            .opacity(showFilmDrawer || showControlPanel || showGuide ? 0.3 : 1)
+                            .allowsHitTesting(!(showFilmDrawer || showControlPanel || showGuide))
                         preview(width: geo.size.width,
                                 height: max(240, geo.size.height - 58 - 176))
                         bottomControls
@@ -1422,9 +1444,9 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var panelOverlays: some View {
-        if showFormatPanel {
-            formatPanel
-                .transition(.scale(scale: 0.85, anchor: .topTrailing)
+        if let topMenu {
+            topMenuPanel(topMenu)
+                .transition(.scale(scale: 0.88, anchor: .top)
                     .combined(with: .opacity))
                 .zIndex(7)
         }
@@ -1441,13 +1463,6 @@ struct ContentView: View {
                 .transition(.scale(scale: 0.92, anchor: .bottom)
                     .combined(with: .opacity))
                 .zIndex(6)
-        }
-
-        if showVideoFormatPanel {
-            videoFormatPanel
-                .transition(.scale(scale: 0.85, anchor: .topTrailing)
-                    .combined(with: .opacity))
-                .zIndex(7)
         }
 
         if showAperturePanel {
@@ -1831,6 +1846,236 @@ struct ContentView: View {
         }
     }
 
+    // MARK: 顶栏二级菜单（统一液态玻璃选择卡，一次只开一个不重叠）
+
+    /// 点顶栏按钮：开对应二级菜单；再点同一按钮收起；点其他按钮直接切换。
+    /// 同时关掉底部面板，避免上下菜单重叠。
+    private func toggleTopMenu(_ menu: TopMenu) {
+        withAnimation(glassSpring) {
+            showFilmDrawer = false
+            showControlPanel = false
+            showAperturePanel = false
+            topMenu = topMenu == menu ? nil : menu
+        }
+        Haptics.impact(.light)
+    }
+
+    private func closeTopMenu() {
+        withAnimation(glassSpring) { topMenu = nil }
+    }
+
+    /// 二级菜单浮层：顶栏高度区域不拦截点按（可直接切换/收起菜单），
+    /// 其余区域点按收起；选择卡贴顶栏正下方展开，不压底部控件。
+    private func topMenuPanel(_ menu: TopMenu) -> some View {
+        ZStack(alignment: .top) {
+            VStack(spacing: 0) {
+                Color.clear.frame(height: 58)
+                    .allowsHitTesting(false)
+                Color.black.opacity(0.18)
+                    .onTapGesture { closeTopMenu() }
+            }
+            topMenuCard(menu)
+                .padding(.top, 66)
+                .frame(maxWidth: .infinity, alignment: menu.alignment)
+                .padding(.horizontal, 16)
+        }
+    }
+
+    @ViewBuilder private func topMenuCard(_ menu: TopMenu) -> some View {
+        switch menu {
+        case .stabilization: stabilizationMenuCard
+        case .flash: flashMenuCard
+        case .live: liveMenuCard
+        case .aspect: aspectMenuCard
+        case .format: formatPanelCard
+        case .hdr: hdrMenuCard
+        case .torch: torchMenuCard
+        case .videoFormat: videoFormatMenuCard
+        }
+    }
+
+    /// 选择卡外壳：标题 + 分段选项 + 说明，统一液态玻璃
+    private func menuCard<Content: View>(_ menu: TopMenu, title: String,
+                                         note: String? = nil,
+                                         @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title).font(.caption.bold())
+                .foregroundStyle(.white.opacity(0.65))
+            content()
+            if let note {
+                Text(note).font(.caption2)
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+        }
+        .padding(18)
+        .frame(width: menu.cardWidth)
+        .background(Color.black.opacity(0.72),
+                    in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .liquidGlass(cornerRadius: 28)
+        .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .onTapGesture {}
+    }
+
+    /// 分段选项行（液态玻璃胶囊底）
+    private func menuSegments<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 4) { content() }
+            .padding(4)
+            .liquidGlass(cornerRadius: 999, interactive: true)
+    }
+
+    private var stabilizationMenuCard: some View {
+        let liveGate = captureMode != .video && !camera.livePhotoEnabled
+        return menuCard(.stabilization, title: "防抖",
+                        note: liveGate ? "照片模式 Live 开启后防抖生效"
+                            : captureMode == .video ? "视频防抖恒生效，4K 60 最高一级"
+                            : "Live 开启中，防抖生效") {
+            menuSegments {
+                ForEach(LiveStabilizationLevel.allCases) { level in
+                    segmentButton(level.label,
+                                  selected: !liveGate && camera.stabilization == level) {
+                        camera.setStabilization(level)
+                        showToast("防抖 \(level.label)")
+                        closeTopMenu()
+                    }
+                    .disabled(liveGate)
+                    .opacity(liveGate ? 0.35 : 1)
+                }
+            }
+        }
+    }
+
+    private var flashMenuCard: some View {
+        menuCard(.flash, title: "闪光灯") {
+            menuSegments {
+                segmentButton("关闭", selected: camera.flashMode == .off) {
+                    camera.flashMode = .off
+                    showToast("闪光灯关"); closeTopMenu()
+                }
+                segmentButton("打开", selected: camera.flashMode == .on) {
+                    camera.flashMode = .on
+                    showToast("闪光灯开"); closeTopMenu()
+                }
+                segmentButton("自动", selected: camera.flashMode == .auto) {
+                    camera.flashMode = .auto
+                    showToast("闪光灯自动"); closeTopMenu()
+                }
+            }
+        }
+    }
+
+    private var liveMenuCard: some View {
+        menuCard(.live, title: "Live Photo",
+                 note: "开启后照片防抖才生效") {
+            menuSegments {
+                segmentButton("关闭", selected: !camera.livePhotoEnabled) {
+                    camera.setLivePhotoEnabled(false)
+                    showToast("Live Photo 关"); closeTopMenu()
+                }
+                segmentButton("开启", selected: camera.livePhotoEnabled) {
+                    camera.setLivePhotoEnabled(true)
+                    showToast("Live Photo 开"); closeTopMenu()
+                }
+            }
+        }
+    }
+
+    private var aspectMenuCard: some View {
+        menuCard(.aspect, title: "画幅",
+                 note: camera.position == .front
+                    ? "旋转构图竖握拍 4:3，前置专属" : nil) {
+            VStack(alignment: .leading, spacing: 10) {
+                menuSegments {
+                    ForEach(CaptureAspect.allCases, id: \.label) { option in
+                        segmentButton(option.label,
+                                      selected: !frontLandscapeActive && aspect == option) {
+                            if frontLandscapeActive {
+                                camera.setFrontLandscapeSim(false)
+                            }
+                            withAnimation(glassSpring) { aspect = option }
+                            camera.captureAspect = option.value
+                            showToast("画幅 \(option.label)")
+                            closeTopMenu()
+                        }
+                    }
+                }
+                if camera.position == .front {
+                    menuSegments {
+                        segmentButton("竖构图", selected: !frontLandscapeActive) {
+                            camera.setFrontLandscapeSim(false)
+                            closeTopMenu()
+                        }
+                        segmentButton("旋转构图 4:3", selected: frontLandscapeActive) {
+                            camera.setFrontLandscapeSim(true)
+                            showToast("旋转构图 4:3")
+                            closeTopMenu()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var hdrMenuCard: some View {
+        menuCard(.hdr, title: "HDR",
+                 note: "开：亮堂保留明暗；关：速度优先") {
+            menuSegments {
+                segmentButton("关闭", selected: !camera.hdrEnabled) {
+                    camera.hdrEnabled = false
+                    showToast("HDR 关（速度优先）"); closeTopMenu()
+                }
+                segmentButton("开启", selected: camera.hdrEnabled) {
+                    camera.hdrEnabled = true
+                    showToast("HDR 开（夜景质量优先）"); closeTopMenu()
+                }
+            }
+        }
+    }
+
+    private var torchMenuCard: some View {
+        menuCard(.torch, title: "常亮灯") {
+            menuSegments {
+                segmentButton("关闭", selected: !camera.torchOn) {
+                    camera.setTorch(false); closeTopMenu()
+                }
+                segmentButton("开启", selected: camera.torchOn) {
+                    camera.setTorch(true); closeTopMenu()
+                }
+            }
+        }
+    }
+
+    private var videoFormatMenuCard: some View {
+        menuCard(.videoFormat, title: "视频格式",
+                 note: "原始相机录制，不套胶片滤镜和颗粒") {
+            VStack(alignment: .leading, spacing: 10) {
+                menuSegments {
+                    ForEach([VideoFormatOption.hd30, .hd60]) { option in
+                        segmentButton(option.label,
+                                      selected: camera.videoFormat == option) {
+                            camera.setVideoFormat(option)
+                            closeTopMenu()
+                        }
+                    }
+                }
+                menuSegments {
+                    ForEach([VideoFormatOption.uhd30, .uhd60]) { option in
+                        segmentButton(option.label,
+                                      selected: camera.videoFormat == option) {
+                            camera.setVideoFormat(option)
+                            closeTopMenu()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 顶栏按钮打开态底衬（对应二级菜单展开时高亮）
+    private func topButtonBackground(_ menu: TopMenu) -> some View {
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .fill(topMenu == menu ? Color.white.opacity(0.16) : Color.clear)
+    }
+
     // MARK: 顶栏（原生小图标一排：闪光 / Live / 画幅 / 格式像素 / HDR）
 
     private var topBar: some View {
@@ -1869,19 +2114,13 @@ struct ContentView: View {
         .padding(.horizontal, 6).padding(.top, 6).padding(.bottom, 4)
     }
 
-    /// 防抖按钮：照片模式 Live 开才生效（Live 关显示关闭、点按提示）；
-    /// 视频模式恒生效。点按循环 关闭->一级->二级->三级
+    /// 防抖按钮：点开二级菜单选 关闭/一级/二级/三级。
+    /// 照片模式 Live 开才生效（Live 关显示关闭，菜单内说明）；视频恒生效。
     private var stabilizationTopButton: some View {
         let liveGate = captureMode != .video && !camera.livePhotoEnabled
         let level = liveGate ? LiveStabilizationLevel.off : camera.stabilization
         return Button {
-            if liveGate {
-                showToast("Live 开启后防抖生效")
-            } else {
-                let next = LiveStabilizationLevel(rawValue: (camera.stabilization.rawValue + 1) % 4) ?? .off
-                camera.setStabilization(next)
-            }
-            Haptics.impact(.light)
+            toggleTopMenu(.stabilization)
         } label: {
             VStack(spacing: 1) {
                 ZStack {
@@ -1898,76 +2137,39 @@ struct ContentView: View {
             }
             .foregroundStyle(level != .off ? Color.sunset : .gray)
             .frame(width: 44, height: 48)
+            .background(topButtonBackground(.stabilization))
             .contentShape(Rectangle())
         }
-        .accessibilityLabel("防抖 \(level.label)")
+        .accessibilityLabel("防抖 \(level.label)，点开选择")
     }
 
     private var torchTopButton: some View {
         Button {
-            camera.setTorch(!camera.torchOn)
-            Haptics.impact(.light)
+            toggleTopMenu(.torch)
         } label: {
             Image(systemName: camera.torchOn ? "bolt.fill" : "bolt.slash.fill")
                 .foregroundStyle(camera.torchOn ? Color.sunset : .gray)
                 .frame(width: 44, height: 48)
+                .background(topButtonBackground(.torch))
                 .contentShape(Rectangle())
         }
-        .accessibilityLabel("闪光灯")
+        .accessibilityLabel("常亮灯，点开选择")
     }
 
     private var videoFormatTopButton: some View {
         Button {
-            withAnimation(glassSpring) {
-                showFilmDrawer = false
-                showControlPanel = false
-                showAperturePanel = false
-                showVideoFormatPanel.toggle()
-            }
-            Haptics.impact(.light)
+            toggleTopMenu(.videoFormat)
         } label: {
             Text(camera.videoFormat.label)
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(.white)
                 .frame(width: 84, height: 48)
+                .background(topButtonBackground(.videoFormat))
                 .contentShape(Rectangle())
         }
-        .accessibilityLabel("视频格式 \(camera.videoFormat.label)")
+        .accessibilityLabel("视频格式 \(camera.videoFormat.label)，点开选择")
     }
 
-    /// 视频格式弹窗（仅视频模式顶栏呼出）
-    private var videoFormatPanel: some View {
-        ZStack(alignment: .top) {
-            Color.black.opacity(0.18).ignoresSafeArea()
-                .onTapGesture {
-                    withAnimation(glassSpring) { showVideoFormatPanel = false }
-                }
-            VStack(alignment: .leading, spacing: 14) {
-                Text("视频格式").font(.caption.bold())
-                    .foregroundStyle(.white.opacity(0.65))
-                HStack(spacing: 4) {
-                    ForEach(VideoFormatOption.allCases) { option in
-                        segmentButton(option.label,
-                                      selected: camera.videoFormat == option) {
-                            camera.setVideoFormat(option)
-                            withAnimation(glassSpring) { showVideoFormatPanel = false }
-                        }
-                    }
-                }
-                .padding(4)
-                .liquidGlass(cornerRadius: 999, interactive: true)
-                Text("原始相机录制，不套胶片滤镜和颗粒")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.55))
-            }
-            .padding(18)
-            .background(Color.black.opacity(0.72),
-                        in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-            .liquidGlass(cornerRadius: 28)
-            .padding(.top, 66)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .padding(.trailing, 16)
-        }
-    }
 
     /// ƒ 光圈滑杆面板（仿原生景深控制）：f/1.4...f/16 对数刻度
     private var aperturePanel: some View {
@@ -1980,6 +2182,22 @@ struct ContentView: View {
                     Text(String(format: "ƒ/%.1f", adj.aperture))
                         .font(.subheadline.bold().monospacedDigit())
                         .foregroundStyle(Color.sunset)
+                    Button {
+                        withAnimation(glassSpring) {
+                            adj.aperture = FilmAdjustments().aperture
+                        }
+                        Haptics.impact(.light)
+                    } label: {
+                        Label("恢复默认", systemImage: "arrow.counterclockwise")
+                            .font(.caption.bold())
+                            .foregroundStyle(abs(adj.aperture - FilmAdjustments().aperture) < 0.01
+                                             ? .white.opacity(0.35) : Color.sunset)
+                            .padding(.horizontal, 10)
+                            .frame(height: 30)
+                            .liquidGlass(cornerRadius: 999, interactive: true)
+                    }
+                    .disabled(abs(adj.aperture - FilmAdjustments().aperture) < 0.01)
+                    .accessibilityLabel("光圈恢复默认 ƒ/8")
                     Button {
                         withAnimation(glassSpring) { showAperturePanel = false }
                     } label: {
@@ -2017,6 +2235,7 @@ struct ContentView: View {
 
     private var settingsTopButton: some View {
         Button {
+            topMenu = nil
             showSettings = true
             Haptics.impact(.light)
         } label: {
@@ -2030,11 +2249,7 @@ struct ContentView: View {
 
     private var flashTopButton: some View {
         Button {
-            camera.flashMode = camera.flashMode == .off ? .on
-                : (camera.flashMode == .on ? .auto : .off)
-            Haptics.impact(.light)
-            showToast(camera.flashMode == .off ? "闪光灯关"
-                      : camera.flashMode == .on ? "闪光灯开" : "闪光灯自动")
+            toggleTopMenu(.flash)
         } label: {
             ZStack(alignment: .bottomTrailing) {
                 Image(systemName: camera.flashMode == .off ? "bolt.slash.fill" : "bolt.fill")
@@ -2048,23 +2263,23 @@ struct ContentView: View {
                 }
             }
             .frame(width: 44, height: 48)
+            .background(topButtonBackground(.flash))
             .contentShape(Rectangle())
         }
-        .accessibilityLabel("闪光灯")
+        .accessibilityLabel("闪光灯，点开选择")
     }
 
     private var liveTopButton: some View {
         Button {
-            camera.setLivePhotoEnabled(!camera.livePhotoEnabled)
-            Haptics.impact(.light)
-            showToast(camera.livePhotoEnabled ? "Live Photo 开" : "Live Photo 关")
+            toggleTopMenu(.live)
         } label: {
             Image(systemName: camera.livePhotoEnabled ? "livephoto" : "livephoto.slash")
                 .foregroundStyle(camera.livePhotoEnabled ? Color.sunset : .gray)
                 .frame(width: 44, height: 48)
+                .background(topButtonBackground(.live))
                 .contentShape(Rectangle())
         }
-        .accessibilityLabel("Live Photo")
+        .accessibilityLabel("Live Photo，点开选择")
     }
 
     /// 开始倒计时：大数字逐秒显示，结束自动拍（复用 capturePhoto）
@@ -2123,15 +2338,7 @@ struct ContentView: View {
 
     private var aspectTopButton: some View {
         Button {
-            // 前置横构图中点画幅：退出横构图并切到下一个竖构图画幅，
-            // 前置取景内可直接调整画幅，不必先进菜单关模拟
-            if frontLandscapeActive {
-                withAnimation(glassSpring) { camera.setFrontLandscapeSim(false) }
-            }
-            withAnimation(glassSpring) { aspect = aspect.next }
-            camera.captureAspect = aspect.value
-            showToast("画幅 \(aspect.label)")
-            Haptics.impact(.light)
+            toggleTopMenu(.aspect)
         } label: {
             VStack(spacing: 1) {
                 Image(systemName: frontLandscapeActive
@@ -2143,20 +2350,16 @@ struct ContentView: View {
             }
             .foregroundStyle(frontLandscapeActive ? Color.sunset : .white)
             .frame(width: 46, height: 48)
+            .background(topButtonBackground(.aspect))
             .contentShape(Rectangle())
         }
         .accessibilityLabel(frontLandscapeActive
-                            ? "前置横构图 4:3" : "画幅 \(aspect.label)")
+                            ? "旋转构图 4:3，点开选择画幅" : "画幅 \(aspect.label)，点开选择")
     }
 
     private var formatTopButton: some View {
         Button {
-            withAnimation(glassSpring) {
-                showFilmDrawer = false
-                showControlPanel = false
-                showFormatPanel.toggle()
-            }
-            Haptics.impact(.light)
+            toggleTopMenu(.format)
         } label: {
             VStack(spacing: 0) {
                 Text(camera.rawEnabled ? "RAW" : "HEIF")
@@ -2167,17 +2370,16 @@ struct ContentView: View {
             }
             .foregroundStyle(camera.rawEnabled ? Color.sunset : .white)
             .frame(width: 54, height: 48)
+            .background(topButtonBackground(.format))
             .contentShape(Rectangle())
         }
-        .accessibilityLabel("格式与像素")
+        .accessibilityLabel("格式与像素，点开选择")
     }
 
     /// HDR 开关常驻：开=黄色 HDR，关=灰色 HDR + 斜杠（与其他关闭按钮一致）
     private var hdrTopButton: some View {
         Button {
-            camera.hdrEnabled.toggle()
-            Haptics.impact(.light)
-            showToast(camera.hdrEnabled ? "HDR 开（夜景质量优先）" : "HDR 关（速度优先）")
+            toggleTopMenu(.hdr)
         } label: {
             ZStack {
                 Text("HDR")
@@ -2189,25 +2391,13 @@ struct ContentView: View {
             }
             .foregroundStyle(camera.hdrEnabled ? Color.sunset : .gray)
             .frame(width: 44, height: 48)
+            .background(topButtonBackground(.hdr))
             .contentShape(Rectangle())
         }
-        .accessibilityLabel(camera.hdrEnabled ? "HDR 开" : "HDR 关")
+        .accessibilityLabel(camera.hdrEnabled ? "HDR 开，点开选择" : "HDR 关，点开选择")
     }
 
-    // MARK: 格式像素弹窗（液态玻璃，顶栏胶囊形变展开）
-
-    private var formatPanel: some View {
-        ZStack(alignment: .top) {
-            Color.black.opacity(0.18).ignoresSafeArea()
-                .onTapGesture {
-                    withAnimation(glassSpring) { showFormatPanel = false }
-                }
-            formatPanelCard
-                .padding(.top, 66)
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .padding(.trailing, 16)
-        }
-    }
+    // MARK: 格式像素二级菜单卡（普通/RAW + 12/24/48MP）
 
     /// 格式弹窗卡片本体（与定位修饰符拆开，避免长链类型检查超时）
     private var formatPanelCard: some View {
@@ -2561,8 +2751,7 @@ struct ContentView: View {
                 withAnimation(glassSpring) {
                     showFilmDrawer = false
                     showControlPanel = false
-                    showFormatPanel = false
-                    showVideoFormatPanel = false
+                    topMenu = nil
                     showAperturePanel.toggle()
                 }
                 Haptics.impact(.light)
@@ -2630,7 +2819,7 @@ struct ContentView: View {
                     }
                     withAnimation(glassSpring) {
                         showFilmDrawer = false
-                        showFormatPanel = false
+                        topMenu = nil
                         showAperturePanel = false
                         showControlPanel.toggle()
                     }
@@ -2735,8 +2924,7 @@ struct ContentView: View {
             captureMode = mode
             showFilmDrawer = false
             showControlPanel = false
-            showFormatPanel = false
-            showVideoFormatPanel = false
+            topMenu = nil
             showAperturePanel = false
         }
         camera.setVideoMode(mode == .video)
@@ -2799,7 +2987,7 @@ struct ContentView: View {
         drawerShowsPalette = false
         withAnimation(glassSpring) {
             showControlPanel = false
-            showFormatPanel = false
+            topMenu = nil
             showFilmDrawer = true
         }
     }
@@ -3962,13 +4150,14 @@ struct VersionNotesView: View {
             "顶部定时按钮取消，顶栏更宽松",
             "前置取消 1×：双箭头扩/收视野 + 旋转取景框双钮，画幅 4:3 不带「横」字",
             "编辑取消/保存再下移，图片下移一点，顺手好点",
+            "取景框顶部按钮都有二级菜单：防抖/闪光/Live/画幅/格式像素/HDR/常亮灯/视频格式点开选择，统一液态玻璃，一次只开一个不重叠",
         ]),
         ("设置", [
             "水印/时间戳只在设置里出现，默认关闭",
             "颗粒调节只在质感「颗粒」按钮点亮时出现，只留一个调节",
             "Live 生效修复：格式优先选支持 Live 的，导出配对标识齐全；照片防抖 Live 开才生效、关则关闭，视频防抖不变",
             "原片照片进编辑选滤镜即套用",
-            "光圈虚化升级：人像分割景深，主体清晰背景虚化",
+            "光圈虚化升级：人像分割景深，主体清晰背景虚化；光圈调节加一键恢复默认（ƒ/8）",
         ]),
         ("色彩", [
             "新增模拟相机：华为 P9 徕卡（徕卡标准 / 徕卡鲜艳），照成品图分析烘焙，满格不过艳",

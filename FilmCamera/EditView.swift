@@ -367,7 +367,8 @@ struct EditView: View {
             paramRow("饱和", value: $adj.saturation, range: 0...2,
                      format: { String(format: "%.2f", $0) })
             paramRow("光圈", value: $adj.aperture, range: 1.4...16,
-                     format: { String(format: "ƒ/%.1f", $0) })
+                     format: { String(format: "ƒ/%.1f", $0) },
+                     resetValue: FilmAdjustments().aperture)
             Divider().overlay(.white.opacity(0.15)).padding(.vertical, 3)
             paramRow("Halation", value: $adj.halation, range: 0...1, format: percent)
             paramRow("暗角", value: $adj.vignette, range: 0...1, format: percent)
@@ -396,7 +397,8 @@ struct EditView: View {
     /// 标签/数值固定宽度且单行缩放，文字不重叠；防误触沿用 GuardedSlider
     private func paramRow(_ title: String, value: Binding<Double>,
                           range: ClosedRange<Double>,
-                          format: @escaping (Double) -> String) -> some View {
+                          format: @escaping (Double) -> String,
+                          resetValue: Double? = nil) -> some View {
         HStack(spacing: 8) {
             Text(title).font(.footnote)
                 .lineLimit(1).minimumScaleFactor(0.75)
@@ -408,6 +410,21 @@ struct EditView: View {
                 .lineLimit(1).minimumScaleFactor(0.8)
                 .foregroundStyle(.white.opacity(0.75))
                 .frame(width: 46, alignment: .trailing)
+            if let resetValue {
+                Button {
+                    value.wrappedValue = resetValue
+                    Haptics.impact(.light)
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(abs(value.wrappedValue - resetValue) < 0.01
+                                         ? .white.opacity(0.35) : Color.sunset)
+                        .frame(width: 28, height: 28)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .disabled(abs(value.wrappedValue - resetValue) < 0.01)
+                .accessibilityLabel("\(title)恢复默认")
+            }
         }
         .frame(height: 28)
     }
