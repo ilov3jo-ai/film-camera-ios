@@ -200,6 +200,41 @@ enum TextureStyle: String, CaseIterable, Identifiable, Equatable {
     }
 }
 
+/// 水印 / 时间戳显示方式（成片与预览共用 FilmProcessor.drawMarks 绘制）。
+enum MarkStyle: String, CaseIterable, Identifiable, Equatable {
+    case off        // 都不显示
+    case watermark  // 仅「Lumen Film」小水印（白字）
+    case date       // 仅日期戳（橙色，如 ’26 12 27）
+    case both       // 水印 + 日期戳上下两行
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .off: return "关闭"
+        case .watermark: return "水印"
+        case .date: return "日期"
+        case .both: return "水印+日期"
+        }
+    }
+    var showsWatermark: Bool { self == .watermark || self == .both }
+    var showsDate: Bool { self == .date || self == .both }
+}
+
+/// 水印 / 时间戳位置（both 时两行作为一个块贴同一角）。
+enum MarkPosition: String, CaseIterable, Identifiable, Equatable {
+    case bottomRight, bottomLeft, topRight, topLeft
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .bottomRight: return "右下"
+        case .bottomLeft: return "左下"
+        case .topRight: return "右上"
+        case .topLeft: return "左上"
+        }
+    }
+    var isRight: Bool { self == .bottomRight || self == .topRight }
+    var isTop: Bool { self == .topRight || self == .topLeft }
+}
+
 /// 用户可调的后期参数。拍摄预览与拍后编辑共用同一套，数值在 UI 上实时显示。
 struct FilmAdjustments: Equatable {
     var grain: Double = 0.5        // 颗粒强度 0...1
@@ -207,8 +242,39 @@ struct FilmAdjustments: Equatable {
     var halation: Double = 0.12     // 高光红晕 0...1
     var vignette: Double = 0.06    // 暗角 0...1
     var lightLeak: Double = 0.0    // 漏光 0...1
-    var dateStamp: Bool = true
-    var watermark: Bool = false    // 右下角小水印（设置页开关）
+    // 水印 / 时间戳（新模型）：默认仅日期，延续旧版 dateStamp=true 的行为
+    var markStyle: MarkStyle = .date
+    var markPosition: MarkPosition = .bottomRight
+    var customDateText: String = ""   // 自定义日期文字；空 = 自动日期（’yy MM dd）
+
+    /// 旧版兼容（迁移逻辑）：dateStamp / watermark 不再是存储属性，
+    /// 读写都映射到 markStyle，旧 UI 的 Toggle 绑定与 AppStorage 偏好
+    /// （preferDate / preferWatermark 依次赋值）无需改动即可迁移：
+    /// 两者都关 = .off，仅日期 = .date，仅水印 = .watermark，都开 = .both。
+    /// 注意：只关 dateStamp 时若原为 .both 会剩 .watermark（语义正确，
+    /// 缩略图等要全关请直接设 markStyle = .off）。
+    var dateStamp: Bool {
+        get { markStyle.showsDate }
+        set {
+            switch (newValue, markStyle.showsWatermark) {
+            case (true, true): markStyle = .both
+            case (true, false): markStyle = .date
+            case (false, true): markStyle = .watermark
+            case (false, false): markStyle = .off
+            }
+        }
+    }
+    var watermark: Bool {
+        get { markStyle.showsWatermark }
+        set {
+            switch (markStyle.showsDate, newValue) {
+            case (true, true): markStyle = .both
+            case (true, false): markStyle = .date
+            case (false, true): markStyle = .watermark
+            case (false, false): markStyle = .off
+            }
+        }
+    }
     var strength: Double = 0.9      // 模拟强度 0...1（选中风格时按 defaultStrength，UI 按 0...100 显示）
     var exposure: Double = 0       // 后期曝光 EV -2...2
     var contrast: Double = 1.0     // 对比倍率 0.7...1.3

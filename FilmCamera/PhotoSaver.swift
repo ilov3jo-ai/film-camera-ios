@@ -21,7 +21,7 @@ enum PhotoSaver {
         return String(format: "IMG_%04d", next)
     }
 
-    private static func options(filename: String) -> PHAssetResourceCreationOptions {
+    static func options(filename: String) -> PHAssetResourceCreationOptions {
         let options = PHAssetResourceCreationOptions()
         options.originalFilename = filename
         return options
@@ -66,7 +66,7 @@ enum PhotoSaver {
         return (data, "JPG")
     }
 
-    private static func isHEIF(_ data: Data) -> Bool {
+    static func isHEIF(_ data: Data) -> Bool {
         let head = [UInt8](data.prefix(12))
         guard head.count == 12 else { return false }
         let brand = String(bytes: head[8..<12], encoding: .ascii) ?? ""
@@ -84,6 +84,101 @@ enum PhotoSaver {
     /// 保存用位置：显式传入（拍摄瞬间）优先，否则取定位跟踪的最新新鲜位置
     private static func effectiveLocation(_ location: CLLocation?) -> CLLocation? {
         location ?? LocationTracker.shared.latestLocation
+    }
+
+    // MARK: EXIF GPS 嵌入 / 读取（APP 内相册文件自带地点，导出不丢）
+
+    /// 把 GPS 写进图片数据（JPEG/HEIC）的 EXIF GPS IFD，保留其余元数据
+    /// 与方向；无位置/坐标无效/编码失败时原样返回，绝不因写 GPS 丢照片。
+    /// 质量 0.92 与成片 renderJPEG 一致，避免二次编码明显掉画质。
+    static func embeddingGPS(_ location: CLLocation?, into data: Data) -> Data {
+        guard let location,
+              CLLocationCoordinate2DIsValid(location.coordinate),
+              location.horizontalAccuracy >= 0,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let type = CGImageSourceGetType(source) else { return data }
+        let count = CGImageSourceGetCount(source)
+        guard count > 0 else { return data }
+        let coord = location.coordinate
+        let utc = DateFormatter()
+        utc.locale = Locale(identifier: "en_US_POSIX")
+        utc.timeZone = TimeZone(secondsFromGMT: 0)
+        utc.dateFormat = "yyyy:MM:dd"
+        let dateStamp = utc.string(from: location.timestamp)
+        utc.dateFormat = "HH:mm:ss"
+        var gps: [CFString: Any] = [
+            kCGImagePropertyGPSVersion: [2, 3, 0, 0],
+            kCGImagePropertyGPSLatitude: abs(coord.latitude),
+            kCGImagePropertyGPSLatitudeRef: coord.latitude >= 0 ? "N" : "S",
+            kCGImagePropertyGPSLongitude: abs(coord.longitude),
+            kCGImagePropertyGPSLongitudeRef: coord.longitude >= 0 ? "E" : "W",
+            kCGImagePropertyGPSAltitude: abs(location.altitude),
+            kCGImagePropertyGPSAltitudeRef: location.altitude >= 0 ? 0 : 1,
+            kCGImagePropertyGPSDateStamp: dateStamp,
+            kCGImagePropertyGPSTimeStamp: utc.string(from: location.timestamp),
+            kCGImagePropertyGPSHPositioningError: location.horizontalAccuracy,
+        ]
+        if location.speed >= 0 {
+            gps[kCGImagePropertyGPSSpeed] = location.speed * 3.6   // m/s -> km/h
+            gps[kCGImagePropertyGPSSpeedRef] = "K"
+        }
+        if location.course >= 0 {
+            gps[kCGImagePropertyGPSImgDirection] = location.course
+            gps[kCGImagePropertyGPSImgDirectionRef] = "T"
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+                out as CFMutableData, type, count, nil) else { return data }
+        for index in 0..<count {
+            var props = (CGImageSourceCopyPropertiesAtIndex(source, index, nil)
+                            as? [CFString: Any]) ?? [:]
+            props[kCGImagePropertyGPSDictionary] = gps
+            props[kCGImageDestinationLossyCompressionQuality] = 0.92
+            CGImageDestinationAddImageFromSource(dest, source, index,
+                                                 props as CFDictionary)
+        }
+        guard CGImageDestinationFinalize(dest), out.length > 0 else { return data }
+        return out as Data
+    }
+
+    /// 从图片数据（JPEG/HEIC/DNG）的 EXIF GPS IFD 读回位置；
+    /// 无 GPS/坐标无效返回 nil。导出系统相册、相册图进编辑页都用它，
+    /// 保证地点随文件走、不靠内存里的拍摄状态。
+    static func gpsLocation(from data: Data) -> CLLocation? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+                as? [CFString: Any],
+              let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any],
+              let lat = (gps[kCGImagePropertyGPSLatitude] as? NSNumber)?.doubleValue,
+              let lon = (gps[kCGImagePropertyGPSLongitude] as? NSNumber)?.doubleValue
+        else { return nil }
+        let latitude = (gps[kCGImagePropertyGPSLatitudeRef] as? String) == "S"
+            ? -abs(lat) : abs(lat)
+        let longitude = (gps[kCGImagePropertyGPSLongitudeRef] as? String) == "W"
+            ? -abs(lon) : abs(lon)
+        let coordinate = CLLocationCoordinate2D(latitude: latitude,
+                                                longitude: longitude)
+        guard CLLocationCoordinate2DIsValid(coordinate) else { return nil }
+        var altitude = (gps[kCGImagePropertyGPSAltitude] as? NSNumber)?.doubleValue ?? 0
+        if (gps[kCGImagePropertyGPSAltitudeRef] as? NSNumber)?.intValue == 1 {
+            altitude = -abs(altitude)
+        }
+        // 精度缺失时给定位跟踪的档位（NearestTenMeters），
+        // 避免负精度让相册资产 location 被系统忽略
+        let accuracy = (gps[kCGImagePropertyGPSHPositioningError] as? NSNumber)?
+            .doubleValue ?? 10
+        var timestamp = Date()
+        if let date = gps[kCGImagePropertyGPSDateStamp] as? String,
+           let time = gps[kCGImagePropertyGPSTimeStamp] as? String {
+            let parser = DateFormatter()
+            parser.locale = Locale(identifier: "en_US_POSIX")
+            parser.timeZone = TimeZone(secondsFromGMT: 0)
+            parser.dateFormat = "yyyy:MM:dd HH:mm:ss"
+            timestamp = parser.date(from: "\(date) \(time)") ?? timestamp
+        }
+        return CLLocation(coordinate: coordinate, altitude: altitude,
+                          horizontalAccuracy: max(accuracy, 0),
+                          verticalAccuracy: -1, timestamp: timestamp)
     }
 
     /// 保存胶片处理后的静态图；如有 Live 视频，先把视频也套同一胶片管线再成对保存，
@@ -235,5 +330,221 @@ enum PhotoSaver {
         }
         if exporter.status == .completed { return outURL }
         throw exporter.error ?? NSError(domain: "FilmCamera", code: 3)
+    }
+}
+
+// MARK: - APP 内相册（Documents/AppAlbum）
+
+/// APP 内相册实现核：成片先落 App 沙盒，UI 浏览/编辑后再决定是否
+/// 导出系统相册。文件命名 IMG_时间戳（毫秒），RAW/Live 同基名配对：
+/// IMG_20261227_041700_123.JPG（或 .HEIC）+ 同名 .DNG / .MOV。
+/// 顶层 AppAlbum 与 PhotoSaver.AppAlbum 两个入口共用此实现。
+private enum AppAlbumCore {
+    private static let lock = NSLock()
+
+    static var directory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory,
+                                            in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = docs.appendingPathComponent("AppAlbum", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir,
+                                                 withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// 保存成片到 APP 内相册，返回主图 URL。
+    /// jpeg 实为 HEIF 数据时自动用 .HEIC 扩展名；rawData 存同名 .DNG，
+    /// liveMovieURL 复制为同名 .MOV（复制不移动，调用方临时文件自理）。
+    /// location（拍摄瞬间位置）写入主图 EXIF GPS，导出系统相册时读回；
+    /// 只认显式传入、不回退最新定位，免得编辑旧图盖上当前位置。
+    /// 任一步失败回滚已写文件，不留半套配对。
+    static func save(jpeg: Data, rawData: Data?, liveMovieURL: URL?,
+                     location: CLLocation? = nil) throws -> URL {
+        lock.lock(); defer { lock.unlock() }
+        let dir = directory
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd_HHmmss_SSS"
+        var base = "IMG_\(formatter.string(from: Date()))"
+        var suffix = 1
+        while FileManager.default.fileExists(
+                atPath: dir.appendingPathComponent(base + ".JPG").path)
+            || FileManager.default.fileExists(
+                atPath: dir.appendingPathComponent(base + ".HEIC").path) {
+            suffix += 1
+            base = "IMG_\(formatter.string(from: Date()))_\(suffix)"
+        }
+        let stillURL = dir.appendingPathComponent(
+            base + (PhotoSaver.isHEIF(jpeg) ? ".HEIC" : ".JPG"))
+        var written: [URL] = []
+        do {
+            // 地点随文件走：GPS 嵌入主图 EXIF（无位置时原样写）
+            try PhotoSaver.embeddingGPS(location, into: jpeg)
+                .write(to: stillURL, options: .atomic)
+            written.append(stillURL)
+            if let rawData {
+                let rawURL = dir.appendingPathComponent(base + ".DNG")
+                try rawData.write(to: rawURL, options: .atomic)
+                written.append(rawURL)
+            }
+            if let liveMovieURL {
+                let movieURL = dir.appendingPathComponent(base + ".MOV")
+                try FileManager.default.copyItem(at: liveMovieURL, to: movieURL)
+                written.append(movieURL)
+            }
+        } catch {
+            for url in written { try? FileManager.default.removeItem(at: url) }
+            throw error
+        }
+        return stillURL
+    }
+
+    /// 相册条目：只列主图（JPG/HEIC/PNG），DNG/MOV 是同名配对不单独
+    /// 成条，UI 按基名找配对文件；按文件名倒序 = 最新在前。
+    static func listItems() -> [URL] {
+        let dir = directory
+        let items = (try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil)) ?? []
+        return items
+            .filter { ["JPG", "JPEG", "HEIC", "PNG"].contains($0.pathExtension.uppercased()) }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
+
+    /// 导出到系统相册：主图走方向归一化 + HEIF 优先（同 PhotoSaver
+    /// 既有逻辑），同名 .MOV 自动作为 Live 配对、同名 .DNG 作为独立
+    /// RAW 资产一并导出；直接传 .MOV/.DNG 则只导出该文件本身。
+    /// 地点保留：主图 EXIF GPS 读回后写入资产 location（地图/地点
+    /// 可见）并重新嵌入导出文件（归一化重编码会剥 EXIF）；RAW 资产
+    /// 同地点；.MOV 读其 location metadata、.DNG 读其 EXIF GPS。
+    /// 保留 IMG_时间戳 原文件名；无相册权限时抛错。
+    static func exportToSystem(url: URL) async throws {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw NSError(domain: "FilmCamera", code: 10,
+                          userInfo: [NSLocalizedDescriptionKey: "文件不存在：\(url.lastPathComponent)"])
+        }
+        guard await PhotoSaver.requestAuthorization() else {
+            throw NSError(domain: "FilmCamera", code: 11,
+                          userInfo: [NSLocalizedDescriptionKey: "没有相册权限"])
+        }
+        let base = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension.uppercased()
+        if ext == "MOV" || ext == "MP4" {
+            let movieLocation = await Self.movieLocation(url: url)
+            try await PHPhotoLibrary.shared().performChanges {
+                let request = PHAssetCreationRequest.forAsset()
+                request.creationDate = Date()
+                request.location = movieLocation
+                let opts = PhotoSaver.options(filename: url.lastPathComponent)
+                opts.shouldMoveFile = false
+                request.addResource(with: .video, fileURL: url, options: opts)
+            }
+            return
+        }
+        if ext == "DNG" {
+            let data = try Data(contentsOf: url)
+            let rawLocation = PhotoSaver.gpsLocation(from: data)
+            try await PHPhotoLibrary.shared().performChanges {
+                let request = PHAssetCreationRequest.forAsset()
+                request.creationDate = Date()
+                request.location = rawLocation
+                request.addResource(with: .photo, data: data,
+                                    options: PhotoSaver.options(filename: url.lastPathComponent))
+            }
+            return
+        }
+        let originalData = try Data(contentsOf: url)
+        let still = PhotoSaver.normalizedStill(originalData)
+        let dir = url.deletingLastPathComponent()
+        let movieURL = dir.appendingPathComponent(base + ".MOV")
+        let rawURL = dir.appendingPathComponent(base + ".DNG")
+        let hasMovie = FileManager.default.fileExists(atPath: movieURL.path)
+        let rawData = FileManager.default.fileExists(atPath: rawURL.path)
+            ? try? Data(contentsOf: rawURL) : nil
+        // 地点以主图 EXIF 为准，主图无 GPS 时退而读 RAW 的
+        let exportLocation = PhotoSaver.gpsLocation(from: originalData)
+            ?? rawData.flatMap { PhotoSaver.gpsLocation(from: $0) }
+        // 归一化重编码会剥 EXIF，把 GPS 重新嵌入导出文件本身
+        let exportData = PhotoSaver.embeddingGPS(exportLocation, into: still.data)
+        try await PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetCreationRequest.forAsset()
+            request.creationDate = Date()
+            request.location = exportLocation
+            request.addResource(with: .photo, data: exportData,
+                                options: PhotoSaver.options(
+                                    filename: "\(base).\(still.fileExtension)"))
+            if hasMovie {
+                let opts = PhotoSaver.options(filename: "\(base).MOV")
+                opts.shouldMoveFile = false
+                request.addResource(with: .pairedVideo, fileURL: movieURL, options: opts)
+            }
+            if let rawData {
+                let rawRequest = PHAssetCreationRequest.forAsset()
+                rawRequest.creationDate = Date()
+                rawRequest.location = exportLocation
+                rawRequest.addResource(with: .photo, data: rawData,
+                                       options: PhotoSaver.options(filename: "\(base).DNG"))
+            }
+        }
+    }
+
+    /// 读视频 location metadata（ISO 6709，如 +31.2304+121.4737/，
+    /// 录制时由 CLLocation.iso6709String 写入）；无/解析失败返回 nil。
+    private static func movieLocation(url: URL) async -> CLLocation? {
+        let asset = AVURLAsset(url: url)
+        guard let items = try? await asset.load(.metadata) else { return nil }
+        for item in items where item.identifier == .commonIdentifierLocation {
+            guard let text = try? await item.load(.stringValue) else { continue }
+            // ISO 6709：纬度、经度各带符号，末尾可有海拔与 /
+            let pattern = #"^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)?/?$"#
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(
+                    in: text, range: NSRange(text.startIndex..., in: text)),
+                  let latRange = Range(match.range(at: 1), in: text),
+                  let lonRange = Range(match.range(at: 2), in: text),
+                  let latitude = Double(text[latRange]),
+                  let longitude = Double(text[lonRange]) else { continue }
+            let coordinate = CLLocationCoordinate2D(latitude: latitude,
+                                                    longitude: longitude)
+            guard CLLocationCoordinate2DIsValid(coordinate) else { continue }
+            var altitude = 0.0
+            if match.range(at: 3).location != NSNotFound,
+               let altRange = Range(match.range(at: 3), in: text) {
+                altitude = Double(text[altRange]) ?? 0
+            }
+            return CLLocation(coordinate: coordinate, altitude: altitude,
+                              horizontalAccuracy: 10, verticalAccuracy: -1,
+                              timestamp: Date())
+        }
+        return nil
+    }
+}
+
+/// APP 内相册 API（UI 直接用这个名字）。
+enum AppAlbum {
+    static var directory: URL { AppAlbumCore.directory }
+    static func save(jpeg: Data, rawData: Data?, liveMovieURL: URL?,
+                     location: CLLocation? = nil) throws -> URL {
+        try AppAlbumCore.save(jpeg: jpeg, rawData: rawData,
+                              liveMovieURL: liveMovieURL, location: location)
+    }
+    static func listItems() -> [URL] { AppAlbumCore.listItems() }
+    static func exportToSystem(url: URL) async throws {
+        try await AppAlbumCore.exportToSystem(url: url)
+    }
+}
+
+extension PhotoSaver {
+    /// 同顶层 AppAlbum，两个入口等价（防 UI 按 PhotoSaver.AppAlbum 接）。
+    enum AppAlbum {
+        static var directory: URL { AppAlbumCore.directory }
+        static func save(jpeg: Data, rawData: Data?, liveMovieURL: URL?,
+                         location: CLLocation? = nil) throws -> URL {
+            try AppAlbumCore.save(jpeg: jpeg, rawData: rawData,
+                                  liveMovieURL: liveMovieURL, location: location)
+        }
+        static func listItems() -> [URL] { AppAlbumCore.listItems() }
+        static func exportToSystem(url: URL) async throws {
+            try await AppAlbumCore.exportToSystem(url: url)
+        }
     }
 }

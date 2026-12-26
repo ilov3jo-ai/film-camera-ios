@@ -1,14 +1,13 @@
 import SwiftUI
 import CoreImage
-import Photos
 import UIKit
 
-/// 拍后编辑页：RAW/JPEG/相册导入统一入口。
+/// 拍后编辑页：RAW/JPEG/APP 相册选图统一入口，保存回 APP 内相册。
 /// 布局固定：图片占页面 2/3 高度，完整可见），下半为固定高度
 /// 面板、内容在面板内滚动，面板不会拉大盖图；顶栏与保存按钮固定。
 /// 可重新选择相机/风格（阵容来自 FilmStock.all，不硬编码），调节
 /// 颗粒（大小随强度联动）、曝光、对比、饱和、halation、暗角、
-/// 漏光、日期戳，实时预览后保存到相册。
+/// 漏光、水印/日期（样式/位置/文字可调），实时预览后保存到 APP 相册。
 struct EditView: View {
     let capture: CapturedPhoto
     let cubeCache: [String: CubeLUT]
@@ -20,8 +19,6 @@ struct EditView: View {
 
     @State private var previewImage: UIImage?
     @State private var isSaving = false
-    @State private var showsSaveOptions = false
-    enum SaveDestination { case system, app, both }
     @State private var toast: String?
     @State private var renderTask: Task<Void, Never>?
     /// 底部图标栏当前面板：风格/质感/调整（原生相册编辑式）
@@ -87,7 +84,6 @@ struct EditView: View {
     }
 
     var body: some View {
-        LiquidGlassContainer(spacing: 20) {
         GeometryReader { geo in
             // 图片至少占页面 2/3 高度，调整效果一眼可见；顶栏浮在图上
             // 并留安全区内边距不被刘海遮挡；下边统一高度面板
@@ -120,14 +116,6 @@ struct EditView: View {
                 .padding(.horizontal, 14)
                 .padding(.bottom, 6)
             }
-        }
-        }
-        .confirmationDialog("保存到哪里", isPresented: $showsSaveOptions,
-                            titleVisibility: .visible) {
-            Button("系统相册") { save(to: .system) }
-            Button("APP 内相册") { save(to: .app) }
-            Button("两者都保存") { save(to: .both) }
-            Button("取消", role: .cancel) {}
         }
         .onAppear { scheduleRender() }
         .onChange(of: stock) { _, _ in scheduleRender() }
@@ -166,7 +154,7 @@ struct EditView: View {
                 }
                 .disabled(isSaving)
                 Spacer(minLength: 8)
-                Button { showsSaveOptions = true } label: {
+                Button { save() } label: {
                     Group {
                         if isSaving {
                             ProgressView().tint(.black)
@@ -279,6 +267,22 @@ struct EditView: View {
             } else {
                 ProgressView().tint(.white)
             }
+        .overlay {
+            // 水印/日期预览叠层贴合图片实际显示矩形，位置与导出一致
+            if let previewImage {
+                GeometryReader { geo in
+                    let imageSize = previewImage.size
+                    let fit = min(geo.size.width / max(imageSize.width, 1),
+                                  geo.size.height / max(imageSize.height, 1))
+                    let fitted = CGSize(width: imageSize.width * fit,
+                                        height: imageSize.height * fit)
+                    MarkPreviewOverlay(adj: adj)
+                        .frame(width: fitted.width, height: fitted.height)
+                        .position(x: geo.size.width / 2, y: geo.size.height / 2)
+                }
+                .allowsHitTesting(false)
+            }
+        }
         }
         .frame(maxWidth: .infinity)
         .frame(height: height)
@@ -369,8 +373,8 @@ struct EditView: View {
             Divider().overlay(.white.opacity(0.15)).padding(.vertical, 3)
             toggleRow("原片（关模拟直拍）", isOn: $adj.originalMode)
             toggleRow("锐化", isOn: sharpeningBinding)
-            toggleRow("日期戳", isOn: $adj.dateStamp)
-            toggleRow("水印", isOn: $adj.watermark)
+            Divider().overlay(.white.opacity(0.15)).padding(.vertical, 3)
+            MarkControlsView(adj: $adj)
             Button {
                 adj = FilmAdjustments()
                 Haptics.impact(.medium)
@@ -444,7 +448,11 @@ struct EditView: View {
         }
     }
 
-    private func save(to destination: SaveDestination) {
+    /// 编辑保存与拍摄一致：先存 APP 内相册（RAW/Live 一并），
+    /// 不自动进系统相册；导出在相册查看页点「保存到系统相册」。
+    /// 导出 JPEG 像素 = 编辑底图（裁切后原图）尺寸，水印绘制
+    /// scale=1 修 439MP（见 MarkExportRenderer）。
+    private func save() {
         guard !isSaving else { return }
         isSaving = true
         toast = "冲洗保存中…"
@@ -454,22 +462,11 @@ struct EditView: View {
         // RAW 模式必存原片：编辑只生成新成片，RAW 数据原样保存、永不被覆盖
         let rawData = capture.rawData
         Task.detached(priority: .userInitiated) {
-            if destination != .app {
-                guard await PhotoSaver.requestAuthorization() else {
-                    await MainActor.run {
-                        isSaving = false
-                        toast = "相册权限未开启，请在系统设置里允许访问照片"
-                    }
-                    return
-                }
-            }
             let processed = FilmProcessor.shared.process(
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
                 seed: CGFloat.random(in: 0...100))
-            guard let jpeg = FilmProcessor.shared.renderJPEG(
-                processed,
-                dateStamp: currentAdj.originalMode ? false : currentAdj.dateStamp,
-                watermark: currentAdj.originalMode ? false : currentAdj.watermark) else {
+            guard let jpeg = MarkExportRenderer.jpeg(processed: processed,
+                                                     adj: currentAdj) else {
                 await MainActor.run {
                     isSaving = false
                     toast = "渲染失败，请重试"
@@ -477,20 +474,15 @@ struct EditView: View {
                 return
             }
             do {
-                if destination != .app {
-                    try await PhotoSaver.save(stillJPEG: jpeg, liveMovieURL: liveURL,
-                                              stock: currentStock, adj: currentAdj,
-                                              cubeLUT: lut, rawData: rawData)
-                }
-                if destination != .system {
-                    try Self.saveToAppAlbum(jpeg: jpeg, rawData: rawData)
-                }
+                // 地点沿用原拍摄位置（相册图进编辑时已从 EXIF 读回），
+                // 编辑保存不丢 GPS、也不盖当前位置
+                _ = try PhotoSaver.AppAlbum.save(jpeg: jpeg, rawData: rawData,
+                                                 liveMovieURL: liveURL,
+                                                 location: capture.location)
                 await MainActor.run {
                     isSaving = false
                     Haptics.success()
-                    toast = destination == .app ? "已保存到 APP 内相册"
-                        : destination == .both ? "已保存到系统相册和 APP 内相册"
-                        : "已保存到系统相册"
+                    toast = "已保存到 APP 内相册，可在相册页导出系统相册"
                     // 让用户看清保存成功再返回
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
                         dismiss()
@@ -504,44 +496,32 @@ struct EditView: View {
             }
         }
     }
-    /// APP 内相册：存 Documents/AppAlbum
-    private static func saveToAppAlbum(jpeg: Data, rawData: Data?) throws {
-        let dir = FileManager.default.urls(for: .documentDirectory,
-                                           in: .userDomainMask)[0]
-            .appendingPathComponent("AppAlbum", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir,
-                                                withIntermediateDirectories: true)
-        let base = PhotoSaver.nextBaseFilename()
-        try jpeg.write(to: dir.appendingPathComponent("\(base).JPG"),
-                       options: .atomic)
-        if let rawData {
-            try rawData.write(to: dir.appendingPathComponent("\(base).DNG"),
-                              options: .atomic)
-        }
-    }
 }
 
-// MARK: - App 自带相册（网格选图 -> 编辑页，不跳系统相册）
+// MARK: - APP 内置相册（拍摄先存这里，查看页才导出系统相册）
 
-/// 点拍摄页相册按钮进入：读取系统相册最近照片网格展示，
-/// 点任意一张进编辑页（胶片/质感/颗粒/调整），保存为新照片回系统相册。
+/// 点拍摄页相册按钮进入：只显示 APP 内相册（AppAlbum）照片，
+/// 不读系统相册。点图先看大图（放大拖动平移、下滑返回），
+/// 查看页点「保存到系统相册」才导出；点「编辑」进编辑页，
+/// 编辑保存生成新照片回 APP 相册。
 struct AlbumView: View {
     let cubeCache: [String: CubeLUT]
     let stock: FilmStock
     let adj: FilmAdjustments
     @Environment(\.dismiss) private var dismiss
 
-    @State private var assets: [PHAsset] = []
-    @State private var authStatus: PHAuthorizationStatus = .notDetermined
+    @State private var items: [URL] = []
     @State private var isLoading = true
     @State private var editingCapture: CapturedPhoto?
-    @State private var viewing: ViewingAsset?
-    @State private var openingID: String?
+    @State private var viewing: ViewingItem?
+    @State private var openingURL: URL?
     @State private var toast: String?
 
     private let columns = [GridItem(.flexible(), spacing: 3),
                            GridItem(.flexible(), spacing: 3),
                            GridItem(.flexible(), spacing: 3)]
+    private static let imageExtensions: Set<String> =
+        ["jpg", "jpeg", "heic", "heif", "png"]
 
     var body: some View {
         ZStack {
@@ -562,17 +542,17 @@ struct AlbumView: View {
             EditView(capture: capture, cubeCache: cubeCache, stock: stock, adj: adj)
         }
         .fullScreenCover(item: $viewing) { item in
-            PhotoViewerView(asset: item.asset) {
+            PhotoViewerView(url: item.url) {
                 // 先关看图页，再进编辑页，避免两个全屏呈现冲突
                 viewing = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    open(item.asset)
+                    open(item.url)
                 }
             }
         }
         .onChange(of: editingCapture?.id) { _, newID in
             // 编辑保存返回后刷新网格，新照片出现在最前面
-            if newID == nil { Task { await load(requestAuth: false) } }
+            if newID == nil { Task { await load() } }
         }
     }
 
@@ -588,8 +568,8 @@ struct AlbumView: View {
             }
             .accessibilityLabel("关闭相册")
             VStack(alignment: .leading, spacing: 2) {
-                Text("相册").font(.headline).foregroundStyle(.white)
-                Text("点照片先看大图，点「编辑」再调胶片、颗粒和参数")
+                Text("APP 相册").font(.headline).foregroundStyle(.white)
+                Text("照片先存这里，点大图可保存到系统相册或编辑")
                     .font(.caption2).foregroundStyle(.white.opacity(0.55))
                     .lineLimit(1).minimumScaleFactor(0.8)
             }
@@ -603,37 +583,25 @@ struct AlbumView: View {
             Spacer()
             ProgressView().tint(.white)
             Spacer()
-        } else if authStatus == .denied || authStatus == .restricted {
+        } else if items.isEmpty {
             Spacer()
             VStack(spacing: 14) {
                 Image(systemName: "photo.on.rectangle.angled")
                     .font(.system(size: 44, weight: .light))
                     .foregroundStyle(.white.opacity(0.8))
-                Text("相册权限未开启，无法显示照片")
+                Text("APP 相册还没有照片，拍一张会先存到这里")
                     .font(.subheadline).foregroundStyle(.white.opacity(0.85))
-                Button("去系统设置开启") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) {
-                        UIApplication.shared.open(url)
-                    }
-                }
-                .font(.subheadline.bold()).foregroundStyle(.black)
-                .padding(.horizontal, 20).padding(.vertical, 10)
-                .background(Color.sunset, in: Capsule())
+                    .multilineTextAlignment(.center)
             }
             .padding(28)
-            Spacer()
-        } else if assets.isEmpty {
-            Spacer()
-            Text("相册里还没有照片，先拍一张吧")
-                .font(.subheadline).foregroundStyle(.white.opacity(0.7))
             Spacer()
         } else {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 3) {
-                    ForEach(assets, id: \.localIdentifier) { asset in
-                        AlbumThumbnailView(asset: asset,
-                                           isOpening: openingID == asset.localIdentifier)
-                            .onTapGesture { viewing = ViewingAsset(asset: asset) }
+                    ForEach(items, id: \.path) { url in
+                        AlbumThumbnailView(url: url,
+                                           isOpening: openingURL == url)
+                            .onTapGesture { viewing = ViewingItem(url: url) }
                     }
                 }
                 .padding(.horizontal, 3)
@@ -641,85 +609,85 @@ struct AlbumView: View {
         }
     }
 
-    private func load(requestAuth: Bool = true) async {
-        if requestAuth {
-            authStatus = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-        } else {
-            authStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        }
-        guard authStatus == .authorized || authStatus == .limited else {
-            isLoading = false
-            return
-        }
-        let fetched: [PHAsset] = await Task.detached(priority: .userInitiated) {
-            let options = PHFetchOptions()
-            options.sortDescriptors = [NSSortDescriptor(key: "creationDate",
-                                                        ascending: false)]
-            options.fetchLimit = 300
-            let result = PHAsset.fetchAssets(with: .image, options: options)
-            var list: [PHAsset] = []
-            list.reserveCapacity(result.count)
-            result.enumerateObjects { asset, _, _ in list.append(asset) }
-            return list
+    private func load() async {
+        let fetched: [URL] = await Task.detached(priority: .userInitiated) {
+            PhotoSaver.AppAlbum.listItems()
+                .filter { Self.imageExtensions.contains($0.pathExtension.lowercased()) }
+                .sorted { lhs, rhs in
+                    let l = (try? lhs.resourceValues(
+                        forKeys: [.contentModificationDateKey]))?
+                        .contentModificationDate ?? .distantPast
+                    let r = (try? rhs.resourceValues(
+                        forKeys: [.contentModificationDateKey]))?
+                        .contentModificationDate ?? .distantPast
+                    return l > r
+                }
         }.value
-        assets = fetched
+        items = fetched
         isLoading = false
     }
 
-    /// 点图：取原图数据（iCloud 照片允许联网下载）进编辑页
-    private func open(_ asset: PHAsset) {
-        guard openingID == nil else { return }
-        openingID = asset.localIdentifier
+    /// 点「编辑」：读 APP 相册原图（同名 RAW/Live 伴随文件一并带上）
+    /// 进编辑页。Live 先复制到临时文件，避免编辑保存时原伴随文件被移走。
+    private func open(_ url: URL) {
+        guard openingURL == nil else { return }
+        openingURL = url
         toast = nil
-        Task {
-            let data = await Self.imageData(for: asset)
-            openingID = nil
-            guard let data,
-                  let ci = CIImage(data: data,
-                                   options: [.applyOrientationProperty: true,
-                                             .colorSpace: CGColorSpaceCreateDeviceRGB()]) else {
-                toast = "这张照片无法读取，请重试"
-                return
+        Task.detached(priority: .userInitiated) {
+            let data = try? Data(contentsOf: url)
+            let base = url.deletingPathExtension()
+            let rawURL = base.appendingPathExtension("DNG")
+            let rawData = try? Data(contentsOf: rawURL)
+            var liveCopy: URL?
+            let liveURL = base.appendingPathExtension("MOV")
+            if FileManager.default.fileExists(atPath: liveURL.path) {
+                let copy = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("live-edit-\(UUID().uuidString).MOV")
+                if (try? FileManager.default.copyItem(at: liveURL, to: copy)) != nil {
+                    liveCopy = copy
+                }
             }
-            let isRaw = data.count > 4 && (data[0] == 0x49 && data[1] == 0x49
-                                           || data[0] == 0x4D && data[1] == 0x4D)
-            editingCapture = CapturedPhoto(orientedImage: ci,
-                                           rawData: isRaw ? data : nil,
-                                           liveURL: nil,
-                                           size: ci.extent.size,
-                                           isRAW: isRaw)
-        }
-    }
-
-    private static func imageData(for asset: PHAsset) async -> Data? {
-        let options = PHImageRequestOptions()
-        options.isNetworkAccessAllowed = true
-        options.deliveryMode = .highQualityFormat
-        options.version = .current
-        return await withCheckedContinuation { continuation in
-            var resumed = false
-            let lock = NSLock()
-            PHImageManager.default().requestImageDataAndOrientation(
-                for: asset, options: options) { data, _, _, _ in
-                lock.lock()
-                let shouldResume = !resumed
-                resumed = true
-                lock.unlock()
-                if shouldResume { continuation.resume(returning: data) }
+            await MainActor.run {
+                openingURL = nil
+                guard let data,
+                      let ci = CIImage(data: data,
+                                       options: [.applyOrientationProperty: true,
+                                                 .colorSpace: CGColorSpaceCreateDeviceRGB()]) else {
+                    toast = "这张照片无法读取，请重试"
+                    return
+                }
+                let isRaw = rawData != nil
+                    || (data.count > 4 && (data[0] == 0x49 && data[1] == 0x49
+                                           || data[0] == 0x4D && data[1] == 0x4D))
+                editingCapture = CapturedPhoto(
+                    orientedImage: ci,
+                    rawData: rawData,
+                    liveURL: liveCopy,
+                    size: ci.extent.size,
+                    isRAW: isRaw,
+                    // 原图 EXIF GPS 读回，编辑保存时写回新成片
+                    location: PhotoSaver.gpsLocation(from: data))
             }
         }
     }
 }
 
-/// 相册网格缩略图：异步加载，滑走取消，避免串图/卡顿
+/// 相册网格缩略图：ImageIO 降采样异步加载；RAW/Live 伴随文件角标
 private struct AlbumThumbnailView: View {
-    let asset: PHAsset
+    let url: URL
     var isOpening: Bool = false
     @State private var image: UIImage?
-    @State private var requestID: PHImageRequestID?
+
+    private var hasRaw: Bool {
+        FileManager.default.fileExists(
+            atPath: url.deletingPathExtension().appendingPathExtension("DNG").path)
+    }
+    private var hasLive: Bool {
+        FileManager.default.fileExists(
+            atPath: url.deletingPathExtension().appendingPathExtension("MOV").path)
+    }
 
     var body: some View {
-        // 固定方形单元格，图片填充裁切，网格不重合不跳动
         Color.white.opacity(0.08)
             .aspectRatio(1, contentMode: .fit)
             .overlay {
@@ -729,6 +697,16 @@ private struct AlbumThumbnailView: View {
                 } else {
                     Image(systemName: "photo")
                         .foregroundStyle(.white.opacity(0.35))
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if hasRaw || hasLive {
+                    Text(hasRaw && hasLive ? "RAW · LIVE" : hasRaw ? "RAW" : "LIVE")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .liquidGlass(cornerRadius: 999)
+                        .padding(5)
                 }
             }
             .overlay {
@@ -741,112 +719,230 @@ private struct AlbumThumbnailView: View {
             }
             .clipped()
             .contentShape(Rectangle())
-        .onAppear { loadThumbnail() }
-        .onDisappear {
-            if let requestID {
-                PHImageManager.default().cancelImageRequest(requestID)
+            .task(id: url.path) {
+                guard image == nil else { return }
+                let target = url
+                image = await Task.detached(priority: .utility) {
+                    ExportImageNormalizer.downsampledImage(url: target,
+                                                           maxPixelSize: 420)
+                }.value
             }
-        }
-    }
-
-    private func loadThumbnail() {
-        guard image == nil else { return }
-        let options = PHImageRequestOptions()
-        options.deliveryMode = .opportunistic
-        options.resizeMode = .fast
-        options.isNetworkAccessAllowed = true
-        requestID = PHImageManager.default().requestImage(
-            for: asset,
-            targetSize: CGSize(width: 360, height: 360),
-            contentMode: .aspectFill,
-            options: options) { result, _ in
-            guard let result else { return }
-            DispatchQueue.main.async { image = result }
-        }
     }
 }
 
-/// 相册看图项（PHAsset 非 Identifiable，包一层供 fullScreenCover）
-private struct ViewingAsset: Identifiable {
-    let asset: PHAsset
-    var id: String { asset.localIdentifier }
+/// 相册看图项（URL 包一层供 fullScreenCover）
+private struct ViewingItem: Identifiable {
+    let url: URL
+    var id: String { url.path }
 }
 
-/// 相册大图预览：先看图（可捏合放大），点「编辑」才进编辑页（Fu 要求）
+/// 相册大图预览：捏合/双击放大，放大后拖动平移看其他区域（带边界），
+/// 未放大时下滑关闭返回；「保存到系统相册」才导出，「编辑」进编辑页。
 private struct PhotoViewerView: View {
-    let asset: PHAsset
+    let url: URL
     var onEdit: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
     @State private var scale: CGFloat = 1
     @State private var baseScale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var baseOffset: CGSize = .zero
+    /// 未放大下滑关闭的跟随位移
+    @State private var dismissOffset: CGFloat = 0
+    @State private var isExporting = false
+    @State private var toast: String?
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            if let image {
-                Image(uiImage: image)
-                    .resizable().scaledToFit()
-                    .scaleEffect(scale)
-                    .gesture(MagnificationGesture()
-                        .onChanged { scale = min(max(baseScale * $0, 1), 4) }
-                        .onEnded { _ in baseScale = scale })
-                    .onTapGesture(count: 2) {
-                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                            scale = scale > 1 ? 1 : 2
-                            baseScale = scale
-                        }
-                    }
-            } else {
-                ProgressView().tint(.white)
-            }
-            VStack {
-                HStack {
-                    Button { dismiss() } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
-                            .liquidGlass(cornerRadius: 999, interactive: true)
-                    }
-                    .accessibilityLabel("返回相册")
-                    Spacer()
+        GeometryReader { geo in
+            ZStack {
+                Color.black.opacity(1 - min(dismissOffset / 420, 0.45))
+                    .ignoresSafeArea()
+                if let image {
+                    Image(uiImage: image)
+                        .resizable().scaledToFit()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .scaleEffect(scale)
+                        .offset(x: offset.width,
+                                y: offset.height + dismissOffset)
+                        .gesture(dragGesture(container: geo.size, image: image))
+                        .simultaneousGesture(magnificationGesture(
+                            container: geo.size, image: image))
+                        .onTapGesture(count: 2) { toggleZoom() }
+                } else {
+                    ProgressView().tint(.white)
                 }
-                Spacer()
-                Button { onEdit() } label: {
-                    Label("编辑", systemImage: "slider.horizontal.3")
-                        .font(.headline).foregroundStyle(.black)
-                        .padding(.horizontal, 34).padding(.vertical, 13)
-                        .background(Color.sunset, in: Capsule())
-                }
-                .accessibilityLabel("编辑这张照片")
+                chrome
             }
-            .padding(.horizontal, 18).padding(.vertical, 14)
         }
         .task { await loadImage() }
     }
 
-    private func loadImage() async {
-        let options = PHImageRequestOptions()
-        options.deliveryMode = .highQualityFormat
-        options.isNetworkAccessAllowed = true
-        let result: UIImage? = await withCheckedContinuation { continuation in
-            var resumed = false
-            let lock = NSLock()
-            PHImageManager.default().requestImage(
-                for: asset,
-                targetSize: CGSize(width: 1800, height: 1800),
-                contentMode: .aspectFit,
-                options: options) { image, info in
-                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                if degraded { return }
-                lock.lock()
-                let shouldResume = !resumed
-                resumed = true
-                lock.unlock()
-                if shouldResume { continuation.resume(returning: image) }
+    private var chrome: some View {
+        VStack {
+            HStack {
+                Button { dismiss() } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .accessibilityLabel("返回相册")
+                Spacer()
+                if scale > 1.01 {
+                    Text(String(format: "%.1f×", scale))
+                        .font(.caption.bold().monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .liquidGlass(cornerRadius: 999)
+                }
+            }
+            Spacer()
+            if let toast {
+                Text(toast)
+                    .font(.footnote).foregroundStyle(.white)
+                    .lineLimit(2).multilineTextAlignment(.center)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .liquidGlass(cornerRadius: 999)
+                    .padding(.bottom, 10)
+            }
+            HStack(spacing: 12) {
+                Button {
+                    exportToSystem()
+                } label: {
+                    Group {
+                        if isExporting {
+                            ProgressView().tint(.white)
+                        } else {
+                            Label("保存到系统相册", systemImage: "square.and.arrow.down")
+                                .font(.headline).foregroundStyle(.white)
+                        }
+                    }
+                    .padding(.horizontal, 22).padding(.vertical, 13)
+                    .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .disabled(isExporting)
+                .accessibilityLabel("保存到系统相册")
+                Button { onEdit() } label: {
+                    Label("编辑", systemImage: "slider.horizontal.3")
+                        .font(.headline).foregroundStyle(.black)
+                        .padding(.horizontal, 30).padding(.vertical, 13)
+                        .background(Color.sunset, in: Capsule())
+                }
+                .accessibilityLabel("编辑这张照片")
+            }
+            .opacity(dismissOffset > 8 ? 0.25 : 1)
+        }
+        .padding(.horizontal, 18).padding(.vertical, 14)
+    }
+
+    // MARK: 手势（放大平移与下滑关闭不冲突）
+
+    private func magnificationGesture(container: CGSize,
+                                      image: UIImage) -> some Gesture {
+        MagnificationGesture()
+            .onChanged { value in
+                scale = min(max(baseScale * value, 1), 5)
+                offset = clamped(offset, scale: scale,
+                                 container: container, image: image)
+            }
+            .onEnded { _ in
+                baseScale = scale
+                if scale <= 1.01 {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        scale = 1
+                        offset = .zero
+                    }
+                    baseScale = 1
+                    baseOffset = .zero
+                } else {
+                    baseOffset = offset
+                }
+            }
+    }
+
+    private func dragGesture(container: CGSize, image: UIImage) -> some Gesture {
+        DragGesture(minimumDistance: 8)
+            .onChanged { value in
+                if scale > 1.01 {
+                    // 放大时拖动 = 平移看其他区域，夹在边界内
+                    offset = clamped(
+                        CGSize(width: baseOffset.width + value.translation.width,
+                               height: baseOffset.height + value.translation.height),
+                        scale: scale, container: container, image: image)
+                } else if value.translation.height > 0
+                            && abs(value.translation.height)
+                                > abs(value.translation.width) {
+                    // 未放大下滑 = 跟随关闭
+                    dismissOffset = value.translation.height
+                }
+            }
+            .onEnded { value in
+                if scale > 1.01 {
+                    baseOffset = offset
+                } else if dismissOffset > 110
+                            || value.predictedEndTranslation.height > 220 {
+                    dismiss()
+                } else {
+                    withAnimation(.spring(response: 0.38, dampingFraction: 0.85)) {
+                        dismissOffset = 0
+                    }
+                }
+            }
+    }
+
+    private func toggleZoom() {
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            if scale > 1.01 {
+                scale = 1
+                offset = .zero
+            } else {
+                scale = 2.5
             }
         }
-        image = result
+        baseScale = scale
+        baseOffset = offset
+    }
+
+    /// 平移边界：放大后图片超出容器的部分才可平移，边缘不露黑边外
+    private func clamped(_ proposed: CGSize, scale: CGFloat,
+                         container: CGSize, image: UIImage) -> CGSize {
+        let imageSize = image.size
+        guard imageSize.width > 0, imageSize.height > 0 else { return .zero }
+        let fit = min(container.width / imageSize.width,
+                      container.height / imageSize.height)
+        let displayed = CGSize(width: imageSize.width * fit * scale,
+                               height: imageSize.height * fit * scale)
+        let maxX = max(0, (displayed.width - container.width) / 2)
+        let maxY = max(0, (displayed.height - container.height) / 2)
+        return CGSize(width: min(max(proposed.width, -maxX), maxX),
+                      height: min(max(proposed.height, -maxY), maxY))
+    }
+
+    private func exportToSystem() {
+        guard !isExporting else { return }
+        isExporting = true
+        toast = nil
+        let target = url
+        Task {
+            do {
+                try await PhotoSaver.AppAlbum.exportToSystem(url: target)
+                isExporting = false
+                Haptics.success()
+                toast = "已保存到系统相册"
+            } catch {
+                isExporting = false
+                toast = "导出失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func loadImage() async {
+        let target = url
+        image = await Task.detached(priority: .userInitiated) {
+            // 看图降采样到 2600px：放大看细节够用，不把 48MP 全图进内存
+            ExportImageNormalizer.downsampledImage(url: target, maxPixelSize: 2600)
+        }.value
+        if image == nil { toast = "这张照片无法读取" }
     }
 }

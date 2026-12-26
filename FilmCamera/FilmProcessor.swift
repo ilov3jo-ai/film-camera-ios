@@ -35,8 +35,10 @@ final class FilmProcessor {
         guard extent.width > 0, extent.height > 0,
               extent.width.isFinite, extent.height.isFinite else { return input }
 
-        // 原片：一键关闭全部模拟/质感/颗粒/暗角/光圈直拍；
+        // 原片：一键关闭全部模拟/质感/颗粒/暗角直拍；
         // 默认无锐化，只有用户在原片页主动开锐化才轻微锐化。
+        // 光圈景深不属于胶片模拟：用户主动拨到 f/8 以下时原片也生效
+        // （默认 f/8 = 全清晰，不拨不动原片）。
         if adj.originalMode {
             var out = input
             if adj.sharpeningEnabled {
@@ -44,8 +46,9 @@ final class FilmProcessor {
                     kCIInputRadiusKey: max(1.5, extent.width / 900.0),
                     kCIInputIntensityKey: 0.65])
             }
+            out = applyAperture(out, adj: adj, extent: extent)
             if zebra { out = applyZebra(out, extent: extent) }
-            return out.cropped(to: extent)
+            return checkedSize(out, extent: extent, stage: "original")
         }
 
         // 0) 后期曝光（EV），预览/编辑实时生效
@@ -131,7 +134,7 @@ final class FilmProcessor {
                 "inputRadius1": max(extent.width, extent.height) * 0.9,
                 "inputColor0": CIColor(red: 1.0, green: 0.45, blue: 0.15, alpha: adj.lightLeak * 0.85),
                 "inputColor1": CIColor(red: 1.0, green: 0.2, blue: 0.05, alpha: 0)])?.outputImage else {
-                return img.cropped(to: extent)
+                return checkedSize(img, extent: extent, stage: "lightLeak")
             }
             img = leak.applyingFilter("CIScreenBlendMode",
                                       parameters: [kCIInputBackgroundImageKey: img])
@@ -179,7 +182,7 @@ final class FilmProcessor {
             ? (adj.texture == .grain ? adj.grain * 1.1 : stock.grain * adj.grain * 2) : 0
         if grainAmount > 0.01 {
             guard var noise = CIFilter(name: "CIRandomGenerator")?.outputImage else {
-                return img.cropped(to: extent)
+                return checkedSize(img, extent: extent, stage: "grain")
             }
             // 颗粒大小独立可调：grainSize 0=细腻 1=粗颗粒
             let baseScale = max(1.0, extent.width / 1400.0)
@@ -200,7 +203,26 @@ final class FilmProcessor {
         }
 
         if zebra { img = applyZebra(img, extent: extent) }
-        return img.cropped(to: extent)
+        return checkedSize(img, extent: extent, stage: "process")
+    }
+
+    /// 尺寸不变式：管线输出像素尺寸必须恒等于输入 extent，任何滤镜
+    /// （模糊扩边、噪声缩放、渐变无限 extent）都不得放大像素。
+    /// 439MP bug（18144×24192 = 48MP 原图 3 倍）根源不在这里，而在
+    /// drawMarks 旧实现：UIGraphicsImageRenderer(size:) 默认 scale =
+    /// 屏幕 scale（3x），size 又是像素数，于是位图被放大 3 倍；
+    /// 已在 drawMarks 固定 format.scale = 1 并按像素尺寸建画布。
+    /// 这里再加断言+日志兜底，尺寸一变立刻能在日志里定位阶段。
+    private func checkedSize(_ img: CIImage, extent: CGRect, stage: String) -> CIImage {
+        let out = img.cropped(to: extent)
+        if out.extent.size != extent.size {
+            NSLog("[LumenFilm] size mismatch stage=%@ in=%@ out=%@",
+                  stage, NSStringFromCGSize(extent.size),
+                  NSStringFromCGSize(out.extent.size))
+            assertionFailure("FilmProcessor size mismatch at \(stage): "
+                + "\(extent.size) -> \(out.extent.size)")
+        }
+        return out
     }
 
     /// 过曝斑马纹：亮度 >0.95 区域叠红白斜纹（仅预览，不进成片）
@@ -327,26 +349,39 @@ final class FilmProcessor {
         return out
     }
 
-    /// 模拟光圈景深：径向遮罩混合模糊层（中心清晰、边缘虚化）。
-    /// 真镜头光圈固定，这是仿原生 ƒ 景深滑杆的近似效果。
+    /// 模拟光圈景深（真有效）：径向渐变遮罩混合高斯模糊层，中心主体
+    /// 保持清晰、边缘/背景虚化。管线签名没有深度图输入（预览帧与成片
+    /// 都不带），故用径向 mask 近似仿原生 ƒ 景深滑杆；以后若接入
+    /// 深度图，在此替换 mask 来源即可，强度映射不变。
+    /// 映射（log2 光圈档位）：f/8 及以上 amount=0 基本全清晰不处理；
+    /// f/5.6 轻微、f/4 明显、f/2.8 强、f/1.4 边缘近乎全虚。
+    /// 半径与遮罩 alpha 相对 extent 计算，预览（~960px 宽）与成片
+    /// （全分辨率）走同一函数、观感一致。
     private func applyAperture(_ img: CIImage, adj: FilmAdjustments,
                                extent: CGRect) -> CIImage {
         let f = min(max(adj.aperture, 1.4), 16)
-        guard f < 7.9 else { return img }
-        // f/1.4 -> 1（最虚），f/8 -> 0
+        guard f < 7.9 else { return img }   // f/8+ 全清晰，零开销
+        // f/1.4 -> 1（最虚），f/8 -> 0，按档位线性
         let amount = CGFloat((log2(8.0) - log2(f)) / (log2(8.0) - log2(1.4)))
         let maxSide = max(extent.width, extent.height)
+        let minSide = min(extent.width, extent.height)
+        // 模糊半径：f/1.4 约长边 2.4%（成片 ~190px、预览 ~30px，肉眼
+        // 明显），f/4 约 1%，f/5.6 约 0.6%；指数让小光圈段变化更陡。
+        let radius = maxSide * (0.003 + 0.021 * pow(amount, 1.2))
         let blurred = img.clampedToExtent()
             .applyingFilter("CIGaussianBlur",
-                            parameters: [kCIInputRadiusKey: maxSide * 0.012 * amount])
+                            parameters: [kCIInputRadiusKey: radius])
             .cropped(to: extent)
-        // 径向遮罩：中心 alpha 0（清晰），边缘 alpha=amount*0.9（虚化）
+        // 径向遮罩：中心 27% 短边内 alpha 0（主体不糊），向外渐变到
+        // 四角附近 alpha 峰值（f/1.4≈0.97 近乎全虚，f/4≈0.5，f/5.6≈0.26）
+        let peakAlpha = min(0.97, amount * 1.25)
+        let cornerDistance = hypot(extent.width, extent.height) / 2
         guard let mask = CIFilter(name: "CIRadialGradient", parameters: [
             "inputCenter": CIVector(x: extent.midX, y: extent.midY),
-            "inputRadius0": min(extent.width, extent.height) * 0.28,
-            "inputRadius1": maxSide * 0.72,
+            "inputRadius0": minSide * 0.27,
+            "inputRadius1": cornerDistance * 0.95,
             "inputColor0": CIColor(red: 0, green: 0, blue: 0, alpha: 0),
-            "inputColor1": CIColor(red: 0, green: 0, blue: 0, alpha: amount * 0.9)])?.outputImage
+            "inputColor1": CIColor(red: 0, green: 0, blue: 0, alpha: peakAlpha)])?.outputImage
         else { return img }
         let keyed = blurred.applyingFilter("CIBlendWithAlphaMask", parameters: [
             kCIInputBackgroundImageKey: img,
@@ -367,69 +402,170 @@ final class FilmProcessor {
 
     // MARK: - 渲染导出
 
-    /// 渲染为 JPEG Data（可带日期戳）
+    /// 渲染为 JPEG Data（新模型：按 adj.markStyle/markPosition/
+    /// customDateText 绘制水印/时间戳；原片模式不画，与旧调用方一致）。
+    /// 输出像素尺寸恒等于输入 extent（见 checkedSize / drawMarks）。
+    func renderJPEG(_ image: CIImage, quality: CGFloat = 0.92,
+                    adj: FilmAdjustments) -> Data? {
+        if adj.originalMode || adj.markStyle == .off {
+            return renderJPEG(image, quality: quality, draw: nil)
+        }
+        return renderJPEG(image, quality: quality) { ui in
+            Self.drawMarks(on: ui, adj: adj)
+        }
+    }
+
+    /// 渲染为 JPEG Data（旧签名兼容：日期右下、水印左下，位置与旧版
+    /// 一致；新 UI 请改用 renderJPEG(_:quality:adj:)）。
     func renderJPEG(_ image: CIImage, quality: CGFloat = 0.92,
                     dateStamp: Bool = false, watermark: Bool = false) -> Data? {
-        guard image.extent.width > 0, image.extent.height > 0,
-              image.extent.width.isFinite, image.extent.height.isFinite else { return nil }
-        // 无日期戳/水印时直接 CIContext 写 JPEG，避免 48MP 全图转 UIImage 爆内存
-        if !dateStamp && !watermark {
+        guard dateStamp || watermark else {
+            return renderJPEG(image, quality: quality, draw: nil)
+        }
+        return renderJPEG(image, quality: quality) { ui in
+            var out = ui
+            if dateStamp {
+                out = Self.drawMarks(on: out, style: .date, position: .bottomRight,
+                                     customDateText: "")
+            }
+            if watermark {
+                out = Self.drawMarks(on: out, style: .watermark, position: .bottomLeft,
+                                     customDateText: "")
+            }
+            return out
+        }
+    }
+
+    private func renderJPEG(_ image: CIImage, quality: CGFloat,
+                            draw: ((UIImage) -> UIImage)?) -> Data? {
+        let extent = image.extent
+        guard extent.width > 0, extent.height > 0,
+              extent.width.isFinite, extent.height.isFinite else { return nil }
+        let cropped = image.cropped(to: extent)
+        // 无水印/时间戳时直接 CIContext 写 JPEG，避免 48MP 全图转 UIImage 爆内存
+        guard let draw else {
             return try? context.jpegRepresentation(
-                of: image, colorSpace: CGColorSpaceCreateDeviceRGB(),
+                of: cropped, colorSpace: CGColorSpaceCreateDeviceRGB(),
                 options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality])
         }
-        guard let cg = context.createCGImage(image, from: image.extent) else { return nil }
-        var ui = UIImage(cgImage: cg)
-        if dateStamp { ui = Self.drawDateStamp(on: ui) }
-        if watermark { ui = Self.drawWatermark(on: ui) }
+        guard let cg = context.createCGImage(cropped, from: extent) else { return nil }
+        // 容忍 extent 小数取整的 1px 误差，只抓倍数级放大
+        if abs(CGFloat(cg.width) - extent.width) > 1
+            || abs(CGFloat(cg.height) - extent.height) > 1 {
+            NSLog("[LumenFilm] renderJPEG size mismatch extent=%@ cg=%dx%d",
+                  NSStringFromCGSize(extent.size), cg.width, cg.height)
+            assertionFailure("renderJPEG size mismatch: \(extent.size) -> \(cg.width)x\(cg.height)")
+        }
+        let ui = draw(UIImage(cgImage: cg))
         return ui.jpegData(compressionQuality: quality)
     }
 
-    static func drawWatermark(on image: UIImage) -> UIImage {
-        let size = image.size
-        return UIGraphicsImageRenderer(size: size).image { _ in
-            image.draw(at: .zero)
-            let fontSize = max(22, size.width * 0.024)
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: fontSize, weight: .semibold),
-                .foregroundColor: UIColor.white.withAlphaComponent(0.75)]
-            let text = "Lumen Film" as NSString
-            let textSize = text.size(withAttributes: attrs)
-            text.draw(at: CGPoint(x: size.width * 0.04,
-                                  y: size.height - textSize.height - size.height * 0.03),
-                      withAttributes: attrs)
-        }
+    // MARK: - 水印 / 时间戳（预览与成片同一函数）
+
+    /// 唯一绘制入口：预览（把预览帧转 UIImage 后调用）与成片
+    /// （renderJPEG）都走这里，字号/边距全部相对图宽计算，所见即所得。
+    static func drawMarks(on image: UIImage, adj: FilmAdjustments,
+                          date: Date = Date()) -> UIImage {
+        drawMarks(on: image, style: adj.markStyle, position: adj.markPosition,
+                  customDateText: adj.customDateText, date: date)
     }
 
-    static func drawDateStamp(on image: UIImage) -> UIImage {
-        let size = image.size
-        let renderer = UIGraphicsImageRenderer(size: size)
-        return renderer.image { _ in
-            image.draw(at: .zero)
-            let formatter = DateFormatter()
-            // 引号必须成对闭合：'\u{2019}' 是字面量 ’，yy MM dd 才是格式字段。
-            // 之前写成 "'\u{2019}yy MM dd" 引号未闭合，整串被当字面量输出。
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.calendar = Calendar(identifier: .gregorian)
-            formatter.dateFormat = "'\u{2019}'yy MM dd"
-            let text = formatter.string(from: Date())
-            let fontSize = max(28, size.width * 0.032)
-            let font = UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .bold)
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: UIColor(red: 1.0, green: 0.55, blue: 0.1, alpha: 0.92),
-                .shadow: {
-                    let s = NSShadow()
-                    s.shadowColor = UIColor(red: 1, green: 0.3, blue: 0, alpha: 0.8)
-                    s.shadowBlurRadius = fontSize * 0.25
-                    s.shadowOffset = .zero
-                    return s
-                }()]
-            let textSize = (text as NSString).size(withAttributes: attrs)
-            let origin = CGPoint(x: size.width - textSize.width - size.width * 0.045,
-                                 y: size.height - textSize.height - size.height * 0.035)
-            (text as NSString).draw(at: origin, withAttributes: attrs)
+    /// 正常小字：字号 = 图宽 2.2%（无最小字号下限，预览缩略图上也
+    /// 按比例缩小，不再出现旧版 max(28,…) 在小图上占满屏的问题）；
+    /// 水印白字、日期橙色等宽数字，轻阴影保证亮背景可读；
+    /// 边距 = 图宽 3.5%（纵向按短边，避免横图边距过大）。
+    /// both 时水印在上、日期在下，两行右/左对齐成块贴所选角。
+    /// 画布按像素尺寸建且 format.scale 固定 1：输出像素数恒等于
+    /// 输入像素数（旧版默认 scale=屏幕 3x 把 48MP 放大成 439MP）。
+    static func drawMarks(on image: UIImage, style: MarkStyle,
+                          position: MarkPosition, customDateText: String,
+                          date: Date = Date()) -> UIImage {
+        guard style != .off else { return image }
+        // 像素尺寸（size 是点，乘 scale 才是像素；方向已含在 size 里）
+        let pixelSize = CGSize(width: (image.size.width * image.scale).rounded(),
+                               height: (image.size.height * image.scale).rounded())
+        guard pixelSize.width > 0, pixelSize.height > 0 else { return image }
+
+        let fontSize = pixelSize.width * 0.022
+        let shadow = NSShadow()
+        shadow.shadowColor = UIColor.black.withAlphaComponent(0.35)
+        shadow.shadowBlurRadius = fontSize * 0.12
+        shadow.shadowOffset = CGSize(width: 0, height: fontSize * 0.04)
+
+        var lines: [(text: NSString, attrs: [NSAttributedString.Key: Any])] = []
+        if style.showsWatermark {
+            lines.append(("Lumen Film", [
+                .font: UIFont.systemFont(ofSize: fontSize, weight: .semibold),
+                .foregroundColor: UIColor.white.withAlphaComponent(0.88),
+                .shadow: shadow]))
         }
+        if style.showsDate {
+            let custom = customDateText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text: String
+            if custom.isEmpty {
+                let formatter = DateFormatter()
+                // 引号必须成对闭合：'\u{2019}' 是字面量 ’，yy MM dd 才是格式字段。
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.calendar = Calendar(identifier: .gregorian)
+                formatter.dateFormat = "'\u{2019}'yy MM dd"
+                text = formatter.string(from: date)
+            } else {
+                text = custom
+            }
+            lines.append((text as NSString, [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .bold),
+                .foregroundColor: UIColor(red: 1.0, green: 0.55, blue: 0.1, alpha: 0.95),
+                .shadow: shadow]))
+        }
+        guard !lines.isEmpty else { return image }
+
+        let lineSizes = lines.map { $0.text.size(withAttributes: $0.attrs) }
+        let lineSpacing = fontSize * 0.28
+        let blockWidth = lineSizes.map(\.width).max() ?? 0
+        let blockHeight = lineSizes.reduce(0) { $0 + $1.height }
+            + lineSpacing * CGFloat(lines.count - 1)
+        let marginX = pixelSize.width * 0.035
+        let marginY = min(pixelSize.width, pixelSize.height) * 0.035
+        let blockX = position.isRight
+            ? pixelSize.width - marginX - blockWidth : marginX
+        let blockY = position.isTop
+            ? marginY : pixelSize.height - marginY - blockHeight
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1          // 关键：禁止乘屏幕 scale 放大像素
+        format.opaque = true
+        let result = UIGraphicsImageRenderer(size: pixelSize, format: format)
+            .image { _ in
+                image.draw(in: CGRect(origin: .zero, size: pixelSize))
+                var y = blockY
+                for (line, lineSize) in zip(lines, lineSizes) {
+                    let x = position.isRight
+                        ? blockX + blockWidth - lineSize.width : blockX
+                    line.text.draw(at: CGPoint(x: x, y: y),
+                                   withAttributes: line.attrs)
+                    y += lineSize.height + lineSpacing
+                }
+            }
+        if let cg = result.cgImage,
+           CGFloat(cg.width) != pixelSize.width
+            || CGFloat(cg.height) != pixelSize.height {
+            NSLog("[LumenFilm] drawMarks size mismatch in=%@ out=%dx%d",
+                  NSStringFromCGSize(pixelSize), cg.width, cg.height)
+            assertionFailure("drawMarks size mismatch: \(pixelSize) -> \(cg.width)x\(cg.height)")
+        }
+        return result
+    }
+
+    /// 旧入口兼容（左下水印），内部转 drawMarks。
+    static func drawWatermark(on image: UIImage) -> UIImage {
+        drawMarks(on: image, style: .watermark, position: .bottomLeft,
+                  customDateText: "")
+    }
+
+    /// 旧入口兼容（右下日期戳），内部转 drawMarks。
+    static func drawDateStamp(on image: UIImage) -> UIImage {
+        drawMarks(on: image, style: .date, position: .bottomRight,
+                  customDateText: "")
     }
 }
 

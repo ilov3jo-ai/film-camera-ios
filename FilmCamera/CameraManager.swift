@@ -15,8 +15,9 @@ enum PhotoResolution: Int, CaseIterable, Identifiable {
     var targetPixels: Double { Double(rawValue) * 1_000_000 }
 }
 
-/// Live Photo 防抖等级：关闭 / 一级 / 二级 / 三级，默认一级。
+/// 防抖等级：关闭 / 一级 / 二级 / 三级，默认一级。
 /// 映射 AVFoundation 视频防抖：off / standard / cinematic / cinematicExtended。
+/// 三条连接（预览/照片 Live/视频 movie）统一应用所选等级，不再随 Live 开关关闭。
 enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
     case off = 0, level1 = 1, level2 = 2, level3 = 3
     var id: Int { rawValue }
@@ -156,7 +157,7 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var zoom: CGFloat = 1.0
     @Published var exposureBias: Float = 0
     @Published var livePhotoEnabled = true
-    /// Live 防抖等级（默认一级），切换不中断预览
+    /// 防抖等级（默认一级），切换不中断预览；预览/照片/视频三条连接都生效
     @Published var stabilization: LiveStabilizationLevel = .level1
     /// 当前像素档位（默认 24MP，不默认满血 48MP 以免卡顿/占空间）
     @Published var resolution: PhotoResolution = .mp24
@@ -173,6 +174,10 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var isUltraWideActive = false
     /// 当前拍摄画幅（宽/高），UI 顶栏画幅图标设置，拍后编辑页据此裁切
     var captureAspect: CGFloat? = 3.0 / 4.0
+    /// 前置横图模拟（iPhone 17 前置方形传感器式）：开启且前置时，
+    /// 竖握取景/成片中心裁 16:9 横构图（内容保持正向，靠裁切不用旋转造假）；
+    /// 关闭恢复 captureAspect 画幅。UI 只需调 setFrontLandscapeSim。
+    @Published var frontLandscapeSim = false
     /// 镜像前置（设置页）：开=预览与成片都镜像（自拍所见即所得），关=真实方向
     var mirrorFront = true
     /// 快门声音（设置页）
@@ -236,6 +241,7 @@ final class CameraManager: NSObject, ObservableObject {
     private var queueOriginalMode = false
     private var queueSharpeningEnabled = false
     private var queueVideoHDRActive = false
+    private var queueFrontLandscapeSim = false
     /// 成片连接旋转角（会话队列副本）：随设备物理方向变，竖拍 90/横拍 0 或 180。
     /// 预览连接恒 90（UI 竖屏锁定），只有照片/视频连接跟随设备方向。
     private var queueCaptureRotationAngle: CGFloat = 90
@@ -279,6 +285,10 @@ final class CameraManager: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        // 关掉系统自动宽色域配置：否则 session 会按输出自动改 device 的
+        // activeColorSpace，手动设的 .HLG_BT2020（视频 HDR）/ .sRGB（拍照）
+        // 会被覆盖不生效。色彩空间全由 applyFormat/applyVideoFormat 显式管理。
+        session.automaticallyConfiguresCaptureDeviceForWideColor = false
         BootLog.write("CameraManager init (light, no hardware access)")
         NotificationCenter.default.addObserver(
             self, selector: #selector(sessionRuntimeError(_:)),
@@ -364,7 +374,32 @@ final class CameraManager: NSObject, ObservableObject {
         sessionQueue.async {
             self.queueOriginalMode = original
             self.queueSharpeningEnabled = sharpen
+            self.queueFrontLandscapeSim = frontSim
         }
+    }
+
+    /// 前置横图模拟开关：只改裁切逻辑（预览帧中心裁 16:9、成片 cropAspect=16/9），
+    /// 不重配会话、不动 device format，前置画幅切换不被格式锁死；
+    /// 关闭即恢复 captureAspect 当前画幅（期间 UI 改的画幅不丢失）。
+    func setFrontLandscapeSim(_ enabled: Bool) {
+        guard enabled != frontLandscapeSim else { return }
+        frontLandscapeSim = enabled
+        BootLog.write("setFrontLandscapeSim \(enabled)")
+        sessionQueue.async { self.queueFrontLandscapeSim = enabled }
+    }
+
+    /// 中心裁到目标宽高比（w/h），extent 原点归一化到裁切矩形
+    private static func centerCropped(_ image: CIImage, aspect: CGFloat) -> CIImage {
+        let e = image.extent
+        guard e.width > 0, e.height > 0, aspect > 0 else { return image }
+        let current = e.width / e.height
+        guard abs(current - aspect) >= 0.01 else { return image }
+        let size = current > aspect
+            ? CGSize(width: e.height * aspect, height: e.height)
+            : CGSize(width: e.width, height: e.width / aspect)
+        return image.cropped(to: CGRect(x: e.midX - size.width / 2,
+                                        y: e.midY - size.height / 2,
+                                        width: size.width, height: size.height))
     }
 
     @objc private func sessionRuntimeError(_ note: Notification) {
@@ -441,6 +476,7 @@ final class CameraManager: NSObject, ObservableObject {
         let res = resolution, raw = rawEnabled, stab = stabilization
         let mirror = mirrorFront, live = livePhotoEnabled
         let original = originalMode, sharpen = sharpeningEnabled
+        let frontSim = frontLandscapeSim
         sessionQueue.async {
             self.queueResolution = res
             self.queueRawEnabled = raw
@@ -452,25 +488,25 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 实际生效防抖（会话队列读）：拍照时 Live 关 -> 防抖随之关闭（Fu 要求，
-    /// 偏好档位保留，Live 重新打开自动恢复）；视频模式防抖按偏好生效。
+    /// 实际生效防抖（会话队列读）：所选等级直接生效，预览/照片 Live/视频
+    /// 三条连接统一应用；不再随 Live 开关关闭（旧逻辑 Live 关=全关、
+    /// 视频无条件封顶一级，正是用户感觉防抖无效的原因）。
+    /// 唯一封顶：视频 4K60 时最高一级（电影级防抖限帧率+发热），
+    /// 封顶时 applyStabilization 会 toast 实际档位。
     private var effectiveStabilization: LiveStabilizationLevel {
-        // 视频防抖最高一级：电影级防抖会限帧率+发热，4K60 必须让路
-        if queueVideoMode {
-            return queueStabilization == .off ? .off : .level1
+        if queueVideoMode, queueVideoFormat == .uhd60,
+           queueStabilization.rawValue > LiveStabilizationLevel.level1.rawValue {
+            return .level1
         }
-        return queueLiveEnabled ? queueStabilization : .off
+        return queueStabilization
     }
 
-    /// Live 开关统一入口：关 Live 时防抖立即随之关闭，开 Live 恢复偏好档位
+    /// Live 开关统一入口：只管 Live 本身，防抖独立生效不受影响
     func setLivePhotoEnabled(_ enabled: Bool) {
         guard enabled != livePhotoEnabled else { return }
         livePhotoEnabled = enabled
         BootLog.write("setLivePhotoEnabled \(enabled)")
-        sessionQueue.async {
-            self.queueLiveEnabled = enabled
-            self.applyStabilization(self.effectiveStabilization, notify: false)
-        }
+        sessionQueue.async { self.queueLiveEnabled = enabled }
     }
 
     // MARK: 配置
@@ -531,7 +567,7 @@ final class CameraManager: NSObject, ObservableObject {
                 }
             }
         }
-        // 防抖：拍照随 Live，视频按偏好
+        // 防抖：三条连接统一应用所选等级（4K60 封顶一级）
         applyStabilization(effectiveStabilization, notify: false)
         session.commitConfiguration()
         updateMaxPhotoText()
@@ -652,8 +688,8 @@ final class CameraManager: NSObject, ObservableObject {
             if self.photoOutput.isAppleProRAWSupported {
                 self.photoOutput.isAppleProRAWEnabled = self.queueRawEnabled
             }
-            // format 变化后防抖支持可能变，重新应用当前等级（不支持时降级提示）
-            self.applyStabilization(self.queueStabilization, notify: false)
+            // format 变化后防抖支持可能变，重新应用实际等级（不支持时降级提示）
+            self.applyStabilization(self.effectiveStabilization, notify: true)
             if applied != nil { self.queueResolution = target }
             self.session.commitConfiguration()
             self.refreshCapabilities(device: device)
@@ -691,60 +727,76 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 切换 Live 防抖等级：只改连接的 preferredVideoStabilizationMode，
-    /// 不重配会话、不中断预览。相机未就绪时先记下，configure 时生效。
+    /// 切换防抖等级：只改三条连接的 preferredVideoStabilizationMode，
+    /// 不重配会话、不中断预览。相机未就绪时也必须写会话队列副本
+    /// （旧逻辑未就绪直接 return 不写副本，configure 用旧档位=切换无效）。
     func setStabilization(_ level: LiveStabilizationLevel) {
         guard level != stabilization else { return }
         stabilization = level
         BootLog.write("setStabilization \(level.label)")
-        guard state == .running else {
-            onStabilizationMessage?("Live 防抖\(level.label)（相机就绪后生效）")
-            return
+        if state != .running {
+            onStabilizationMessage?("防抖\(level.label)（相机就绪后生效）")
         }
         sessionQueue.async {
             self.queueStabilization = level
-            self.applyStabilization(self.effectiveStabilization, notify: true)
+            if self.isConfigured {
+                self.applyStabilization(self.effectiveStabilization,
+                                        notify: true, confirm: true)
+            }
         }
     }
 
-    /// 把防抖应用到视频数据输出（预览帧）与照片输出（Live 配对视频）两条连接。
-    /// 会话队列调用。设备/格式不支持时降级并提示，绝不抛错中断预览：
-    /// - 两条连接都不支持防抖且选了非关闭档 → 降为关闭，UI 同步回关闭；
-    /// - 系统实际生效档位低于所选（activeVideoStabilizationMode）→ 提示实际档位，
-    ///   保留用户选择，换格式/摄像头后可能恢复。
-    private func applyStabilization(_ level: LiveStabilizationLevel, notify: Bool) {
-        let connections = [videoOutput, photoOutput, movieOutput]
-            .compactMap { $0.connection(with: .video) }
-        guard !connections.isEmpty else { return }
-        let supported = connections.filter { $0.isVideoStabilizationSupported }
-        if level != .off && supported.isEmpty {
-            BootLog.write("stabilization unsupported, degrade to off")
-            DispatchQueue.main.async {
-                self.stabilization = .off
-                self.onStabilizationMessage?("当前摄像头不支持防抖，已关闭")
-            }
+    /// 把防抖应用到全部三条连接：预览（videoOutput）、照片/Live
+    /// （photoOutput）、视频（movieOutput，未挂会话时无连接自动跳过）。
+    /// 会话队列调用。支持则用所选等级，不支持/系统实际档位更低则降级：
+    /// - notify=true 时 toast 实际档位（confirm=true 时无降级也确认提示）；
+    /// - 不改用户偏好档位，换镜头/格式后重新应用可能恢复；
+    /// - BootLog 逐条记录每条连接的 supported/preferred/active。
+    private func applyStabilization(_ level: LiveStabilizationLevel,
+                                    notify: Bool, confirm: Bool = false) {
+        let named: [(name: String, conn: AVCaptureConnection?)] = [
+            ("preview", videoOutput.connection(with: .video)),
+            ("photoLive", photoOutput.connection(with: .video)),
+            ("movie", movieOutput.connection(with: .video)),
+        ]
+        let existing = named.compactMap { item in
+            item.conn.map { (name: item.name, conn: $0) }
+        }
+        guard !existing.isEmpty else {
+            BootLog.write("stabilization: no connections yet, level=\(level.label) deferred")
             return
         }
-        for conn in supported {
-            conn.preferredVideoStabilizationMode = level.mode
+        for item in existing where item.conn.isVideoStabilizationSupported {
+            item.conn.preferredVideoStabilizationMode = level.mode
         }
-        BootLog.write("stabilization preferred=\(level.label) connections=\(supported.count)")
+        for item in existing {
+            BootLog.write("stabilization conn=\(item.name) supported=\(item.conn.isVideoStabilizationSupported) preferred=\(LiveStabilizationLevel(mode: item.conn.preferredVideoStabilizationMode).label) active=\(LiveStabilizationLevel(mode: item.conn.activeVideoStabilizationMode).label) selected=\(queueStabilization.label) effective=\(level.label)")
+        }
         guard notify else { return }
         // 等系统把 active 档位定下来再核对，避免读到切换前的旧值误报降级
         sessionQueue.asyncAfter(deadline: .now() + 0.5) {
-            // 期间用户又切了档位则以最新为准，不再提示旧结果
-            guard self.queueStabilization == level else { return }
-            let liveConn = self.photoOutput.connection(with: .video)
-            let active = liveConn?.activeVideoStabilizationMode ?? level.mode
-            let actual = LiveStabilizationLevel(mode: active)
+            // 期间又切档/换模式则以最新 effective 为准，不提示旧结果
+            guard self.effectiveStabilization == level else { return }
+            let supported = existing.filter { $0.conn.isVideoStabilizationSupported }
+            for item in existing {
+                BootLog.write("stabilization settled conn=\(item.name) supported=\(item.conn.isVideoStabilizationSupported) active=\(LiveStabilizationLevel(mode: item.conn.activeVideoStabilizationMode).label)")
+            }
+            // 实际档位取支持连接中最低者；全不支持则实际关闭
+            let actual = supported
+                .map { LiveStabilizationLevel(mode: $0.conn.activeVideoStabilizationMode) }
+                .min(by: { $0.rawValue < $1.rawValue }) ?? .off
+            let selected = self.queueStabilization
+            let capped4K60 = self.queueVideoMode && self.queueVideoFormat == .uhd60
+                && selected.rawValue > LiveStabilizationLevel.level1.rawValue
             DispatchQueue.main.async {
-                if actual == level {
+                if actual.rawValue < selected.rawValue {
+                    BootLog.write("stabilization degraded selected=\(selected.label) actual=\(actual.label) capped4K60=\(capped4K60)")
+                    self.onStabilizationMessage?(capped4K60
+                        ? "4K60 防抖最高一级，已按\(actual.label)生效"
+                        : "当前镜头/格式防抖最高\(actual.label)，已按\(actual.label)生效")
+                } else if confirm {
                     self.onStabilizationMessage?(
-                        level == .off ? "Live 防抖已关闭" : "Live 防抖\(level.label)")
-                } else {
-                    BootLog.write("stabilization degraded \(level.label) -> \(actual.label)")
-                    self.onStabilizationMessage?(
-                        "当前格式防抖最高\(actual.label)，已按\(actual.label)生效")
+                        level == .off ? "防抖已关闭" : "防抖\(level.label)")
                 }
             }
         }
@@ -828,8 +880,8 @@ final class CameraManager: NSObject, ObservableObject {
                 }
             }
         }
-        // 新镜头重新应用防抖等级（不支持时降级提示）
-        applyStabilization(effectiveStabilization, notify: false)
+        // 新镜头重新应用防抖等级（不支持时降级提示实际档位）
+        applyStabilization(effectiveStabilization, notify: true)
         session.commitConfiguration()
         updateMaxPhotoText()
         return true
@@ -972,7 +1024,11 @@ final class CameraManager: NSObject, ObservableObject {
         LocationTracker.shared.refresh()
         let captureLocation = LocationTracker.shared.latestLocation
         let isLandscape = captureAngle == 0 || captureAngle == 180
-        let aspect = captureAspect.map { isLandscape && $0 > 0 ? 1 / $0 : $0 }
+        // 前置横图模拟：竖握也裁 16:9 横构图（正向裁切），优先于画幅设置；
+        // 关闭/后置恢复 captureAspect（横拍宽高互换逻辑不变）
+        let aspect: CGFloat? = (frontLandscapeSim && position == .front)
+            ? 16.0 / 9.0
+            : captureAspect.map { isLandscape && $0 > 0 ? 1 / $0 : $0 }
         BootLog.write("capturePhoto resolution=\(resolution.label) raw=\(wantRaw) live=\(wantLive) hdr=\(hdrEnabled) original=\(original) sharpen=\(sharpen) angle=\(String(describing: captureAngle)) zoom=\(zoom)")
         sessionQueue.async {
             guard self.session.isRunning,
@@ -985,6 +1041,8 @@ final class CameraManager: NSObject, ObservableObject {
             }
             if let captureAngle { self.queueCaptureRotationAngle = captureAngle }
             self.applyConnectionSettings()   // 照片/Live 连接方向=拍摄瞬间设备方向
+            // 拍摄前重申防抖到三条连接，确保 Live 配对视频用所选等级
+            self.applyStabilization(self.effectiveStabilization, notify: false)
             self.pendingLocation = captureLocation
             self.pendingCropAspect = aspect
             // RAW/ProRAW：raw 像素格式 + 处理后 HEVC 双路输出，编辑页用 RAW 重新影调。
@@ -1114,6 +1172,11 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         if currentPosition == .front && queueMirrorFront && !previewMirroredByConnection {
             image = image.transformed(by: CGAffineTransform(scaleX: -1, y: 1)
                 .translatedBy(x: -image.extent.width, y: 0))
+        }
+        // 前置横图模拟取景：中心裁 16:9 横构图，竖握所见即横图成片构图。
+        // 仅拍照模式（视频 movie 不裁，避免取景与录制不一致）。
+        if queueFrontLandscapeSim && currentPosition == .front && !queueVideoMode {
+            image = Self.centerCropped(image, aspect: 16.0 / 9.0)
         }
         frameLock.lock()
         lastFrame = image
@@ -1254,7 +1317,8 @@ extension CameraManager {
                 }
                 self.applyConnectionSettings()
             }
-            self.applyStabilization(self.effectiveStabilization, notify: false)
+            // 进 4K60 封顶/不支持时 toast 实际档位
+            self.applyStabilization(self.effectiveStabilization, notify: true)
             self.session.commitConfiguration()
             self.updateMaxPhotoText()
         }
@@ -1273,7 +1337,8 @@ extension CameraManager {
             self.session.beginConfiguration()
             let result = self.applyVideoFormat(option)
             self.applyConnectionSettings()
-            self.applyStabilization(self.effectiveStabilization, notify: false)
+            // 切 4K60 封顶/不支持时 toast 实际档位
+            self.applyStabilization(self.effectiveStabilization, notify: true)
             self.session.commitConfiguration()
             DispatchQueue.main.async {
                 let hdrText = result.hdr ? " · HDR" : " · SDR（当前镜头不支持 HDR）"
@@ -1290,10 +1355,10 @@ extension CameraManager {
     /// 按视频格式选 device format（会话队列调用，调用方已 beginConfiguration）：
     /// 尺寸/fps 逻辑不回退（精确匹配优先，其次不小于目标的最小者，4K60 照旧），
     /// 同等尺寸下优先支持 HLG 的 format 以录 Dolby Vision HDR：
-    /// activeColorSpace=.hlgBT2020 + isVideoHDREnabled，movie 输出 HEVC Main10，
+    /// activeColorSpace=.HLG_BT2020 + isVideoHDREnabled，movie 输出 HEVC Main10，
     /// 系统自动写 Dolby Vision 元数据。不支持 HLG 时降级 SDR sRGB 并由调用方 toast。
     /// Apple Log 不当 HDR 用（是后期调色格式，直出灰片），只认 HLG。
-    /// iOS 17 deployment target：.hlgBT2020/isVideoHDRSupported 均 iOS 14+，无需 guard；
+    /// iOS 17 deployment target：.HLG_BT2020/isVideoHDRSupported 均 iOS 14+，无需 guard；
     /// .appleLog 为 iOS 17+ 亦可用，但本管线不选它。
     @discardableResult
     private func applyVideoFormat(_ option: VideoFormatOption) -> VideoFormatResult {
@@ -1306,7 +1371,7 @@ extension CameraManager {
                 $0.maxFrameRate >= option.fps - 0.5
             }
             guard fpsOK else { continue }
-            let hdrCapable = format.supportedColorSpaces.contains(.hlgBT2020)
+            let hdrCapable = format.supportedColorSpaces.contains(.HLG_BT2020)
                 && format.isVideoHDRSupported
             let excess = Double(dims.width - option.width) + Double(dims.height - option.height)
             // HDR 只作同尺寸 tiebreak（-0.5），绝不为 HDR 牺牲尺寸/fps 档位
@@ -1325,7 +1390,7 @@ extension CameraManager {
             device.automaticallyAdjustsVideoHDREnabled = false
             if best.hdr {
                 // 先切 HLG 色彩空间再开 HDR，避免 sRGB 下开 HDR 抛 ObjC 异常
-                device.activeColorSpace = .hlgBT2020
+                device.activeColorSpace = .HLG_BT2020
                 device.isVideoHDREnabled = true
             } else {
                 if best.format.isVideoHDRSupported { device.isVideoHDREnabled = false }
@@ -1421,10 +1486,8 @@ extension CameraManager {
             if let recordAngle { self.queueCaptureRotationAngle = recordAngle }
             self.applyConnectionSettings()
             self.applyMovieOutputSettings(hdr: self.queueVideoHDRActive)
-            if let conn = self.movieOutput.connection(with: .video),
-               conn.isVideoStabilizationSupported {
-                conn.preferredVideoStabilizationMode = self.effectiveStabilization.mode
-            }
+            // 录制前重申防抖到三条连接并逐条记 BootLog（movie 为准）
+            self.applyStabilization(self.effectiveStabilization, notify: false)
             // 位置写入视频 metadata（ISO 6709），保存时相册资产也带 location
             if let recordLocation {
                 let item = AVMutableMetadataItem()
