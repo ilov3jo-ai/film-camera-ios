@@ -3,6 +3,36 @@ import AVFoundation
 import CoreImage
 import MetalKit
 import PhotosUI
+import UIKit
+
+// MARK: - 液态玻璃（iOS 26 glassEffect，旧系统 material 降级）
+
+struct LiquidGlassModifier: ViewModifier {
+    var cornerRadius: CGFloat = 24
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        } else {
+            content
+                .background(.ultraThinMaterial,
+                            in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(colors: [.white.opacity(0.45), .white.opacity(0.08),
+                                                    .white.opacity(0.25)],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing),
+                            lineWidth: 1))
+                .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+        }
+    }
+}
+
+extension View {
+    func liquidGlass(cornerRadius: CGFloat = 24) -> some View {
+        modifier(LiquidGlassModifier(cornerRadius: cornerRadius))
+    }
+}
 
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
@@ -13,6 +43,7 @@ struct ContentView: View {
     @State private var pickerItem: PhotosPickerItem?
     @State private var cubeCache: [String: CubeLUT] = [:]
     @State private var focusPoint: CGPoint?
+    @State private var appeared = false
 
     private var cubeLUT: CubeLUT? {
         guard let name = stock.cubeName else { return nil }
@@ -21,28 +52,77 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
-            VStack(spacing: 0) {
+            // 深色渐变 + 彩色光晕，给玻璃提供折射底色
+            LinearGradient(colors: [Color(red: 0.05, green: 0.05, blue: 0.09),
+                                    Color(red: 0.02, green: 0.02, blue: 0.04)],
+                           startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+            Circle().fill(Color.orange.opacity(0.20)).frame(width: 320, height: 320)
+                .blur(radius: 90).offset(x: -140, y: -320)
+            Circle().fill(Color(red: 0.25, green: 0.45, blue: 0.95).opacity(0.18))
+                .frame(width: 300, height: 300).blur(radius: 90).offset(x: 150, y: 340)
+
+            VStack(spacing: 12) {
                 topBar
                 preview
                 stockBar
                 controls
             }
+            .padding(.horizontal, 14).padding(.vertical, 8)
+
             if let toast {
                 VStack {
                     Spacer()
                     Text(toast)
-                        .font(.footnote).padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.bottom, 150)
+                        .font(.footnote).foregroundStyle(.white)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .liquidGlass(cornerRadius: 999)
+                        .padding(.bottom, 170)
                 }
                 .transition(.opacity)
             }
+
+            if let message = camera.errorMessage {
+                VStack {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.yellow)
+                        Text(message).font(.footnote).foregroundStyle(.white)
+                        Button {
+                            camera.errorMessage = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.gray)
+                        }
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                    .liquidGlass(cornerRadius: 20)
+                    .padding(.horizontal, 20).padding(.top, 64)
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
         }
         .onAppear {
-            loadCubeLUTs()
+            guard !appeared else { return }
+            appeared = true
+            BootLog.write("ContentView onAppear, first frame rendered")
             camera.onCapture = { _, liveURL, _ in
                 handleCapture(liveURL: liveURL)
+            }
+            // 首帧只渲染 UI；相机/Metal/LUT 全部延迟异步初始化，失败走错误界面不崩
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                BootLog.write("deferred camera.start")
+                camera.start()
+            }
+            DispatchQueue.global(qos: .utility).async {
+                var loaded: [String: CubeLUT] = [:]
+                for item in FilmStock.all {
+                    if let name = item.cubeName, let lut = CubeLUT.load(named: name) {
+                        loaded[name] = lut
+                    }
+                }
+                BootLog.write("LUT load done: \(loaded.count)")
+                DispatchQueue.main.async { cubeCache = loaded }
             }
         }
         .onChange(of: pickerItem) { _, item in
@@ -50,17 +130,12 @@ struct ContentView: View {
             Task { await importPhoto(item) }
         }
         .sheet(isPresented: $showAdjust) { adjustSheet }
-        .alert("提示", isPresented: Binding(
-            get: { camera.errorMessage != nil },
-            set: { if !$0 { camera.errorMessage = nil } })) {
-            Button("好") { camera.errorMessage = nil }
-        } message: { Text(camera.errorMessage ?? "") }
     }
 
-    // MARK: 顶栏
+    // MARK: 顶栏（玻璃胶囊）
 
     private var topBar: some View {
-        HStack(spacing: 18) {
+        HStack(spacing: 20) {
             Button {
                 camera.flashMode = camera.flashMode == .off ? .on
                     : (camera.flashMode == .on ? .auto : .off)
@@ -77,9 +152,9 @@ struct ContentView: View {
             }
             Spacer()
             VStack(spacing: 1) {
-                Text(stock.name).font(.headline)
+                Text(stock.name).font(.headline).foregroundStyle(.white)
                 Text("HDR · \(camera.maxPhotoSizeText)")
-                    .font(.caption2).foregroundStyle(.gray)
+                    .font(.caption2).foregroundStyle(.white.opacity(0.6))
             }
             Spacer()
             PhotosPicker(selection: $pickerItem, matching: .images) {
@@ -91,17 +166,22 @@ struct ContentView: View {
         }
         .font(.title3)
         .foregroundStyle(.white)
-        .padding(.horizontal, 18).padding(.vertical, 10)
+        .padding(.horizontal, 20).padding(.vertical, 12)
+        .liquidGlass(cornerRadius: 999)
     }
 
-    // MARK: 取景
+    // MARK: 取景（未就绪时玻璃占位，绝不首帧建 Metal）
 
     private var preview: some View {
         GeometryReader { geo in
             ZStack {
-                FilmPreviewView(camera: camera, stock: stock, adj: adj, cubeLUT: cubeLUT)
+                if camera.state == .running {
+                    FilmPreviewView(camera: camera, stock: stock, adj: adj, cubeLUT: cubeLUT)
+                } else {
+                    placeholder
+                }
                 if let focusPoint {
-                    RoundedRectangle(cornerRadius: 4)
+                    RoundedRectangle(cornerRadius: 6)
                         .stroke(Color.yellow, lineWidth: 1.5)
                         .frame(width: 72, height: 72)
                         .position(focusPoint)
@@ -109,78 +189,156 @@ struct ContentView: View {
             }
             .contentShape(Rectangle())
             .onTapGesture { location in
+                guard camera.state == .running else { return }
                 focusPoint = location
                 camera.focus(at: CGPoint(x: location.x / geo.size.width,
                                          y: location.y / geo.size.height))
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { focusPoint = nil }
             }
             .gesture(MagnificationGesture()
-                .onChanged { value in camera.setZoom(max(1, value)) })
+                .onChanged { value in
+                    guard camera.state == .running else { return }
+                    camera.setZoom(max(1, value))
+                })
         }
         .aspectRatio(3.0 / 4.0, contentMode: .fit)
-        .clipped()
+        .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 30, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(colors: [.white.opacity(0.4), .white.opacity(0.05)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    lineWidth: 1))
+        .shadow(color: .black.opacity(0.5), radius: 20, y: 10)
     }
 
-    // MARK: 胶片选择
+    private var placeholder: some View {
+        ZStack {
+            Color.black.opacity(0.55)
+            VStack(spacing: 14) {
+                Image(systemName: "camera.aperture")
+                    .font(.system(size: 52, weight: .light))
+                    .foregroundStyle(.white.opacity(0.85))
+                Text(statusText)
+                    .font(.subheadline).foregroundStyle(.white.opacity(0.8))
+                    .multilineTextAlignment(.center).padding(.horizontal, 30)
+                if camera.state == .denied {
+                    Button("去系统设置开启相机") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    .font(.subheadline.bold()).foregroundStyle(.white)
+                    .padding(.horizontal, 20).padding(.vertical, 10)
+                    .liquidGlass(cornerRadius: 999)
+                } else if case .failed = camera.state {
+                    Button("重试") {
+                        camera.errorMessage = nil
+                        camera.start()
+                    }
+                    .font(.subheadline.bold()).foregroundStyle(.white)
+                    .padding(.horizontal, 24).padding(.vertical, 10)
+                    .liquidGlass(cornerRadius: 999)
+                } else {
+                    ProgressView().tint(.white)
+                }
+            }
+            .padding(28)
+            .liquidGlass(cornerRadius: 30)
+            .padding(36)
+        }
+    }
+
+    private var statusText: String {
+        switch camera.state {
+        case .idle, .configuring: return "相机启动中…"
+        case .requestingPermission: return "等待相机授权…"
+        case .running: return ""
+        case .denied: return "相机权限未开启"
+        case .failed(let reason): return "相机启动失败：\(reason)"
+        }
+    }
+
+    // MARK: 胶片选择（玻璃条）
 
     private var stockBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 ForEach(FilmStock.all) { item in
                     Button {
                         stock = item
                         showToast("\(item.name) · \(item.note)")
                     } label: {
-                        VStack(spacing: 3) {
+                        VStack(spacing: 4) {
                             Circle()
-                                .fill(item.isMonochrome ? Color.gray : Color.orange)
-                                .frame(width: 34, height: 34)
-                                .overlay(Circle().stroke(
-                                    stock.id == item.id ? Color.yellow : Color.clear, lineWidth: 2))
+                                .fill(LinearGradient(
+                                    colors: item.isMonochrome
+                                        ? [.white, .gray]
+                                        : [.orange, Color(red: 0.85, green: 0.25, blue: 0.15)],
+                                    startPoint: .topLeading, endPoint: .bottomTrailing))
+                                .frame(width: 36, height: 36)
+                                .overlay(Circle().strokeBorder(
+                                    stock.id == item.id ? Color.yellow : .white.opacity(0.35),
+                                    lineWidth: stock.id == item.id ? 2.5 : 1))
+                                .shadow(color: .black.opacity(0.4), radius: 5, y: 3)
                             Text(item.name)
                                 .font(.caption2)
-                                .foregroundStyle(stock.id == item.id ? .yellow : .gray)
+                                .foregroundStyle(stock.id == item.id ? .yellow : .white.opacity(0.65))
                         }
                     }
                 }
             }
-            .padding(.horizontal, 16).padding(.vertical, 10)
+            .padding(.horizontal, 18).padding(.vertical, 12)
         }
+        .liquidGlass(cornerRadius: 28)
     }
 
-    // MARK: 底部控制
+    // MARK: 底部控制（玻璃面板 + 玻璃快门）
 
     private var controls: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: "sun.min").foregroundStyle(.gray)
+        VStack(spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "sun.min").foregroundStyle(.white.opacity(0.6))
                 Slider(value: Binding(
                     get: { Double(camera.exposureBias) },
                     set: { camera.setExposureBias(Float($0)) }), in: -2...2)
-                Image(systemName: "sun.max").foregroundStyle(.gray)
+                    .tint(.yellow)
+                Image(systemName: "sun.max").foregroundStyle(.white.opacity(0.6))
             }
-            .padding(.horizontal, 24)
 
             HStack {
                 Text(camera.lastCaptureInfo)
-                    .font(.caption).foregroundStyle(.gray)
+                    .font(.caption).foregroundStyle(.white.opacity(0.65))
                     .frame(width: 110, alignment: .leading)
                 Spacer()
                 Button { camera.capturePhoto() } label: {
                     ZStack {
-                        Circle().stroke(Color.white, lineWidth: 4).frame(width: 76, height: 76)
-                        Circle().fill(Color.white).frame(width: 62, height: 62)
+                        Circle().fill(.white.opacity(0.14)).frame(width: 80, height: 80)
+                            .overlay(Circle().strokeBorder(
+                                LinearGradient(colors: [.white.opacity(0.8), .white.opacity(0.2)],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing),
+                                lineWidth: 1.5))
+                        Circle().fill(
+                            LinearGradient(colors: [.white, Color(white: 0.82)],
+                                           startPoint: .top, endPoint: .bottom))
+                            .frame(width: 64, height: 64)
+                            .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
                     }
                 }
+                .disabled(camera.state != .running)
+                .opacity(camera.state == .running ? 1 : 0.45)
                 Spacer()
                 Button { camera.switchCamera() } label: {
                     Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
                         .font(.title2).foregroundStyle(.white)
+                        .frame(width: 52, height: 52)
+                        .liquidGlass(cornerRadius: 999)
                 }
                 .frame(width: 110, alignment: .trailing)
             }
-            .padding(.horizontal, 28).padding(.bottom, 18)
         }
+        .padding(.horizontal, 22).padding(.vertical, 16)
+        .liquidGlass(cornerRadius: 32)
     }
 
     // MARK: 调节面板
@@ -205,29 +363,24 @@ struct ContentView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(.ultraThinMaterial)
             .navigationTitle(stock.name)
             .toolbar { Button("完成") { showAdjust = false } }
         }
         .presentationDetents([.medium, .large])
+        .presentationBackground(.ultraThinMaterial)
     }
 
     private func sliderRow(_ title: String, value: Binding<Double>) -> some View {
         HStack {
             Text(title).frame(width: 130, alignment: .leading)
-            Slider(value: value, in: 0...1)
+            Slider(value: value, in: 0...1).tint(.orange)
             Text("\(Int(value.wrappedValue * 100))").font(.caption).frame(width: 32)
         }
     }
 
     // MARK: 业务
-
-    private func loadCubeLUTs() {
-        for item in FilmStock.all {
-            if let name = item.cubeName, let lut = CubeLUT.load(named: name) {
-                cubeCache[name] = lut
-            }
-        }
-    }
 
     private func handleCapture(liveURL: URL?) {
         guard let original = camera.pendingOrientedImage else { return }
@@ -279,6 +432,8 @@ struct ContentView: View {
     }
 }
 
+
+
 // MARK: - Metal 实时预览（与成片同一管线）
 
 struct FilmPreviewView: UIViewRepresentable {
@@ -290,7 +445,9 @@ struct FilmPreviewView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> UIView {
+        BootLog.write("FilmPreviewView makeUIView")
         guard let device = MTLCreateSystemDefaultDevice() else {
+            BootLog.write("Metal device unavailable, fallback view")
             let fallback = UIView()
             fallback.backgroundColor = .black
             return fallback
@@ -305,8 +462,10 @@ struct FilmPreviewView: UIViewRepresentable {
         context.coordinator.adj = adj
         context.coordinator.cubeLUT = cubeLUT
         camera.onFrame = { [weak coordinator = context.coordinator] image in
+            if coordinator?.latestImage == nil { BootLog.write("first camera frame") }
             coordinator?.latestImage = image
         }
+        BootLog.write("MTKView created")
         return view
     }
 

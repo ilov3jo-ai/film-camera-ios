@@ -20,11 +20,6 @@
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
-	<key>UIApplicationSceneManifest</key>
-	<dict>
-		<key>UIApplicationSupportsMultipleScenes</key>
-		<false/>
-	</dict>
 	<key>CFBundleDisplayName</key>
 	<string>胶片相机</string>
 	<key>NSCameraUsageDescription</key>

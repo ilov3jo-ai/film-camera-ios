@@ -14,6 +14,9 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var maxPhotoSizeText = "—"
     @Published var lastCaptureInfo = ""
     @Published var errorMessage: String?
+    /// 启动状态机：首帧只渲染 UI，start() 后才碰相机硬件
+    enum State: Equatable { case idle, requestingPermission, configuring, running, denied, failed(String) }
+    @Published var state: State = .idle
 
     /// 实时帧回调（已做方向校正的 CIImage），由预览视图消费
     var onFrame: ((CIImage) -> Void)?
@@ -37,25 +40,57 @@ final class CameraManager: NSObject, ObservableObject {
 
     override init() {
         super.init()
-        // 先拿到相机权限再配置会话：未授权时直接 startRunning 会黑屏甚至异常
+        BootLog.write("CameraManager init (light, no hardware access)")
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(sessionRuntimeError(_:)),
+            name: AVCaptureSession.runtimeErrorNotification, object: session)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(sessionInterrupted(_:)),
+            name: AVCaptureSession.wasInterruptedNotification, object: session)
+    }
+
+    @objc private func sessionRuntimeError(_ note: Notification) {
+        let err = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
+        BootLog.write("session runtime error: \(String(describing: err))")
+        DispatchQueue.main.async {
+            self.state = .failed("相机运行时错误")
+            self.errorMessage = "相机运行时错误，请重开 App 再试"
+        }
+    }
+
+    @objc private func sessionInterrupted(_ note: Notification) {
+        BootLog.write("session interrupted: \(note.userInfo ?? [:])")
+    }
+
+    /// 由 UI 在首帧渲染后（onAppear 延迟）调用，幂等
+    func start() {
+        if case .failed = state { isConfigured = false }
+        guard state == .idle || state == .denied || { if case .failed = state { return true }; return false }() else {
+            BootLog.write("camera.start ignored, state=\(state)"); return
+        }
+        BootLog.write("camera.start, auth=\(AVCaptureDevice.authorizationStatus(for: .video).rawValue)")
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
+            state = .configuring
             sessionQueue.async { self.configure() }
         case .notDetermined:
+            state = .requestingPermission
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 guard let self else { return }
-                if granted {
-                    self.sessionQueue.async { self.configure() }
-                } else {
-                    DispatchQueue.main.async {
+                BootLog.write("camera permission granted=\(granted)")
+                DispatchQueue.main.async {
+                    if granted {
+                        self.state = .configuring
+                        self.sessionQueue.async { self.configure() }
+                    } else {
+                        self.state = .denied
                         self.errorMessage = "需要相机权限才能拍摄，请在系统设置里允许「胶片相机」使用相机"
                     }
                 }
             }
         default:
-            DispatchQueue.main.async { [weak self] in
-                self?.errorMessage = "相机权限未开启，请在系统设置里允许「胶片相机」使用相机"
-            }
+            state = .denied
+            errorMessage = "相机权限未开启，请在系统设置里允许「胶片相机」使用相机"
         }
     }
 
@@ -64,18 +99,23 @@ final class CameraManager: NSObject, ObservableObject {
     private func configure() {
         guard !isConfigured else { return }
         isConfigured = true
+        BootLog.write("configure begin")
         session.beginConfiguration()
         session.sessionPreset = .inputPriority
         guard let device = Self.bestDevice(position: .back),
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else {
-            DispatchQueue.main.async { self.errorMessage = "找不到摄像头" }
+            BootLog.write("configure: no camera/input")
+            DispatchQueue.main.async {
+                self.state = .failed("找不到摄像头")
+                self.errorMessage = "找不到摄像头"
+            }
             session.commitConfiguration()
             return
         }
         session.addInput(input)
         self.device = device
-        Self.applyBestFormat(to: device, photoOutput: photoOutput)
+        BootLog.write("configure: input added \(device.localizedName)")
 
         videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String:
                                      kCVPixelFormatType_32BGRA]
@@ -83,6 +123,10 @@ final class CameraManager: NSObject, ObservableObject {
         videoOutput.setSampleBufferDelegate(self, queue: DispatchQueue(label: "film.camera.frames"))
         if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
         if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
+        BootLog.write("configure: outputs added")
+        // 输出已挂上会话后再设 format / maxPhotoDimensions，避免未连接时设置抛异常
+        Self.applyBestFormat(to: device, photoOutput: photoOutput)
+        BootLog.write("configure: format applied maxPhoto=\(photoOutput.maxPhotoDimensions.width)x\(photoOutput.maxPhotoDimensions.height)")
 
         // Live Photo 真支持（设备支持时）
         if photoOutput.isLivePhotoCaptureSupported {
@@ -100,8 +144,13 @@ final class CameraManager: NSObject, ObservableObject {
         }
         session.commitConfiguration()
         updateMaxPhotoText()
+        BootLog.write("configure: commit done, startRunning")
         session.startRunning()
-        DispatchQueue.main.async { self.isRunning = self.session.isRunning }
+        BootLog.write("configure: running=\(session.isRunning)")
+        DispatchQueue.main.async {
+            self.isRunning = self.session.isRunning
+            self.state = self.session.isRunning ? .running : .failed("相机启动失败")
+        }
     }
 
     /// 选支持最高拍照分辨率的 format（iPhone 16 Pro 主摄可达 4800 万像素 8064×6048）
