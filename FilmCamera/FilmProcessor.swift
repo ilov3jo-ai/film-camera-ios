@@ -1,0 +1,229 @@
+import CoreImage
+import UIKit
+
+/// 胶片模拟管线：取景预览、拍照成片、相册导入、Live Photo 视频共用同一条管线，
+/// 保证所见即所得。思路借鉴开源物理模拟项目 spektrafilm / Lumière：
+/// 特性曲线式色调 + 与亮度相关的颗粒 + 高光红色 halation（见 README 致谢）。
+final class FilmProcessor {
+    static let shared = FilmProcessor()
+    let context: CIContext
+
+    private init() {
+        if let device = MTLCreateSystemDefaultDevice() {
+            context = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
+        } else {
+            context = CIContext(options: [.useSoftwareRenderer: false])
+        }
+    }
+
+    // MARK: - 主管线
+
+    func process(_ input: CIImage, stock: FilmStock, adj: FilmAdjustments,
+                 cubeLUT: CubeLUT? = nil, seed: CGFloat = 0) -> CIImage {
+        var img = input
+        let extent = img.extent
+
+        if let cubeLUT {
+            // 有真实 .cube LUT 时优先用 LUT 定色（RawTherapee / t3mujinpack 等开源库）
+            img = cubeLUT.apply(to: img) ?? img
+        } else {
+            // 1) 白平衡倾向
+            if stock.temperatureShift != 0 || stock.tintShift != 0 {
+                let neutral = CIVector(x: 6500, y: 0)
+                let target = CIVector(x: 6500 - stock.temperatureShift, y: stock.tintShift)
+                img = img.applyingFilter("CITemperatureAndTint", parameters: [
+                    "inputNeutral": neutral, "inputTargetNeutral": target])
+            }
+            // 2) 色彩矩阵
+            if let m = stock.matrix, m.count == 12 {
+                img = img.applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x: m[0], y: m[1], z: m[2], w: 0),
+                    "inputGVector": CIVector(x: m[4], y: m[5], z: m[6], w: 0),
+                    "inputBVector": CIVector(x: m[8], y: m[9], z: m[10], w: 0),
+                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+                    "inputBiasVector": CIVector(x: m[3], y: m[7], z: m[11], w: 0)])
+            }
+            // 3) 特性曲线（趾部抬黑、肩部压高光）
+            let pts = stock.toneCurve
+            if pts.count == 5 {
+                img = img.applyingFilter("CIToneCurve", parameters: [
+                    "inputPoint0": CIVector(x: pts[0].0, y: pts[0].1),
+                    "inputPoint1": CIVector(x: pts[1].0, y: pts[1].1),
+                    "inputPoint2": CIVector(x: pts[2].0, y: pts[2].1),
+                    "inputPoint3": CIVector(x: pts[3].0, y: pts[3].1),
+                    "inputPoint4": CIVector(x: pts[4].0, y: pts[4].1)])
+            }
+            // 4) 饱和 / 对比 / 亮度
+            img = img.applyingFilter("CIColorControls", parameters: [
+                kCIInputSaturationKey: stock.isMonochrome ? 0 : stock.saturation,
+                kCIInputContrastKey: stock.contrast,
+                kCIInputBrightnessKey: stock.brightness])
+        }
+
+        // 5) Halation：提取高光 → 大半径模糊 → 染红 → 滤色叠加
+        let halationAmount = stock.halation * adj.halation * 2
+        if halationAmount > 0.01 {
+            var glow = img.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: 1.6, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: 0.55, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 0.25, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+                "inputBiasVector": CIVector(x: -0.85, y: -0.85, z: -0.85, w: 0)])
+            let radius = max(extent.width, extent.height) * 0.012
+            glow = glow.clampedToExtent()
+                .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
+                .cropped(to: extent)
+            glow = glow.applyingFilter("CIColorControls", parameters: [
+                kCIInputBrightnessKey: -0.55 + halationAmount * 0.35])
+            img = glow.applyingFilter("CIScreenBlendMode",
+                                     parameters: [kCIInputBackgroundImageKey: img])
+                .cropped(to: extent)
+        }
+
+        // 6) 漏光：右上角暖色径向渐变，滤色叠加
+        if adj.lightLeak > 0.01 {
+            let leak = CIFilter(name: "CIRadialGradient", parameters: [
+                "inputCenter": CIVector(x: extent.maxX, y: extent.maxY),
+                "inputRadius0": 0,
+                "inputRadius1": max(extent.width, extent.height) * 0.9,
+                "inputColor0": CIColor(red: 1.0, green: 0.45, blue: 0.15, alpha: adj.lightLeak * 0.85),
+                "inputColor1": CIColor(red: 1.0, green: 0.2, blue: 0.05, alpha: 0)])!.outputImage!
+            img = leak.applyingFilter("CIScreenBlendMode",
+                                      parameters: [kCIInputBackgroundImageKey: img])
+                .cropped(to: extent)
+        }
+
+        // 7) 颗粒：随机噪声 → 单色 → 按亮度加权（中间调最明显，模拟卤化银统计）
+        let grainAmount = stock.grain * adj.grain * 2
+        if grainAmount > 0.01 {
+            var noise = CIFilter(name: "CIRandomGenerator")!.outputImage!
+            // 缩放到与画面接近的颗粒尺度
+            let scale = max(1.0, extent.width / 1400.0)
+            noise = noise.transformed(by: CGAffineTransform(scaleX: scale, y: scale)
+                .translatedBy(x: seed * 137.0, y: seed * 89.0))
+                .cropped(to: extent)
+            noise = noise.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: 0.33, y: 0.33, z: 0.33, w: 0),
+                "inputGVector": CIVector(x: 0.33, y: 0.33, z: 0.33, w: 0),
+                "inputBVector": CIVector(x: 0.33, y: 0.33, z: 0.33, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: grainAmount * 0.16)])
+            img = noise.applyingFilter("CIOverlayBlendMode",
+                                       parameters: [kCIInputBackgroundImageKey: img])
+                .cropped(to: extent)
+        }
+
+        // 8) 暗角
+        if adj.vignette > 0.01 {
+            img = img.applyingFilter("CIVignette", parameters: [
+                kCIInputIntensityKey: adj.vignette * 1.6,
+                kCIInputRadiusKey: max(extent.width, extent.height) * 0.75])
+        }
+
+        // 9) 总强度混合
+        if adj.strength < 0.999 {
+            let faded = img.applyingFilter("CIColorMatrix", parameters: [
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: adj.strength)])
+            img = faded.applyingFilter("CISourceOverCompositing",
+                                       parameters: [kCIInputBackgroundImageKey: input])
+                .cropped(to: extent)
+        }
+        return img.cropped(to: extent)
+    }
+
+    // MARK: - 渲染导出
+
+    /// 渲染为 JPEG Data（可带日期戳）
+    func renderJPEG(_ image: CIImage, quality: CGFloat = 0.92,
+                    dateStamp: Bool = false) -> Data? {
+        guard let cg = context.createCGImage(image, from: image.extent) else { return nil }
+        var ui = UIImage(cgImage: cg)
+        if dateStamp { ui = Self.drawDateStamp(on: ui) }
+        return ui.jpegData(compressionQuality: quality)
+    }
+
+    static func drawDateStamp(on image: UIImage) -> UIImage {
+        let size = image.size
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { _ in
+            image.draw(at: .zero)
+            let formatter = DateFormatter()
+            formatter.dateFormat = "'\u{2019}yy MM dd"
+            let text = formatter.string(from: Date())
+            let fontSize = max(28, size.width * 0.032)
+            let font = UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .bold)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: UIColor(red: 1.0, green: 0.55, blue: 0.1, alpha: 0.92),
+                .shadow: {
+                    let s = NSShadow()
+                    s.shadowColor = UIColor(red: 1, green: 0.3, blue: 0, alpha: 0.8)
+                    s.shadowBlurRadius = fontSize * 0.25
+                    s.shadowOffset = .zero
+                    return s
+                }()]
+            let textSize = (text as NSString).size(withAttributes: attrs)
+            let origin = CGPoint(x: size.width - textSize.width - size.width * 0.045,
+                                 y: size.height - textSize.height - size.height * 0.035)
+            (text as NSString).draw(at: origin, withAttributes: attrs)
+        }
+    }
+}
+
+// MARK: - .cube LUT 加载器
+
+/// Adobe .cube 3D LUT。把开源胶片 LUT（RawTherapee Film Simulation Collection
+/// 的 HaldCLUT 转换版、t3mujinpack 等）命名为 Portra400.cube 等放进
+/// 工程 LUTs 文件夹，或通过「文件」App 放进 App 的 Documents/LUTs，即可自动生效。
+/// 许可证：RawTherapee 胶片集 CC BY-SA 4.0（需署名、相同方式共享）；
+/// t3mujinpack MIT。详见 README。
+struct CubeLUT {
+    let dimension: Int
+    let data: Data
+
+    func apply(to image: CIImage) -> CIImage? {
+        let filter = CIFilter(name: "CIColorCubeWithColorSpace", parameters: [
+            kCIInputImageKey: image,
+            "inputCubeDimension": dimension,
+            "inputCubeData": data,
+            "inputColorSpace": CGColorSpaceCreateDeviceRGB()])
+        return filter?.outputImage
+    }
+
+    static func load(named name: String) -> CubeLUT? {
+        // 1) App 包内 LUTs/
+        if let url = Bundle.main.url(forResource: name, withExtension: "cube", subdirectory: "LUTs")
+            ?? Bundle.main.url(forResource: name, withExtension: "cube"),
+           let lut = parse(url: url) { return lut }
+        // 2) Documents/LUTs/（用户经「文件」App 放入）
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let url = docs.appendingPathComponent("LUTs/\(name).cube")
+            if let lut = parse(url: url) { return lut }
+        }
+        return nil
+    }
+
+    static func parse(url: URL) -> CubeLUT? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        var size = 0
+        var values: [Float] = []
+        for rawLine in text.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            if line.hasPrefix("LUT_3D_SIZE") {
+                size = Int(line.split(separator: " ").last ?? "") ?? 0
+                continue
+            }
+            if line.hasPrefix("TITLE") || line.hasPrefix("DOMAIN") || line.hasPrefix("LUT_1D") { continue }
+            let parts = line.split(separator: " ").compactMap { Float($0) }
+            if parts.count == 3 { values.append(contentsOf: parts) }
+        }
+        guard size > 1, values.count == size * size * size * 3 else { return nil }
+        var rgba: [Float] = []
+        rgba.reserveCapacity(size * size * size * 4)
+        for i in stride(from: 0, to: values.count, by: 3) {
+            rgba.append(values[i]); rgba.append(values[i + 1]); rgba.append(values[i + 2]); rgba.append(1)
+        }
+        return CubeLUT(dimension: size, data: Data(bytes: rgba, count: rgba.count * 4))
+    }
+}
