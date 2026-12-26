@@ -6,10 +6,14 @@ import UIKit
 /// 特性曲线式色调 + 与亮度相关的颗粒 + 高光红色 halation（见 README 致谢）。
 final class FilmProcessor {
     static let shared = FilmProcessor()
+    /// 全 App 唯一 Metal device：MTKView 与 CIContext 必须共用同一个，
+    /// 跨 device 渲染 drawable 纹理在真机上会触发 Metal 校验崩溃
+    /// （模拟器无相机走不到这条路径，冒烟测不出来）。
+    static let metalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
     let context: CIContext
 
     private init() {
-        if let device = MTLCreateSystemDefaultDevice() {
+        if let device = Self.metalDevice {
             context = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
         } else {
             context = CIContext(options: [.useSoftwareRenderer: false])
@@ -116,12 +120,14 @@ final class FilmProcessor {
                 .cropped(to: extent)
         }
 
-        // 8) 暗角
+        // 8) 暗角（CIVignette 无 inputCenter，真机 setValue 抛 NSUnknownKeyException 闪退；
+        // CIVignetteEffect 才有 inputCenter/inputRadius/inputIntensity/inputFalloff）
         if adj.vignette > 0.01 {
-            img = img.applyingFilter("CIVignette", parameters: [
+            img = img.applyingFilter("CIVignetteEffect", parameters: [
                 kCIInputCenterKey: CIVector(x: extent.midX, y: extent.midY),
                 kCIInputIntensityKey: adj.vignette * 1.6,
-                kCIInputRadiusKey: max(extent.width, extent.height) * 0.75])
+                kCIInputRadiusKey: max(extent.width, extent.height) * 0.75,
+                "inputFalloff": 0.5])
         }
 
         // 9) 总强度混合
