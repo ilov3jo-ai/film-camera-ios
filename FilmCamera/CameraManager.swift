@@ -15,8 +15,9 @@ enum PhotoResolution: Int, CaseIterable, Identifiable {
     var targetPixels: Double { Double(rawValue) * 1_000_000 }
 }
 
-/// 防抖等级：关闭 / 一级 / 二级 / 三级，默认一级。
-/// 映射 AVFoundation 视频防抖：off / standard / cinematic / cinematicExtended。
+/// 防抖等级：关闭 / 一级 / 二级 / 三级，默认二级（更稳）。
+/// 映射整体上移一档：off / cinematic / cinematicExtended / cinematicExtendedEnhanced，
+/// 档位区别明显；不支持的镜头/格式系统自动降级并 toast 实际档位。
 /// 三条连接（预览/照片 Live/视频 movie）统一应用所选等级，不再随 Live 开关关闭。
 enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
     case off = 0, level1 = 1, level2 = 2, level3 = 3
@@ -32,16 +33,16 @@ enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
     var mode: AVCaptureVideoStabilizationMode {
         switch self {
         case .off: return .off
-        case .level1: return .standard
-        case .level2: return .cinematic
-        case .level3: return .cinematicExtended
+        case .level1: return .cinematic
+        case .level2: return .cinematicExtended
+        case .level3: return .cinematicExtendedEnhanced
         }
     }
     init(mode: AVCaptureVideoStabilizationMode) {
         switch mode {
-        case .standard: self = .level1
-        case .cinematic: self = .level2
-        case .cinematicExtended: self = .level3
+        case .standard, .cinematic: self = .level1
+        case .cinematicExtended: self = .level2
+        case .cinematicExtendedEnhanced: self = .level3
         default: self = .off
         }
     }
@@ -158,7 +159,7 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var exposureBias: Float = 0
     @Published var livePhotoEnabled = true
     /// 防抖等级（默认一级），切换不中断预览；预览/照片/视频三条连接都生效
-    @Published var stabilization: LiveStabilizationLevel = .level1
+    @Published var stabilization: LiveStabilizationLevel = .level2
     /// 当前像素档位（默认 24MP，不默认满血 48MP 以免卡顿/占空间）
     @Published var resolution: PhotoResolution = .mp24
     @Published var isSwitchingResolution = false
@@ -233,7 +234,7 @@ final class CameraManager: NSObject, ObservableObject {
     /// 会话队列副本：避免帧/会话线程跨线程读 @Published（数据竞态）
     private var queueResolution: PhotoResolution = .mp24
     private var queueRawEnabled = false
-    private var queueStabilization: LiveStabilizationLevel = .level1
+    private var queueStabilization: LiveStabilizationLevel = .level2
     private var queueMirrorFront = true
     private var queueLiveEnabled = true
     private var queueVideoMode = false
@@ -607,7 +608,9 @@ final class CameraManager: NSObject, ObservableObject {
                 let deviation = abs(pixels - resolution.targetPixels) / resolution.targetPixels
                 // 偏差 >45% 视为达不到该档位（例如前置切 48MP），不硬凑
                 guard deviation <= 0.45 else { continue }
-                let score = deviation - min(videoPixels / 100_000_000, 0.05)
+                // 同像素档优先支持强防抖的 format（更稳），不为防抖牺牲像素档
+                let stabBonus = format.isVideoStabilizationModeSupported(.cinematicExtended) ? 0.02 : 0
+                let score = deviation - min(videoPixels / 100_000_000, 0.05) - stabBonus
                 if best == nil || score < best!.score {
                     best = (format, dim, score)
                 }
@@ -1376,9 +1379,11 @@ extension CameraManager {
                 && format.isVideoHDRSupported
             let excess = Double(dims.width - option.width) + Double(dims.height - option.height)
             // HDR 只作同尺寸 tiebreak（-0.5），绝不为 HDR 牺牲尺寸/fps 档位
+            // 同尺寸优先支持强防抖 format；4K60 封顶一级提示逻辑不变
+            let stabCapable = format.isVideoStabilizationModeSupported(.cinematicExtended)
             let score = excess
                 + (dims.width == option.width && dims.height == option.height ? 0 : 10000)
-                - (hdrCapable ? 0.5 : 0)
+                - (hdrCapable ? 0.5 : 0) - (stabCapable ? 0.25 : 0)
             if best == nil || score < best!.score { best = (format, score, hdrCapable) }
         }
         guard let best else { return VideoFormatResult(exact: false, hdr: false) }

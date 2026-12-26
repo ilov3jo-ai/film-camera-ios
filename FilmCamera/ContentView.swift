@@ -1028,7 +1028,7 @@ struct ContentView: View {
     @AppStorage("setRaw") private var preferRaw = false
     @AppStorage("setResolution") private var preferResolution = 24
     @AppStorage("setLive") private var preferLive = true
-    @AppStorage("setStab") private var preferStab = 1
+    @AppStorage("setStab") private var preferStab = 2
     @AppStorage("setHDR") private var preferHDR = true   // HDR 默认开（Fu 定版）
     @AppStorage("hdrDefaultOn101") private var hdrDefaultOn101 = false
     @AppStorage("setMarkStyle") private var preferMarkStyle = 2   // 默认日期戳
@@ -1403,7 +1403,7 @@ struct ContentView: View {
     private func applyPersistedSettings() {
         if !retainSettings {
             preferRaw = false; preferResolution = 24; preferLive = true
-            preferStab = 1; preferHDR = true; preferMarkStyle = 2
+            preferStab = 2; preferHDR = true; preferMarkStyle = 2
             preferMarkPosition = 0; preferMarkText = ""
             showGrid = true; showLevel = true
             showHistogram = false; showZebra = false
@@ -1411,7 +1411,7 @@ struct ContentView: View {
         camera.rawEnabled = preferRaw
         camera.resolution = PhotoResolution(rawValue: preferResolution) ?? .mp24
         camera.livePhotoEnabled = preferLive
-        camera.stabilization = LiveStabilizationLevel(rawValue: preferStab) ?? .level1
+        camera.stabilization = LiveStabilizationLevel(rawValue: preferStab) ?? .level2
         camera.hdrEnabled = preferHDR
         camera.mirrorFront = mirrorFront
         camera.shutterSound = shutterSound

@@ -267,6 +267,7 @@ struct EditView: View {
             } else {
                 ProgressView().tint(.white)
             }
+        }
         .overlay {
             // 水印/日期预览叠层贴合图片实际显示矩形，位置与导出一致
             if let previewImage {
@@ -282,7 +283,6 @@ struct EditView: View {
                 }
                 .allowsHitTesting(false)
             }
-        }
         }
         .frame(maxWidth: .infinity)
         .frame(height: height)
