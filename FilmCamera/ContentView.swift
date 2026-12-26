@@ -711,45 +711,66 @@ struct ContentView: View {
         observedView
     }
 
-    /// 修饰符链拆分（避免编译器类型检查超时）：观察/生命周期层
+    /// 修饰符链拆分（避免编译器类型检查超时）：每段不超过约 6 个修饰符。
+    /// 观察层分四段串联：生命周期 -> 拍摄偏好同步 -> 成片/取景偏好同步 -> 相机状态回写。
     private var observedView: some View {
+        cameraStateSyncView
+    }
+
+    /// 段 1：生命周期（出现/导入/直方图任务/消失）
+    private var lifecycleView: some View {
         presentedView
             .onAppear { handleAppear() }
-        .onChange(of: pickerItem) { _, item in
-            guard let item else { return }
-            Task { await importPhoto(item) }
-        }
-        .onChange(of: mirrorFront) { _, v in camera.setMirrorFront(v) }
-        .onChange(of: shutterSound) { _, v in camera.shutterSound = v }
-        .onChange(of: preferLive) { _, v in camera.livePhotoEnabled = v }
-        .onChange(of: preferHDR) { _, v in camera.hdrEnabled = v }
-        .onChange(of: preferRaw) { _, v in
-            if v && camera.state == .running && !camera.rawSupported {
-                preferRaw = false   // 不支持时开关回弹，不假装已开
-            } else if v != camera.rawEnabled { camera.setRawEnabled(v) }
-        }
-        .onChange(of: preferResolution) { _, v in
-            if let target = PhotoResolution(rawValue: v) { camera.setResolution(target) }
-        }
-        .onChange(of: preferStab) { _, v in
-            if let level = LiveStabilizationLevel(rawValue: v) {
-                camera.setStabilization(level)
+            .onChange(of: pickerItem) { _, item in
+                guard let item else { return }
+                Task { await importPhoto(item) }
             }
-        }
-        .onChange(of: adj.dateStamp) { _, v in preferDate = v }
-        .onChange(of: adj.watermark) { _, v in preferWatermark = v }
-        .onChange(of: preferDate) { _, v in adj.dateStamp = v }
-        .onChange(of: preferWatermark) { _, v in adj.watermark = v }
-        .onChange(of: showLevel) { _, v in
-            if v { levelMonitor.start() } else { levelMonitor.stop() }
-        }
-        .onChange(of: camera.rawEnabled) { _, v in if preferRaw != v { preferRaw = v } }
-        .onChange(of: camera.resolution) { _, v in preferResolution = v.rawValue }
-        .onChange(of: camera.livePhotoEnabled) { _, v in preferLive = v }
-        .onChange(of: camera.hdrEnabled) { _, v in preferHDR = v }
-        .onChange(of: camera.stabilization) { _, v in preferStab = v.rawValue }
-        .task(id: showHistogram) { await histogramLoop() }
-        .onDisappear { levelMonitor.stop() }
+            .task(id: showHistogram) { await histogramLoop() }
+            .onDisappear { levelMonitor.stop() }
+    }
+
+    /// 段 2：拍摄偏好 -> 相机（镜像/声音/Live/HDR/RAW/像素）
+    private var capturePrefsSyncView: some View {
+        lifecycleView
+            .onChange(of: mirrorFront) { _, v in camera.setMirrorFront(v) }
+            .onChange(of: shutterSound) { _, v in camera.shutterSound = v }
+            .onChange(of: preferLive) { _, v in camera.livePhotoEnabled = v }
+            .onChange(of: preferHDR) { _, v in camera.hdrEnabled = v }
+            .onChange(of: preferRaw) { _, v in
+                if v && camera.state == .running && !camera.rawSupported {
+                    preferRaw = false   // 不支持时开关回弹，不假装已开
+                } else if v != camera.rawEnabled { camera.setRawEnabled(v) }
+            }
+            .onChange(of: preferResolution) { _, v in
+                if let target = PhotoResolution(rawValue: v) { camera.setResolution(target) }
+            }
+    }
+
+    /// 段 3：防抖/日期戳/水印/水平仪偏好同步
+    private var outputPrefsSyncView: some View {
+        capturePrefsSyncView
+            .onChange(of: preferStab) { _, v in
+                if let level = LiveStabilizationLevel(rawValue: v) {
+                    camera.setStabilization(level)
+                }
+            }
+            .onChange(of: adj.dateStamp) { _, v in preferDate = v }
+            .onChange(of: adj.watermark) { _, v in preferWatermark = v }
+            .onChange(of: preferDate) { _, v in adj.dateStamp = v }
+            .onChange(of: preferWatermark) { _, v in adj.watermark = v }
+            .onChange(of: showLevel) { _, v in
+                if v { levelMonitor.start() } else { levelMonitor.stop() }
+            }
+    }
+
+    /// 段 4：相机实际状态 -> 偏好回写（顶栏/设置页保持一致）
+    private var cameraStateSyncView: some View {
+        outputPrefsSyncView
+            .onChange(of: camera.rawEnabled) { _, v in if preferRaw != v { preferRaw = v } }
+            .onChange(of: camera.resolution) { _, v in preferResolution = v.rawValue }
+            .onChange(of: camera.livePhotoEnabled) { _, v in preferLive = v }
+            .onChange(of: camera.hdrEnabled) { _, v in preferHDR = v }
+            .onChange(of: camera.stabilization) { _, v in preferStab = v.rawValue }
     }
 
     /// 修饰符链拆分：呈现层（sheet / 全屏编辑）
@@ -1189,57 +1210,62 @@ struct ContentView: View {
                 .onTapGesture {
                     withAnimation(glassSpring) { showFormatPanel = false }
                 }
-            VStack(alignment: .leading, spacing: 14) {
-                Text("格式").font(.caption.bold()).foregroundStyle(.white.opacity(0.65))
-                // 普通 / RAW：每拍可自由切换，RAW 存胶片成片 + 原始 RAW 两张
-                HStack(spacing: 4) {
-                    segmentButton("普通", selected: !camera.rawEnabled) {
-                        camera.setRawEnabled(false)
-                        showToast("普通格式（只存胶片成片）")
-                    }
-                    segmentButton("RAW", selected: camera.rawEnabled, tint: .orange) {
-                        camera.setRawEnabled(true)
-                        showToast(camera.rawEnabled
-                                  ? "RAW（存胶片成片 + RAW 原片两张）" : "当前不支持 RAW")
-                    }
-                    .disabled(!camera.rawSupported)
-                    .opacity(camera.rawSupported ? 1 : 0.35)
-                }
-                .padding(4)
-                .liquidGlass(cornerRadius: 999, interactive: true)
-
-                Text("像素").font(.caption.bold()).foregroundStyle(.white.opacity(0.65))
-                HStack(spacing: 4) {
-                    ForEach(PhotoResolution.allCases) { option in
-                        segmentButton(option.label, selected: camera.resolution == option) {
-                            camera.setResolution(option)
-                        }
-                        .disabled(camera.isSwitchingResolution || camera.state != .running
-                                  || Double(option.rawValue) > camera.availableMaxMP + 6)
-                        .opacity(Double(option.rawValue) > camera.availableMaxMP + 6 ? 0.35 : 1)
-                    }
-                    if camera.isSwitchingResolution {
-                        ProgressView().tint(.white).scaleEffect(0.8)
-                            .padding(.horizontal, 4)
-                    }
-                }
-                .padding(4)
-                .liquidGlass(cornerRadius: 999, interactive: true)
-
-                Text("\(stock.name) · 当前 \(camera.maxPhotoSizeText)"
-                     + (camera.lastCaptureInfo.isEmpty ? "" : " · \(camera.lastCaptureInfo)"))
-                    .font(.caption2).foregroundStyle(.white.opacity(0.55))
-            }
-            .padding(18)
-            .frame(width: 292)
-            .liquidGlass(cornerRadius: 28)
-            .glassMorphID("formatPanel", in: glassNamespace)
-            .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-            .onTapGesture {}
-            .padding(.top, 66)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .padding(.trailing, 16)
+            formatPanelCard
+                .padding(.top, 66)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.trailing, 16)
         }
+    }
+
+    /// 格式弹窗卡片本体（与定位修饰符拆开，避免长链类型检查超时）
+    private var formatPanelCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+        Text("格式").font(.caption.bold()).foregroundStyle(.white.opacity(0.65))
+        // 普通 / RAW：每拍可自由切换，RAW 存胶片成片 + 原始 RAW 两张
+        HStack(spacing: 4) {
+            segmentButton("普通", selected: !camera.rawEnabled) {
+                camera.setRawEnabled(false)
+                showToast("普通格式（只存胶片成片）")
+            }
+            segmentButton("RAW", selected: camera.rawEnabled, tint: .orange) {
+                camera.setRawEnabled(true)
+                showToast(camera.rawEnabled
+                          ? "RAW（存胶片成片 + RAW 原片两张）" : "当前不支持 RAW")
+            }
+            .disabled(!camera.rawSupported)
+            .opacity(camera.rawSupported ? 1 : 0.35)
+        }
+        .padding(4)
+        .liquidGlass(cornerRadius: 999, interactive: true)
+
+        Text("像素").font(.caption.bold()).foregroundStyle(.white.opacity(0.65))
+        HStack(spacing: 4) {
+            ForEach(PhotoResolution.allCases) { option in
+                segmentButton(option.label, selected: camera.resolution == option) {
+                    camera.setResolution(option)
+                }
+                .disabled(camera.isSwitchingResolution || camera.state != .running
+                          || Double(option.rawValue) > camera.availableMaxMP + 6)
+                .opacity(Double(option.rawValue) > camera.availableMaxMP + 6 ? 0.35 : 1)
+            }
+            if camera.isSwitchingResolution {
+                ProgressView().tint(.white).scaleEffect(0.8)
+                    .padding(.horizontal, 4)
+            }
+        }
+        .padding(4)
+        .liquidGlass(cornerRadius: 999, interactive: true)
+
+        Text("\(stock.name) · 当前 \(camera.maxPhotoSizeText)"
+             + (camera.lastCaptureInfo.isEmpty ? "" : " · \(camera.lastCaptureInfo)"))
+            .font(.caption2).foregroundStyle(.white.opacity(0.55))
+        }
+        .padding(18)
+        .frame(width: 292)
+        .liquidGlass(cornerRadius: 28)
+        .glassMorphID("formatPanel", in: glassNamespace)
+        .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .onTapGesture {}
     }
 
     /// 玻璃胶囊内的分段选项：选中黄色实色（原生选择态），未选中透明
