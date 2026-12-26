@@ -2047,7 +2047,7 @@ struct FilmPreviewView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UIView {
         BootLog.write("FilmPreviewView makeUIView")
-        guard let device = MTLCreateSystemDefaultDevice() else {
+        guard let device = FilmProcessor.metalDevice else {
             BootLog.write("Metal device unavailable, fallback view")
             let fallback = UIView()
             fallback.backgroundColor = .black
@@ -2056,6 +2056,9 @@ struct FilmPreviewView: UIViewRepresentable {
         let view = MTKView(frame: .zero, device: device)
         view.delegate = context.coordinator
         view.framebufferOnly = false
+        view.colorPixelFormat = .bgra8Unorm
+        view.depthStencilPixelFormat = .invalid
+        view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         view.isPaused = false
         view.enableSetNeedsDisplay = false
         view.preferredFramesPerSecond = 30
@@ -2113,17 +2116,30 @@ struct FilmPreviewView: UIViewRepresentable {
             set { lock.lock(); _zebra = newValue; lock.unlock() }
         }
 
-        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+        private var drawCount = 0
+
+        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+            if drawCount == 0 {
+                BootLog.write("drawableSizeWillChange \(Int(size.width))x\(Int(size.height))")
+            }
+        }
 
         func draw(in view: MTKView) {
+          autoreleasepool {
             guard var image = latestImage,
                   image.extent.width > 0, image.extent.height > 0,
                   image.extent.width.isFinite, image.extent.height.isFinite,
                   view.drawableSize.width > 0, view.drawableSize.height > 0,
+                  view.drawableSize.width <= 4096, view.drawableSize.height <= 4096,
                   let drawable = view.currentDrawable
             else { return }
             if commandQueue == nil { commandQueue = view.device?.makeCommandQueue() }
             guard let commandBuffer = commandQueue?.makeCommandBuffer() else { return }
+            drawCount += 1
+            let n = drawCount
+            if n <= 3 {
+                BootLog.write("draw #\(n) begin img=\(Int(image.extent.width))x\(Int(image.extent.height)) drawable=\(Int(view.drawableSize.width))x\(Int(view.drawableSize.height)) tex=\(drawable.texture.width)x\(drawable.texture.height)")
+            }
             // 预览降采样：全分辨率逐帧跑胶片管线会爆内存被系统杀掉，
             // 预览只需约 1280px 宽，成片仍走原图全分辨率
             let maxPreviewWidth: CGFloat = 1280
@@ -2132,9 +2148,15 @@ struct FilmPreviewView: UIViewRepresentable {
                 image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             }
             frameSeed += 1
-            let processed = FilmProcessor.shared.process(
+            // 首帧先直通渲染验证 drawable 通路，第二帧起才跑完整胶片管线；
+            // 若仍崩，日志能区分是渲染通路还是管线滤镜的问题
+            let processed = n == 1 ? image : FilmProcessor.shared.process(
                 image, stock: stock, adj: adj, cubeLUT: cubeLUT, seed: frameSeed,
                 zebra: zebra)
+            guard processed.extent.width > 0, processed.extent.height > 0,
+                  processed.extent.width.isFinite, processed.extent.height.isFinite
+            else { return }
+            if n <= 3 { BootLog.write("draw #\(n) processed ok") }
             // aspect-fill 到 drawable
             let target = CGRect(origin: .zero, size: view.drawableSize)
             let scale = max(target.width / processed.extent.width,
@@ -2143,11 +2165,20 @@ struct FilmPreviewView: UIViewRepresentable {
             let dx = (target.width - scaled.extent.width) / 2 - scaled.extent.origin.x
             let dy = (target.height - scaled.extent.height) / 2 - scaled.extent.origin.y
             let placed = scaled.transformed(by: CGAffineTransform(translationX: dx, y: dy))
+            guard scale.isFinite, scale > 0 else { return }
             FilmProcessor.shared.context.render(
                 placed, to: drawable.texture, commandBuffer: commandBuffer,
                 bounds: target, colorSpace: CGColorSpaceCreateDeviceRGB())
+            if n <= 3 {
+                commandBuffer.addCompletedHandler { buffer in
+                    BootLog.write("draw #\(n) GPU completed status=\(buffer.status.rawValue) error=\(String(describing: buffer.error))")
+                }
+                BootLog.write("draw #\(n) render encoded, presenting")
+            }
             commandBuffer.present(drawable)
             commandBuffer.commit()
+            if n == 3 { BootLog.write("preview stable: 3 frames drawn") }
+          }
         }
     }
 }

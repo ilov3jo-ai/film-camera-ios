@@ -19,7 +19,9 @@ enum BootLog {
     }
 
     static func write(_ message: String) {
-        queue.async {
+        // 同步落盘：异步写在崩溃瞬间会丢最后几行检查点，定位不到崩溃点。
+        // 只在关键节点调用，频率低，同步开销可接受。
+        queue.sync {
             guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             else { return }
             let url = docs.appendingPathComponent("crashlog.txt")
