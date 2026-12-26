@@ -77,7 +77,7 @@ struct EditView: View {
                                     Color(red: 0.02, green: 0.02, blue: 0.04)],
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
-            Circle().fill(Color.orange.opacity(0.16)).frame(width: 300, height: 300)
+            Circle().fill(Color.sunset.opacity(0.16)).frame(width: 300, height: 300)
                 .blur(radius: 90).offset(x: -140, y: -330)
             Circle().fill(Color(red: 0.25, green: 0.45, blue: 0.95).opacity(0.14))
                 .frame(width: 280, height: 280).blur(radius: 90).offset(x: 150, y: 360)
@@ -128,11 +128,11 @@ struct EditView: View {
                 if isSaving {
                     ProgressView().tint(.black)
                         .padding(.horizontal, 18).padding(.vertical, 8)
-                        .background(Color.yellow, in: Capsule())
+                        .background(Color.sunset, in: Capsule())
                 } else {
                     Text("保存").font(.subheadline.bold()).foregroundStyle(.black)
                         .padding(.horizontal, 18).padding(.vertical, 8)
-                        .background(Color.yellow, in: Capsule())
+                        .background(Color.sunset, in: Capsule())
                 }
             }
             .disabled(isSaving)
@@ -162,11 +162,11 @@ struct EditView: View {
                             }
                         })
                     HStack(spacing: 10) {
-                        Text("影调强度").font(.subheadline).foregroundStyle(.white)
+                        Text("模拟强度").font(.subheadline).foregroundStyle(.white)
                             .lineLimit(1)
                             .frame(width: 84, alignment: .leading)
-                        Slider(value: $adj.strength, in: 0...1).tint(.orange)
-                        Text("\(Int((adj.strength * 100).rounded()))")
+                        Slider(value: $adj.strength, in: 0...0.8).tint(.sunset)
+                        Text("\(Int((adj.strength / 0.8 * 100).rounded()))")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.white.opacity(0.75))
                             .frame(width: 36, alignment: .trailing)
@@ -216,7 +216,7 @@ struct EditView: View {
             RoundedRectangle(cornerRadius: 26, style: .continuous)
                 .strokeBorder(.white.opacity(0.18), lineWidth: 1))
         .overlay(alignment: .bottomLeading) {
-            Text("\(stock.name) · \(adj.texture.label)质感\(adj.grainEnabled && adj.texture != .grain ? " · 颗粒" : "")")
+            Text(adj.originalMode ? "原片 · 无模拟" : "\(stock.cameraName) \(stock.name) · \(adj.texture.label)质感\(adj.grainEnabled && adj.texture != .grain ? " · 颗粒" : "")")
                 .font(.caption.bold()).foregroundStyle(.white)
                 .padding(.horizontal, 12).padding(.vertical, 6)
                 .liquidGlass(cornerRadius: 999)
@@ -241,7 +241,8 @@ struct EditView: View {
 
     private var parameterPanel: some View {
         VStack(spacing: 4) {
-            paramRow("影调强度", value: $adj.strength, range: 0...1, format: percent)
+            paramRow("模拟强度", value: $adj.strength, range: 0...0.8,
+                     format: { "\(Int(($0 / 0.8 * 100).rounded()))" })
             paramRow("曝光", value: $adj.exposure, range: -2...2,
                      format: { String(format: "%+.1f EV", $0) })
             paramRow("对比", value: $adj.contrast, range: 0.7...1.3,
@@ -256,15 +257,24 @@ struct EditView: View {
             paramRow("Halation", value: $adj.halation, range: 0...1, format: percent)
             paramRow("暗角", value: $adj.vignette, range: 0...1, format: percent)
             paramRow("漏光", value: $adj.lightLeak, range: 0...1, format: percent)
+            Toggle(isOn: $adj.originalMode) {
+                Text("原片（关模拟直拍）").font(.subheadline)
+            }
+            .tint(.sunset)
+            .padding(.top, 6)
+            Toggle(isOn: $adj.sharpeningEnabled) {
+                Text("锐化").font(.subheadline)
+            }
+            .tint(.sunset)
             Toggle(isOn: $adj.dateStamp) {
                 Text("日期戳").font(.subheadline)
             }
-            .tint(.orange)
+            .tint(.sunset)
             .padding(.top, 6)
             Toggle(isOn: $adj.watermark) {
                 Text("水印").font(.subheadline)
             }
-            .tint(.orange)
+            .tint(.sunset)
             Button {
                 adj = FilmAdjustments()
                 Haptics.impact(.medium)
@@ -272,7 +282,7 @@ struct EditView: View {
                 Label("重置参数", systemImage: "arrow.counterclockwise")
                     .font(.subheadline)
             }
-            .foregroundStyle(.orange)
+            .foregroundStyle(.sunset)
             .padding(.top, 8)
         }
         .foregroundStyle(.white)
@@ -297,7 +307,7 @@ struct EditView: View {
             .lineLimit(1)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 13)
-            .background(Color.yellow, in: Capsule())
+            .background(Color.sunset, in: Capsule())
         }
         .disabled(isSaving)
         .opacity(isSaving ? 0.7 : 1)
@@ -313,7 +323,7 @@ struct EditView: View {
             Text(title).font(.subheadline)
                 .lineLimit(1).minimumScaleFactor(0.8)
                 .frame(width: 84, alignment: .leading)
-            Slider(value: value, in: range).tint(.orange)
+            Slider(value: value, in: range).tint(.sunset)
             Text(format(value.wrappedValue))
                 .font(.caption.monospacedDigit())
                 .lineLimit(1)
@@ -371,8 +381,9 @@ struct EditView: View {
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
                 seed: CGFloat.random(in: 0...100))
             guard let jpeg = FilmProcessor.shared.renderJPEG(
-                processed, dateStamp: currentAdj.dateStamp,
-                watermark: currentAdj.watermark) else {
+                processed,
+                dateStamp: currentAdj.originalMode ? false : currentAdj.dateStamp,
+                watermark: currentAdj.originalMode ? false : currentAdj.watermark) else {
                 await MainActor.run {
                     isSaving = false
                     toast = "渲染失败，请重试"
@@ -499,7 +510,7 @@ struct AlbumView: View {
                 }
                 .font(.subheadline.bold()).foregroundStyle(.black)
                 .padding(.horizontal, 20).padding(.vertical, 10)
-                .background(Color.yellow, in: Capsule())
+                .background(Color.sunset, in: Capsule())
             }
             .padding(28)
             Spacer()
@@ -698,7 +709,7 @@ private struct PhotoViewerView: View {
                     Label("编辑", systemImage: "slider.horizontal.3")
                         .font(.headline).foregroundStyle(.black)
                         .padding(.horizontal, 34).padding(.vertical, 13)
-                        .background(Color.yellow, in: Capsule())
+                        .background(Color.sunset, in: Capsule())
                 }
                 .accessibilityLabel("编辑这张照片")
             }

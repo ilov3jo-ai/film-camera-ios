@@ -35,6 +35,19 @@ final class FilmProcessor {
         guard extent.width > 0, extent.height > 0,
               extent.width.isFinite, extent.height.isFinite else { return input }
 
+        // 原片：一键关闭全部模拟/质感/颗粒/暗角/光圈直拍；
+        // 默认无锐化，只有用户在原片页主动开锐化才轻微锐化。
+        if adj.originalMode {
+            var out = input
+            if adj.sharpeningEnabled {
+                out = out.applyingFilter("CIUnsharpMask", parameters: [
+                    kCIInputRadiusKey: max(1.0, extent.width / 1400.0),
+                    kCIInputIntensityKey: 0.35])
+            }
+            if zebra { out = applyZebra(out, extent: extent) }
+            return out.cropped(to: extent)
+        }
+
         // 0) 后期曝光（EV），预览/编辑实时生效
         if abs(adj.exposure) > 0.001 {
             img = img.applyingFilter("CIExposureAdjust",
@@ -135,10 +148,11 @@ final class FilmProcessor {
                 "inputFalloff": 0.5])
         }
 
-        // 9) 总强度混合
-        if adj.strength < 0.999 {
+        // 9) 总强度混合（封顶 0.8，默认 0.6，防颜色失真）
+        let effectiveStrength = min(max(adj.strength, 0), 0.8)
+        if effectiveStrength < 0.999 {
             let faded = img.applyingFilter("CIColorMatrix", parameters: [
-                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: adj.strength)])
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: effectiveStrength)])
             img = faded.applyingFilter("CISourceOverCompositing",
                                        parameters: [kCIInputBackgroundImageKey: input])
                 .cropped(to: extent)
@@ -149,6 +163,7 @@ final class FilmProcessor {
         // 9.5) 质感（原生摄影风格）：在影调强度混合之后独立叠加，
         // 与胶片影调/参数面板共存不冲突
         img = applyTexture(img, adj: adj, extent: extent)
+        img = applySoftnessClarity(img, stock: stock, adj: adj, extent: extent)
 
         // 9.6) 模拟光圈（ƒ 按钮，仿原生景深控制）：f 值越小边缘虚化越强，
         // 中心保持清晰；f/8 及以上不处理（最自然全清晰）
@@ -284,6 +299,29 @@ final class FilmProcessor {
         }
     }
 
+    /// 机身柔化（iPhone 5 古早）+ 三级菜单清晰度：负=柔和、正=轻微清晰，
+    /// 0 且机身无柔化时完全不处理，保持最自然无锐化。
+    private func applySoftnessClarity(_ img: CIImage, stock: FilmStock,
+                                      adj: FilmAdjustments, extent: CGRect) -> CIImage {
+        let soft = min(max(stock.softness - min(adj.clarity, 0), 0), 1)
+        var out = img
+        if soft > 0.01 {
+            let maxSide = max(extent.width, extent.height)
+            let blurred = out.clampedToExtent()
+                .applyingFilter("CIGaussianBlur",
+                                parameters: [kCIInputRadiusKey: maxSide * 0.0016 * (0.4 + soft)])
+                .cropped(to: extent)
+            out = blend(blurred, over: out, alpha: CGFloat(soft * 0.55), extent: extent)
+        }
+        if adj.clarity > 0.01 || adj.sharpeningEnabled {
+            let amount = adj.sharpeningEnabled ? 0.35 : adj.clarity * 0.3
+            out = out.applyingFilter("CIUnsharpMask", parameters: [
+                kCIInputRadiusKey: max(1.0, extent.width / 1400.0),
+                kCIInputIntensityKey: amount]).cropped(to: extent)
+        }
+        return out
+    }
+
     /// 模拟光圈景深：径向遮罩混合模糊层（中心清晰、边缘虚化）。
     /// 真镜头光圈固定，这是仿原生 ƒ 景深滑杆的近似效果。
     private func applyAperture(_ img: CIImage, adj: FilmAdjustments,
@@ -389,8 +427,8 @@ final class FilmProcessor {
 
 // MARK: - .cube LUT 加载器
 
-/// Adobe .cube 3D LUT。把开源胶片 LUT（RawTherapee Film Simulation Collection
-/// 的 HaldCLUT 转换版、t3mujinpack 等）命名为 Portra400.cube 等放进
+/// Adobe .cube 3D LUT。优先开源 LUT：把可合法再分发的 .cube 命名为
+/// Nokia808Vivid.cube / RicohGRPositive.cube 等（见 LUTs/README.txt）放进
 /// 工程 LUTs 文件夹，或通过「文件」App 放进 App 的 Documents/LUTs，即可自动生效。
 /// 许可证：RawTherapee 胶片集 CC BY-SA 4.0（需署名、相同方式共享）；
 /// t3mujinpack MIT。详见 README。
