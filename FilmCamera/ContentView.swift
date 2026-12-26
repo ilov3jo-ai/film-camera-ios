@@ -1441,7 +1441,7 @@ struct ContentView: View {
         guard !appeared else { return }
         appeared = true
         BootLog.write("ContentView onAppear, first frame rendered")
-        // 1.01 起 HDR 默认开：老安装存的关状态一次性拉回开，之后尊重用户选择
+        // 1.0.1 起 HDR 默认开：老安装存的关状态一次性拉回开，之后尊重用户选择
         if !hdrDefaultOn101 {
             hdrDefaultOn101 = true
             preferHDR = true
@@ -3593,7 +3593,7 @@ struct SettingsView: View {
     @State private var showVersionNotes = false
 
     private var versionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.02"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.2"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return "版本 \(version)（\(build)）"
     }
@@ -3760,6 +3760,7 @@ struct VersionNotesView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var expanded102 = true
     @State private var expanded101 = false
+    @State private var expanded100 = false
 
     private let sections102: [(String, [String])] = [
         ("界面", [
@@ -3786,6 +3787,10 @@ struct VersionNotesView: View {
             "批量导出：APP 相册多选，一键导出到系统相册（含 Live/RAW 配对）",
             "收藏风格置顶：星标收藏，常用风格排最前",
         ]),
+    ]
+
+    private let sections100: [(String, [String])] = [
+        ("初版", ["胶片模拟相机诞生：原生取景、模拟相机风格、HDR/48MP/Live、原片模式、APP内相册与编辑"]),
     ]
 
     private let sections101: [(String, [String])] = [
@@ -3857,10 +3862,12 @@ struct VersionNotesView: View {
 
                 ScrollView {
                     VStack(spacing: 16) {
-                        versionGroup(title: "1.02 · 2026-12-27 全批优化",
+                        versionGroup(title: "1.0.2 · 2026-12-27 全批优化",
                                      sections: sections102, expanded: $expanded102)
-                        versionGroup(title: "1.01 · 2026-12-27 大批次",
+                        versionGroup(title: "1.0.1 · 2026-12-27 大批次",
                                      sections: sections101, expanded: $expanded101)
+                        versionGroup(title: "1.0.0 · 初版",
+                                     sections: sections100, expanded: $expanded100)
                         Text("Fu × Muse")
                             .font(.caption).foregroundStyle(.white.opacity(0.45))
                             .padding(.top, 2)
