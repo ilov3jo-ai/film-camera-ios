@@ -27,6 +27,9 @@ struct FilmStock: Identifiable, Hashable {
     var isMonochrome: Bool = false
     /// 对应可替换的 .cube 文件名（不含扩展名），放进 LUTs 后自动生效
     var cubeName: String? = nil
+
+    static func == (lhs: FilmStock, rhs: FilmStock) -> Bool { lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
 extension FilmStock {
