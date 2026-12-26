@@ -36,7 +36,18 @@ struct EditView: View {
         if let rawData = capture.rawData,
            let rawFilter = CIRAWFilter(imageData: rawData),
            let output = rawFilter.outputImage {
-            decoded = output.oriented(forExifOrientation: 1)
+            // RAW 必须按 EXIF 方向旋转（之前写死 1，照片横着需左旋）
+            var orientation: Int32 = 6
+            if let source = CGImageSourceCreateWithData(rawData as CFData, nil),
+               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+                    as? [CFString: Any],
+               let value = props[kCGImagePropertyOrientation] as? Int {
+                orientation = Int32(value)
+            }
+            // RAW 解码偏暗，补曝光接近原相机亮度
+            decoded = output.oriented(forExifOrientation: orientation)
+                .applyingFilter("CIExposureAdjust",
+                                parameters: [kCIInputEVKey: 0.35])
         } else {
             decoded = capture.orientedImage
         }
@@ -165,8 +176,8 @@ struct EditView: View {
                         Text("模拟强度").font(.subheadline).foregroundStyle(.white)
                             .lineLimit(1)
                             .frame(width: 84, alignment: .leading)
-                        Slider(value: $adj.strength, in: 0...0.8).tint(Color.sunset)
-                        Text("\(Int((adj.strength / 0.8 * 100).rounded()))")
+                        GuardedSlider(value: $adj.strength, range: 0...0.65)
+                        Text("\(Int((adj.strength / 0.65 * 100).rounded()))")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.white.opacity(0.75))
                             .frame(width: 36, alignment: .trailing)
@@ -179,7 +190,7 @@ struct EditView: View {
         case .texture:
             texturePanel
         case .adjust:
-            ScrollView {
+            ScrollView(showsIndicators: true) {
                 VStack(spacing: 14) {
                     parameterPanel
                     if capture.rawData != nil {
@@ -193,7 +204,9 @@ struct EditView: View {
                             .liquidGlass(cornerRadius: 22)
                     }
                 }
+                .padding(.bottom, 6)
             }
+            .frame(height: 286)
         }
     }
 
@@ -209,8 +222,7 @@ struct EditView: View {
                 ProgressView().tint(.white).padding(60)
             }
         }
-        .frame(minHeight: 320, maxHeight: 560)
-        .layoutPriority(2)
+        .frame(height: 300)
         .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
@@ -241,8 +253,8 @@ struct EditView: View {
 
     private var parameterPanel: some View {
         VStack(spacing: 4) {
-            paramRow("模拟强度", value: $adj.strength, range: 0...0.8,
-                     format: { "\(Int(($0 / 0.8 * 100).rounded()))" })
+            paramRow("模拟强度", value: $adj.strength, range: 0...0.65,
+                     format: { "\(Int(($0 / 0.65 * 100).rounded()))" })
             paramRow("曝光", value: $adj.exposure, range: -2...2,
                      format: { String(format: "%+.1f EV", $0) })
             paramRow("对比", value: $adj.contrast, range: 0.7...1.3,
@@ -323,7 +335,7 @@ struct EditView: View {
             Text(title).font(.subheadline)
                 .lineLimit(1).minimumScaleFactor(0.8)
                 .frame(width: 84, alignment: .leading)
-            Slider(value: value, in: range).tint(Color.sunset)
+            GuardedSlider(value: value, range: range)
             Text(format(value.wrappedValue))
                 .font(.caption.monospacedDigit())
                 .lineLimit(1)

@@ -46,7 +46,7 @@ enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
 
 /// 视频格式档位（仅视频模式顶栏显示/可调，拍照界面不出现）
 enum VideoFormatOption: String, CaseIterable, Identifiable {
-    case hd30 = "1080p30", hd60 = "1080p60", uhd30 = "4K30", uhd60 = "4K60"
+    case hd30 = "1080P 30", hd60 = "1080P 60", uhd30 = "4K 30", uhd60 = "4K 60"
     var id: String { rawValue }
     var label: String { rawValue }
     var width: Int32 { self == .uhd30 || self == .uhd60 ? 3840 : 1920 }
@@ -278,7 +278,10 @@ final class CameraManager: NSObject, ObservableObject {
     /// 实际生效防抖（会话队列读）：拍照时 Live 关 -> 防抖随之关闭（Fu 要求，
     /// 偏好档位保留，Live 重新打开自动恢复）；视频模式防抖按偏好生效。
     private var effectiveStabilization: LiveStabilizationLevel {
-        if queueVideoMode { return queueStabilization }
+        // 视频防抖最高一级：电影级防抖会限帧率+发热，4K60 必须让路
+        if queueVideoMode {
+            return queueStabilization == .off ? .off : .level1
+        }
         return queueLiveEnabled ? queueStabilization : .off
     }
 
@@ -1098,6 +1101,8 @@ extension CameraManager {
             BootLog.write("applyVideoFormat lock failed: \(error)")
             return false
         }
+        let dims = CMVideoFormatDescriptionGetDimensions(best.format.formatDescription)
+        BootLog.write("videoFormat \(option.label) actual \(dims.width)x\(dims.height) fps=\(option.fps) exact=\(best.score < 10000)")
         return best.score < 10000
     }
 
@@ -1152,7 +1157,7 @@ extension CameraManager {
             if let conn = self.movieOutput.connection(with: .video) {
                 if conn.isVideoRotationAngleSupported(90) { conn.videoRotationAngle = 90 }
                 if conn.isVideoStabilizationSupported {
-                    conn.preferredVideoStabilizationMode = self.queueStabilization.mode
+                    conn.preferredVideoStabilizationMode = self.effectiveStabilization.mode
                 }
             }
             let url = FileManager.default.temporaryDirectory

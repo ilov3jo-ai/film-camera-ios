@@ -41,8 +41,8 @@ final class FilmProcessor {
             var out = input
             if adj.sharpeningEnabled {
                 out = out.applyingFilter("CIUnsharpMask", parameters: [
-                    kCIInputRadiusKey: max(1.0, extent.width / 1400.0),
-                    kCIInputIntensityKey: 0.35])
+                    kCIInputRadiusKey: max(1.5, extent.width / 900.0),
+                    kCIInputIntensityKey: 0.65])
             }
             if zebra { out = applyZebra(out, extent: extent) }
             return out.cropped(to: extent)
@@ -104,7 +104,7 @@ final class FilmProcessor {
         img = applyPalette(img, adj: adj)
 
         // 5) Halation：提取高光 → 大半径模糊 → 染红 → 滤色叠加
-        let halationAmount = stock.halation * adj.halation * 1.2
+        let halationAmount = stock.halation * adj.halation * 0.6
         if halationAmount > 0.01 {
             var glow = img.applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: 1.35, y: 0, z: 0, w: 0),
@@ -143,16 +143,21 @@ final class FilmProcessor {
         if adj.vignette > 0.01 {
             img = img.applyingFilter("CIVignetteEffect", parameters: [
                 kCIInputCenterKey: CIVector(x: extent.midX, y: extent.midY),
-                kCIInputIntensityKey: adj.vignette * 1.6,
+                kCIInputIntensityKey: adj.vignette * 0.7,
                 kCIInputRadiusKey: max(extent.width, extent.height) * 0.75,
                 "inputFalloff": 0.5])
         }
 
-        // 9) 总强度混合（封顶 0.8，默认 0.6，防颜色失真）
-        let effectiveStrength = min(max(adj.strength, 0), 0.8)
+        // 9) 总强度混合（封顶 0.65，默认 0.45，克制自然防失真）
+        // RGB 与 alpha 同比例缩放才是真混合；只缩 alpha 会过曝偏暖
+        let effectiveStrength = min(max(adj.strength, 0), 0.65)
         if effectiveStrength < 0.999 {
+            let k = effectiveStrength
             let faded = img.applyingFilter("CIColorMatrix", parameters: [
-                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: effectiveStrength)])
+                "inputRVector": CIVector(x: k, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: k, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: k, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: k)])
             img = faded.applyingFilter("CISourceOverCompositing",
                                        parameters: [kCIInputBackgroundImageKey: input])
                 .cropped(to: extent)
@@ -314,9 +319,9 @@ final class FilmProcessor {
             out = blend(blurred, over: out, alpha: CGFloat(soft * 0.55), extent: extent)
         }
         if adj.clarity > 0.01 || adj.sharpeningEnabled {
-            let amount = adj.sharpeningEnabled ? 0.35 : adj.clarity * 0.3
+            let amount = adj.sharpeningEnabled ? 0.65 : adj.clarity * 0.45
             out = out.applyingFilter("CIUnsharpMask", parameters: [
-                kCIInputRadiusKey: max(1.0, extent.width / 1400.0),
+                kCIInputRadiusKey: max(1.5, extent.width / 900.0),
                 kCIInputIntensityKey: amount]).cropped(to: extent)
         }
         return out
@@ -352,6 +357,9 @@ final class FilmProcessor {
     private func blend(_ top: CIImage, over base: CIImage,
                        alpha: CGFloat, extent: CGRect) -> CIImage {
         let faded = top.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: alpha, y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: alpha, z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: alpha, w: 0),
             "inputAVector": CIVector(x: 0, y: 0, z: 0, w: alpha)])
         return faded.applyingFilter("CISourceOverCompositing",
             parameters: [kCIInputBackgroundImageKey: base]).cropped(to: extent)
