@@ -320,7 +320,7 @@ struct StyleThumbnailStrip: View {
                             LinearGradient(
                                 colors: item.isMonochrome
                                     ? [.white, .gray]
-                                    : [ColorColor.sunset, Color(red: 0.85, green: 0.25, blue: 0.15)],
+                                    : [Color.sunset, Color(red: 0.85, green: 0.25, blue: 0.15)],
                                 startPoint: .topLeading, endPoint: .bottomTrailing)
                         }
                     }
@@ -328,7 +328,7 @@ struct StyleThumbnailStrip: View {
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(selected ? ColorColor.sunset : .white.opacity(0.25),
+                            .strokeBorder(selected ? Color.sunset : .white.opacity(0.25),
                                           lineWidth: selected ? 2.5 : 1))
                     if selected {
                         Image(systemName: "checkmark.circle.fill")
@@ -447,7 +447,7 @@ struct PalettePadView: View {
                         ForEach(0..<21, id: \.self) { i in
                             Capsule()
                                 .fill(Double(i) * 5 <= adj.paletteIntensity
-                                      ? ColorColor.sunset : Color.white.opacity(0.3))
+                                      ? Color.sunset : Color.white.opacity(0.3))
                                 .frame(width: 2.5, height: i % 5 == 0 ? 16 : 11)
                             if i < 20 { Spacer() }
                         }
@@ -1053,7 +1053,7 @@ struct ContentView: View {
                     .frame(minHeight: 66)
                 HStack(spacing: 6) {
                     ForEach(0..<pages.count, id: \.self) { i in
-                        Circle().fill(i == guidePage ? ColorColor.sunset : .white.opacity(0.3))
+                        Circle().fill(i == guidePage ? Color.sunset : .white.opacity(0.3))
                             .frame(width: 7, height: 7)
                     }
                 }
@@ -1065,7 +1065,7 @@ struct ContentView: View {
                     Text(guidePage < pages.count - 1 ? "下一步" : "开始拍摄")
                         .font(.headline).foregroundStyle(.black)
                         .frame(maxWidth: .infinity).padding(.vertical, 13)
-                        .background(ColorColor.sunset, in: Capsule())
+                        .background(Color.sunset, in: Capsule())
                 }
             }
             .padding(24)
@@ -1520,7 +1520,7 @@ struct ContentView: View {
             }
             if let focusPoint {
                 RoundedRectangle(cornerRadius: 6)
-                    .stroke(ColorColor.sunset, lineWidth: 1.5)
+                    .stroke(Color.sunset, lineWidth: 1.5)
                     .frame(width: 72, height: 72)
                     .position(focusPoint)
                     .allowsHitTesting(false)
@@ -1598,7 +1598,7 @@ struct ContentView: View {
             Capsule().frame(width: 72, height: 1)
             Capsule().frame(width: 18, height: 1)
         }
-        .foregroundStyle(isLevel ? .sunset.opacity(0.85) : .white.opacity(0.4))
+        .foregroundStyle(isLevel ? Color.sunset.opacity(0.85) : .white.opacity(0.4))
         .rotationEffect(.degrees(-levelMonitor.rollDegrees))
         .animation(.easeOut(duration: 0.12), value: levelMonitor.rollDegrees)
     }
@@ -1966,7 +1966,7 @@ struct ContentView: View {
             } label: {
                 Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
                     .padding(.horizontal, 18).padding(.vertical, 8)
-                    .background(ColorColor.sunset, in: Capsule())
+                    .background(Color.sunset, in: Capsule())
             }
         }
     }
@@ -2273,7 +2273,7 @@ struct ContentView: View {
                                     .padding(10)
                                 if selected {
                                     Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(.black, ColorColor.sunset)
+                                        .foregroundStyle(.black, Color.sunset)
                                         .offset(x: 6, y: 6)
                                 }
                             }
@@ -2356,7 +2356,7 @@ struct ContentView: View {
                             .font(.headline)
                             .foregroundStyle(selected ? .black : .white)
                             .frame(maxWidth: .infinity).padding(.vertical, 16)
-                            .background(selected ? ColorColor.sunset : .white.opacity(0.10),
+                            .background(selected ? Color.sunset : .white.opacity(0.10),
                                         in: RoundedRectangle(cornerRadius: 16,
                                                              style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 16,
@@ -2393,7 +2393,7 @@ struct ContentView: View {
                                     .font(.caption.bold())
                                     .foregroundStyle(selected ? .black : .white)
                                     .padding(.horizontal, 12).padding(.vertical, 5)
-                                    .background(selected ? ColorColor.sunset : .clear,
+                                    .background(selected ? Color.sunset : .clear,
                                                 in: Capsule())
                             }
                         }
@@ -2631,7 +2631,7 @@ struct SettingsView: View {
                         Button { dismiss() } label: {
                             Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
                                 .padding(.horizontal, 18).padding(.vertical, 8)
-                                .background(ColorColor.sunset, in: Capsule())
+                                .background(Color.sunset, in: Capsule())
                         }
                     }
                     .padding(.horizontal, 20).padding(.top, 18)
@@ -2779,7 +2779,7 @@ struct SettingsView: View {
                                              ? .black : .white.opacity(0.85))
                             .padding(.horizontal, 11).padding(.vertical, 6)
                             .background(selection.wrappedValue == value
-                                        ? ColorColor.sunset : Color.clear, in: Capsule())
+                                        ? Color.sunset : Color.clear, in: Capsule())
                     }
                 }
             }
