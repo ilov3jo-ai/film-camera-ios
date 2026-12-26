@@ -2128,7 +2128,7 @@ struct SettingsView: View {
     private var aboutSettingsCard: some View {
         card("关于") {
             HStack {
-                Label("胶片相机", systemImage: "camera.aperture")
+                Label("Lumen Film", systemImage: "camera.aperture")
                     .foregroundStyle(.white)
                 Spacer()
                 Text(versionText)

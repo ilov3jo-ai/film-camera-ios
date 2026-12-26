@@ -21,7 +21,7 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>CFBundleDisplayName</key>
-	<string>胶片相机</string>
+	<string>Lumen Film</string>
 	<key>NSCameraUsageDescription</key>
 	<string>需要使用相机拍摄胶片风格照片</string>
 	<key>NSPhotoLibraryUsageDescription</key>

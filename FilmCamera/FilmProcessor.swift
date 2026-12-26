@@ -329,7 +329,7 @@ final class FilmProcessor {
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: UIFont.systemFont(ofSize: fontSize, weight: .semibold),
                 .foregroundColor: UIColor.white.withAlphaComponent(0.75)]
-            let text = "FilmCamera" as NSString
+            let text = "Lumen Film" as NSString
             let textSize = text.size(withAttributes: attrs)
             text.draw(at: CGPoint(x: size.width * 0.04,
                                   y: size.height - textSize.height - size.height * 0.03),
