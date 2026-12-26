@@ -128,11 +128,11 @@ struct EditView: View {
                 if isSaving {
                     ProgressView().tint(.black)
                         .padding(.horizontal, 18).padding(.vertical, 8)
-                        .background(ColorColor.sunset, in: Capsule())
+                        .background(Color.sunset, in: Capsule())
                 } else {
                     Text("保存").font(.subheadline.bold()).foregroundStyle(.black)
                         .padding(.horizontal, 18).padding(.vertical, 8)
-                        .background(ColorColor.sunset, in: Capsule())
+                        .background(Color.sunset, in: Capsule())
                 }
             }
             .disabled(isSaving)
@@ -307,7 +307,7 @@ struct EditView: View {
             .lineLimit(1)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 13)
-            .background(ColorColor.sunset, in: Capsule())
+            .background(Color.sunset, in: Capsule())
         }
         .disabled(isSaving)
         .opacity(isSaving ? 0.7 : 1)
@@ -510,7 +510,7 @@ struct AlbumView: View {
                 }
                 .font(.subheadline.bold()).foregroundStyle(.black)
                 .padding(.horizontal, 20).padding(.vertical, 10)
-                .background(ColorColor.sunset, in: Capsule())
+                .background(Color.sunset, in: Capsule())
             }
             .padding(28)
             Spacer()
@@ -709,7 +709,7 @@ private struct PhotoViewerView: View {
                     Label("编辑", systemImage: "slider.horizontal.3")
                         .font(.headline).foregroundStyle(.black)
                         .padding(.horizontal, 34).padding(.vertical, 13)
-                        .background(ColorColor.sunset, in: Capsule())
+                        .background(Color.sunset, in: Capsule())
                 }
                 .accessibilityLabel("编辑这张照片")
             }
