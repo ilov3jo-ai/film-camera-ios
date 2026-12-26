@@ -181,7 +181,7 @@ final class CameraManager: NSObject, ObservableObject {
     /// 当前拍摄画幅（宽/高），UI 顶栏画幅图标设置，拍后编辑页据此裁切
     var captureAspect: CGFloat? = 3.0 / 4.0
     /// 前置横图模拟（iPhone 17 前置方形传感器式）：开启且前置时，
-    /// 竖握取景/成片中心裁 16:9 横构图（内容保持正向，靠裁切不用旋转造假）；
+    /// 竖握取景/成片中心裁 4:3 横构图（内容保持正向，靠裁切不用旋转造假）；
     /// 关闭恢复 captureAspect 画幅。UI 只需调 setFrontLandscapeSim。
     @Published var frontLandscapeSim = false
     /// 镜像前置（设置页）：开=预览与成片都镜像（自拍所见即所得），关=真实方向
@@ -256,6 +256,9 @@ final class CameraManager: NSObject, ObservableObject {
     private var photoMirroredByConnection = false
     private var pendingLocation: CLLocation?
     private var pendingCropAspect: CGFloat?
+    /// 拍摄瞬间新鲜读到的设备方向角（平放/未知为 nil）：方向兜底只认它，
+    /// 不认 queueCaptureRotationAngle 的旧值，防平放/换握后误转 90°。
+    private var pendingFreshCaptureAngle: CGFloat?
     private var lastZoomApplied: CGFloat = 0
     private var lastExposureApplied: Float = .nan
 
@@ -316,7 +319,10 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     /// 设备方向 -> 成片连接 rotationAngle（与旧 videoOrientation 映射等价）：
-    /// 竖拍 90、倒置 270、横拍（home 在右/左）0/180；平放/未知返回 nil 保持上次。
+    /// 竖拍 90、倒置 270、横拍 0/180；平放/未知返回 nil 保持上次。
+    /// 注意入参是 UIDeviceOrientation，其 landscapeLeft/Right 与界面方向
+    /// （及 AVCaptureVideoOrientation）正好相反：设备 landscapeLeft（home
+    /// 在右）= 界面 landscapeRight = 传感器原生横向 = 角度 0，映射无误。
     static func rotationAngle(for orientation: UIDeviceOrientation) -> CGFloat? {
         switch orientation {
         case .portrait: return 90
@@ -343,7 +349,12 @@ final class CameraManager: NSObject, ObservableObject {
 
     /// 统一设置三条连接的方向与镜像（会话队列调用，调用方负责 begin/commit，
     /// startRecording/capturePhoto 里单独调用时系统允许直接改连接属性）：
-    /// - 预览（videoOutput）恒竖屏 90，UI 竖屏锁定不跟随横拍；
+    /// - 预览（videoOutput）恒竖屏 90，UI 竖屏锁定不跟随横拍；视频数据
+    ///   连接会物理旋转帧，预览帧拿到即正向；
+    /// - 照片连接的角度只写进 EXIF orientation、像素仍是传感器横向，
+    ///   成片回调里由解码器一次性应用到像素（见 didFinishProcessingPhoto），
+    ///   之后保存像素已转正且无方向元数据，不会二次旋转；
+    /// - 视频连接的角度写进 QuickTime track matrix，播放器按矩阵转正；
     /// - 照片/视频连接跟随设备物理方向，横拍成片就是横图；
     /// - 前置镜像只在连接层做一次（isVideoMirrored），预览帧/成片/Live/视频
     ///   全部一致；连接不支持镜像时才回退帧/成片手动翻转（见回调处标志）。
@@ -385,7 +396,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 前置横图模拟开关：只改裁切逻辑（预览帧中心裁 16:9、成片 cropAspect=16/9），
+    /// 前置横图模拟开关：只改裁切逻辑（预览帧中心裁 4:3、成片 cropAspect=4/3），
     /// 不重配会话、不动 device format，前置画幅切换不被格式锁死；
     /// 关闭即恢复 captureAspect 当前画幅（期间 UI 改的画幅不丢失）。
     func setFrontLandscapeSim(_ enabled: Bool) {
@@ -1034,10 +1045,10 @@ final class CameraManager: NSObject, ObservableObject {
         LocationTracker.shared.refresh()
         let captureLocation = LocationTracker.shared.latestLocation
         let isLandscape = captureAngle == 0 || captureAngle == 180
-        // 前置横图模拟：竖握也裁 16:9 横构图（正向裁切），优先于画幅设置；
+        // 前置横图模拟：竖握也裁 4:3 横构图（正向裁切），优先于画幅设置；
         // 关闭/后置恢复 captureAspect（横拍宽高互换逻辑不变）
         let aspect: CGFloat? = (frontLandscapeSim && position == .front)
-            ? 16.0 / 9.0
+            ? 4.0 / 3.0
             : captureAspect.map { isLandscape && $0 > 0 ? 1 / $0 : $0 }
         BootLog.write("capturePhoto resolution=\(resolution.label) raw=\(wantRaw) live=\(wantLive) hdr=\(hdrEnabled) original=\(original) sharpen=\(sharpen) angle=\(String(describing: captureAngle)) zoom=\(zoom)")
         sessionQueue.async {
@@ -1050,6 +1061,7 @@ final class CameraManager: NSObject, ObservableObject {
                 return
             }
             if let captureAngle { self.queueCaptureRotationAngle = captureAngle }
+            self.pendingFreshCaptureAngle = captureAngle
             self.applyConnectionSettings()   // 照片/Live 连接方向=拍摄瞬间设备方向
             // 拍摄前重申防抖到三条连接，确保 Live 配对视频用所选等级
             self.applyStabilization(self.effectiveStabilization, notify: false)
@@ -1118,6 +1130,7 @@ final class CameraManager: NSObject, ObservableObject {
                     self.pendingLiveURL = nil
                     self.pendingLocation = nil
                     self.pendingCropAspect = nil
+                    self.pendingFreshCaptureAngle = nil
                     DispatchQueue.main.async {
                         self.isCapturing = false
                         self.errorMessage = "拍照超时，请重试"
@@ -1145,6 +1158,7 @@ final class CameraManager: NSObject, ObservableObject {
                                     location: pendingLocation)
         pendingStill = nil; pendingRawData = nil; pendingLiveURL = nil
         pendingLocation = nil; pendingCropAspect = nil
+        pendingFreshCaptureAngle = nil
         expectingLive = false; expectingRaw = false
         DispatchQueue.main.async {
             self.isCapturing = false
@@ -1184,10 +1198,10 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             image = image.transformed(by: CGAffineTransform(scaleX: -1, y: 1)
                 .translatedBy(x: -image.extent.width, y: 0))
         }
-        // 前置横图模拟取景：中心裁 16:9 横构图，竖握所见即横图成片构图。
+        // 前置横图模拟取景：中心裁 4:3 横构图，竖握所见即横图成片构图。
         // 仅拍照模式（视频 movie 不裁，避免取景与录制不一致）。
         if queueFrontLandscapeSim && currentPosition == .front && !queueVideoMode {
-            image = Self.centerCropped(image, aspect: 16.0 / 9.0)
+            image = Self.centerCropped(image, aspect: 4.0 / 3.0)
         }
         frameLock.lock()
         lastFrame = image
@@ -1246,7 +1260,15 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             finishIfReady()
             return
         }
-        guard let ci = CIImage(data: data, options: [.colorSpace: CGColorSpaceCreateDeviceRGB()]) else {
+        // 方向只应用一次：解码时 applyOrientationProperty 按文件自身 EXIF
+        // 把像素转正（横拍/倒置/前置镜像翻转都在 EXIF 里）。旧版先普通
+        // 解码再 oriented(forExifOrientation: photo.metadata) 手动转一次：
+        // HEIC 的方向变换可能已在解码时生效，再手动转就是双转 90°
+        // （竖拍保存后需左旋才正常）。现在像素转正后全程无方向元数据：
+        // process/renderJPEG 输出不带 orientation，保存层归一化亦然。
+        guard let ci = CIImage(data: data, options: [
+                .applyOrientationProperty: true,
+                .colorSpace: CGColorSpaceCreateDeviceRGB()]) else {
             expectingLive = false; expectingRaw = false
             captureTimeout?.cancel(); currentCaptureID = nil
             pendingRawData = nil; pendingLiveURL = nil
@@ -1256,9 +1278,19 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             }
             return
         }
-        // EXIF orientation 一次性应用到像素（横拍/倒置/前置镜像方向都在里面），
-        // 之后像素已转正；保存层再归一化写 orientation=1/无方向元数据，防双重旋转。
-        var oriented = ci.oriented(forExifOrientation: Int32(photo.metadata[kCGImagePropertyOrientation as String] as? Int ?? 1))
+        var oriented = ci
+        let exifOrientation = (photo.metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.intValue
+        // 兜底（仅 EXIF 缺失/=1 且新鲜方向为竖拍、像素却仍横向时）：
+        // 说明连接角度没写进 EXIF，解码器无从转正，按拍摄瞬间方向补转
+        // 一次。EXIF 有值时绝不补转（解码已应用），平放无新鲜方向时
+        // 也不猜，防把本来正确的图转错。
+        if (exifOrientation == nil || exifOrientation == 1),
+           oriented.extent.width > oriented.extent.height,
+           let fresh = pendingFreshCaptureAngle, fresh == 90 || fresh == 270 {
+            oriented = oriented.oriented(forExifOrientation: fresh == 90 ? 6 : 8)
+            BootLog.write("orientation fallback rotate freshAngle=\(fresh) exif=\(String(describing: exifOrientation))")
+        }
+        BootLog.write("photo oriented exif=\(String(describing: exifOrientation)) size=\(Int(oriented.extent.width))x\(Int(oriented.extent.height)) freshAngle=\(String(describing: pendingFreshCaptureAngle)) front=\(currentPosition == .front) mirroredByConnection=\(photoMirroredByConnection)")
         if currentPosition == .front && queueMirrorFront && !photoMirroredByConnection {
             // 连接不支持镜像时的回退：手动翻成与预览一致的镜像自拍
             oriented = oriented.transformed(by: CGAffineTransform(scaleX: -1, y: 1)

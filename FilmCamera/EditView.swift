@@ -3,11 +3,13 @@ import CoreImage
 import UIKit
 
 /// 拍后编辑页：RAW/JPEG/APP 相册选图统一入口，保存回 APP 内相册。
-/// 布局固定：图片占页面 2/3 高度，完整可见），下半为固定高度
-/// 面板、内容在面板内滚动，面板不会拉大盖图；顶栏与保存按钮固定。
+/// 布局固定：顶栏贴安全区顶部（标准 44pt 导航栏高度，左取消、
+/// 右保存黄色胶囊），图片区紧贴其下占满到面板上方，下半为固定
+/// 高度面板、内容在面板内滚动，面板不会拉大盖图；顶栏固定不跳动。
 /// 可重新选择相机/风格（阵容来自 FilmStock.all，不硬编码），调节
 /// 颗粒（大小随强度联动）、曝光、对比、饱和、halation、暗角、
-/// 漏光、水印/日期（样式/位置/文字可调），实时预览后保存到 APP 相册。
+/// 漏光，实时预览后保存到 APP 相册。（水印/日期、原片/锐化不在
+/// 调整页出现，adj 字段与拍摄侧绘制逻辑原样保留。）
 struct EditView: View {
     let capture: CapturedPhoto
     let cubeCache: [String: CubeLUT]
@@ -84,15 +86,22 @@ struct EditView: View {
     }
 
     var body: some View {
+        // GeometryReader 主动忽略安全区，geo.safeAreaInsets 才是刘海/
+        // Home 条的真实高度，再手动把内容贴回安全区边缘：顶栏紧贴
+        // 刘海下方（不再叠加一层安全区内边距把取消/保存推太低），
+        // 图片区随之上移到安全区顶部、占满面板上方全部高度。
         GeometryReader { geo in
-            // 图片至少占页面 2/3 高度，调整效果一眼可见；顶栏浮在图上
-            // 并留安全区内边距不被刘海遮挡；下边统一高度面板
-            // （风格/质感/调整/调色盘共用，内部滚动）+ 底栏。
             let spacing: CGFloat = 8
             let tabHeight: CGFloat = 56
-            let previewHeight = geo.size.height * 2 / 3
-            let panelHeight = max(120, geo.size.height - previewHeight
-                                      - tabHeight - spacing * 2 - 12)
+            let bottomGap: CGFloat = 6
+            let contentHeight = max(0, geo.size.height
+                                        - geo.safeAreaInsets.top
+                                        - geo.safeAreaInsets.bottom)
+            // 面板固定高度（风格/质感/调整/调色盘共用，内部滚动），
+            // 图片区吃掉其余全部高度（约占内容区 2/3），不留空档
+            let panelHeight = max(120, min(190, contentHeight * 0.235))
+            let previewHeight = max(160, contentHeight - panelHeight
+                                        - tabHeight - spacing * 2 - bottomGap)
             ZStack {
                 LinearGradient(colors: [Color(red: 0.05, green: 0.05, blue: 0.09),
                                         Color(red: 0.02, green: 0.02, blue: 0.04)],
@@ -101,22 +110,26 @@ struct EditView: View {
                 VStack(spacing: spacing) {
                     preview(height: previewHeight)
                         .overlay(alignment: .top) {
-                            // 顶栏固定：锚在预览顶部安全区内，固定高度，
-                            // 切换面板/调色盘/滚动都不参与布局、永不移动
+                            // 顶栏固定：44pt 标准导航栏高度锚在预览
+                            // 顶部（即安全区顶部、刘海正下方），切换
+                            // 面板/调色盘/滚动都不参与布局、永不移动，
+                            // zIndex 保证不被面板遮挡
                             topBar
-                                .frame(height: 36)
+                                .frame(height: 44)
                                 .padding(.horizontal, 12)
-                                .padding(.top, max(geo.safeAreaInsets.top, 8))
                         }
                         .zIndex(10)
                     panel(height: panelHeight)
                     NativeEditTabBar(selection: $panelTab)
                         .frame(height: tabHeight)
                 }
-                .padding(.horizontal, 14)
-                .padding(.bottom, 6)
+                .padding(.top, geo.safeAreaInsets.top)
+                .padding(.leading, max(14, geo.safeAreaInsets.leading))
+                .padding(.trailing, max(14, geo.safeAreaInsets.trailing))
+                .padding(.bottom, geo.safeAreaInsets.bottom + bottomGap)
             }
         }
+        .ignoresSafeArea()
         .onAppear { scheduleRender() }
         .onChange(of: stock) { _, _ in scheduleRender() }
         .onChange(of: adj) { _, _ in scheduleRender() }
@@ -128,7 +141,7 @@ struct EditView: View {
 
     // MARK: 顶栏（取消玻璃胶囊 / 面板名 / 完成黄色胶囊，原生式）
 
-    /// 取消/保存固定位置：左右按钮固定 64×32 尺寸贴边，标题居中叠放
+    /// 取消/保存固定位置：左右按钮固定 68×36 胶囊贴边、44pt 栏高内居中，标题居中叠放
     /// （标题文字变化不推挤按钮），保存中转圈与「保存」同尺寸不跳动；
     /// 顶栏不参与面板切换动画，位置恒定、不被遮挡。
     private var topBar: some View {
@@ -149,7 +162,7 @@ struct EditView: View {
                 } label: {
                     Text("取消").font(.footnote.bold()).foregroundStyle(.white)
                         .lineLimit(1)
-                        .frame(width: 64, height: 32)
+                        .frame(width: 68, height: 36)
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
                 .disabled(isSaving)
@@ -163,13 +176,13 @@ struct EditView: View {
                                 .lineLimit(1)
                         }
                     }
-                    .frame(width: 64, height: 32)
+                    .frame(width: 68, height: 36)
                     .background(Color.sunset, in: Capsule())
                 }
                 .disabled(isSaving)
             }
         }
-        .frame(height: 36)
+        .frame(height: 44)
         .animation(nil, value: showsPalette)
         .animation(nil, value: panelTab)
         .animation(nil, value: isSaving)
@@ -255,7 +268,7 @@ struct EditView: View {
 
     // MARK: 预览（降采样渲染，保证滑动参数不卡）
 
-    /// 图片固定占页面 2/3 高度（由 body 传入），完整 scaledToFit
+    /// 图片区占满安全区顶部到面板之间的全部高度（由 body 传入），完整 scaledToFit
     /// 显示、不被面板遮挡；提示语以浮层叠在图上，不占布局高度、不挤压任何控件
     private func preview(height: CGFloat) -> some View {
         ZStack {
@@ -306,7 +319,7 @@ struct EditView: View {
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .liquidGlass(cornerRadius: 999)
                     // 提示语在固定顶栏下方，不遮挡取消/保存
-                .padding(.horizontal, 16).padding(.top, 56)
+                .padding(.horizontal, 16).padding(.top, 52)
             }
         }
     }
@@ -326,7 +339,10 @@ struct EditView: View {
     // MARK: 参数面板（数值实时显示，紧凑行高；玻璃底由面板容器提供）
     //
     // 精简后只保留：曝光/对比/饱和/光圈、颗粒（一根滑杆）、
-    // Halation/暗角/漏光、原片/锐化/日期戳/水印开关、重置。
+    // Halation/暗角/漏光、重置。水印/时间（日期戳）、原片、
+    // 无锐化相关行已按 Fu 1.01 反馈从调整页去掉——只删这里的
+    // 入口行，adj 对应字段与拍摄侧水印绘制逻辑原样保留，
+    // 拍摄时已选的水印/原片状态进编辑页仍按 adj 生效。
     // 模拟强度只在风格页调，不在此重复。
 
     /// 颗粒合并为一根滑杆：0 = 关颗粒，>0 开颗粒；
@@ -340,18 +356,6 @@ struct EditView: View {
                 adj.grain = v
                 adj.grainSize = 0.3 + 0.5 * v
                 adj.grainEnabled = v > 0.01
-            })
-    }
-
-    /// 清晰/锐化合并为一个锐化开关：开 = sharpeningEnabled 且清掉
-    /// clarity（避免柔和/清晰与锐化互相打架）；关 = 两者都关，
-    /// 但保留负 clarity 的柔和效果。拍摄页带来的正 clarity 也显示为开。
-    private var sharpeningBinding: Binding<Bool> {
-        Binding(
-            get: { adj.sharpeningEnabled || adj.clarity > 0.2 },
-            set: { on in
-                adj.sharpeningEnabled = on
-                adj.clarity = on ? 0 : min(adj.clarity, 0)
             })
     }
 
@@ -371,10 +375,6 @@ struct EditView: View {
             paramRow("暗角", value: $adj.vignette, range: 0...1, format: percent)
             paramRow("漏光", value: $adj.lightLeak, range: 0...1, format: percent)
             Divider().overlay(.white.opacity(0.15)).padding(.vertical, 3)
-            toggleRow("原片（关模拟直拍）", isOn: $adj.originalMode)
-            SharpeningToggle(isOn: sharpeningBinding).frame(height: 30)
-            Divider().overlay(.white.opacity(0.15)).padding(.vertical, 3)
-            MarkControlsView(adj: $adj)
             Button {
                 adj = FilmAdjustments()
                 Haptics.impact(.medium)
@@ -388,14 +388,6 @@ struct EditView: View {
             .padding(.top, 2)
         }
         .foregroundStyle(.white)
-    }
-
-    private func toggleRow(_ title: String, isOn: Binding<Bool>) -> some View {
-        Toggle(isOn: isOn) {
-            Text(title).font(.footnote).lineLimit(1).minimumScaleFactor(0.8)
-        }
-        .tint(Color.sunset)
-        .frame(height: 30)
     }
 
     private func percent(_ v: Double) -> String {
@@ -503,7 +495,9 @@ struct EditView: View {
 /// 点拍摄页相册按钮进入：只显示 APP 内相册（AppAlbum）照片，
 /// 不读系统相册。点图先看大图（放大拖动平移、下滑返回），
 /// 查看页点「保存到系统相册」才导出；点「编辑」进编辑页，
-/// 编辑保存生成新照片回 APP 相册。
+/// 编辑保存生成新照片回 APP 相册。点「选择」进多选模式，
+/// 可全选/取消全选，批量导出到系统相册（逐张复用单张
+/// exportToSystem，同名 Live/RAW 配对文件一并导出）。
 struct AlbumView: View {
     let cubeCache: [String: CubeLUT]
     let stock: FilmStock
@@ -516,6 +510,14 @@ struct AlbumView: View {
     @State private var viewing: ViewingItem?
     @State private var openingURL: URL?
     @State private var toast: String?
+    /// 多选模式（批量导出）：选中集存主图 path，与 items 顺序无关，
+    /// 导出时按 items 顺序逐张进行
+    @State private var isSelecting = false
+    @State private var selectedPaths: Set<String> = []
+    @State private var isExportingBatch = false
+    /// 批量导出进度（已处理/总数），导出中显示在导出按钮与 toast
+    @State private var exportDone = 0
+    @State private var exportTotal = 0
 
     private let columns = [GridItem(.flexible(), spacing: 3),
                            GridItem(.flexible(), spacing: 3),
@@ -529,6 +531,9 @@ struct AlbumView: View {
             VStack(spacing: 12) {
                 header
                 content
+                if isSelecting {
+                    selectionBar
+                }
                 if let toast {
                     Text(toast).font(.footnote).foregroundStyle(.white.opacity(0.85))
                         .lineLimit(2).multilineTextAlignment(.center)
@@ -556,26 +561,176 @@ struct AlbumView: View {
         }
     }
 
+    /// 顶栏固定 38 高：普通模式关闭+标题+「选择」；多选模式
+    /// 取消+已选数+「全选/取消全选」，切换模式顶栏不跳动。
+    /// 批量导出进行中所有顶栏按钮禁用，避免中途改选/退出。
     private var header: some View {
         HStack(spacing: 12) {
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 15, weight: .bold)).foregroundStyle(.white)
-                    .frame(width: 38, height: 38)
-                    .liquidGlass(cornerRadius: 999, interactive: true)
+            if isSelecting {
+                Button {
+                    exitSelection()
+                } label: {
+                    Text("取消").font(.footnote.bold()).foregroundStyle(.white)
+                        .lineLimit(1)
+                        .frame(width: 64, height: 38)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .disabled(isExportingBatch)
+                .accessibilityLabel("取消多选")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(selectedPaths.isEmpty
+                         ? "选择照片" : "已选 \(selectedPaths.count) 张")
+                        .font(.headline).foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text("含 Live/RAW 配对文件一并导出")
+                        .font(.caption2).foregroundStyle(.white.opacity(0.55))
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                }
+                Spacer()
+                Button {
+                    toggleSelectAll()
+                } label: {
+                    Text(allSelected ? "取消全选" : "全选")
+                        .font(.footnote.bold()).foregroundStyle(.white)
+                        .lineLimit(1)
+                        .frame(width: 76, height: 38)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .disabled(isExportingBatch || items.isEmpty)
+                .accessibilityLabel(allSelected ? "取消全选" : "全选")
+            } else {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .bold)).foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .accessibilityLabel("关闭相册")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("APP 相册").font(.headline).foregroundStyle(.white)
+                    Text("照片先存这里，点大图可保存到系统相册或编辑")
+                        .font(.caption2).foregroundStyle(.white.opacity(0.55))
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                }
+                Spacer()
+                Button {
+                    isSelecting = true
+                    toast = nil
+                } label: {
+                    Text("选择").font(.footnote.bold()).foregroundStyle(.white)
+                        .lineLimit(1)
+                        .frame(width: 64, height: 38)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .disabled(isLoading || items.isEmpty)
+                .opacity(isLoading || items.isEmpty ? 0.4 : 1)
+                .accessibilityLabel("选择多张照片批量导出")
             }
-            .accessibilityLabel("关闭相册")
-            VStack(alignment: .leading, spacing: 2) {
-                Text("APP 相册").font(.headline).foregroundStyle(.white)
-                Text("照片先存这里，点大图可保存到系统相册或编辑")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.55))
-                    .lineLimit(1).minimumScaleFactor(0.8)
-            }
-            Spacer()
         }
+        .frame(height: 38)
         .padding(.horizontal, 16)
+    }
+
+    /// 多选底栏：导出到系统相册（黄色胶囊，导出中显示进度），
+    /// 未选任何照片时禁用置灰
+    private var selectionBar: some View {
+        Button {
+            exportSelectedToSystem()
+        } label: {
+            Group {
+                if isExportingBatch {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(.black)
+                        Text("正在导出 \(exportDone)/\(exportTotal)…")
+                            .font(.headline).foregroundStyle(.black)
+                            .lineLimit(1)
+                    }
+                } else {
+                    Label(selectedPaths.isEmpty
+                          ? "导出到系统相册"
+                          : "导出到系统相册（\(selectedPaths.count) 张）",
+                          systemImage: "square.and.arrow.down")
+                        .font(.headline).foregroundStyle(.black)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 50)
+            .background(Color.sunset, in: Capsule())
+        }
+        .disabled(isExportingBatch || selectedPaths.isEmpty)
+        .opacity(selectedPaths.isEmpty && !isExportingBatch ? 0.4 : 1)
+        .padding(.horizontal, 16)
+        .accessibilityLabel("导出所选照片到系统相册")
+    }
+
+    private var allSelected: Bool {
+        !items.isEmpty && selectedPaths.count >= items.count
+    }
+
+    private func toggleSelectAll() {
+        if allSelected {
+            selectedPaths.removeAll()
+        } else {
+            selectedPaths = Set(items.map(\.path))
+        }
+        Haptics.impact(.light)
+    }
+
+    private func exitSelection() {
+        isSelecting = false
+        selectedPaths.removeAll()
+    }
+
+    private func toggleSelection(_ url: URL) {
+        if selectedPaths.contains(url.path) {
+            selectedPaths.remove(url.path)
+        } else {
+            selectedPaths.insert(url.path)
+        }
+        Haptics.impact(.light)
+    }
+
+    /// 批量导出：按相册顺序逐张复用单张 exportToSystem（同名
+    /// .MOV 作为 Live 配对、.DNG 作为 RAW 独立资产已由它一并
+    /// 导出），逐张更新进度；全部成功退出多选，部分失败只保留
+    /// 失败项选中留在多选模式可重试，toast 报清成功/失败数。
+    private func exportSelectedToSystem() {
+        guard !isExportingBatch else { return }
+        let targets = items.filter { selectedPaths.contains($0.path) }
+        guard !targets.isEmpty else { return }
+        isExportingBatch = true
+        exportDone = 0
+        exportTotal = targets.count
+        toast = "正在导出 0/\(targets.count)…"
+        Task {
+            var failedPaths: Set<String> = []
+            var lastError: String?
+            for url in targets {
+                do {
+                    try await PhotoSaver.AppAlbum.exportToSystem(url: url)
+                } catch {
+                    failedPaths.insert(url.path)
+                    lastError = error.localizedDescription
+                }
+                exportDone += 1
+                toast = "正在导出 \(exportDone)/\(exportTotal)…"
+            }
+            isExportingBatch = false
+            let succeeded = targets.count - failedPaths.count
+            if failedPaths.isEmpty {
+                Haptics.success()
+                toast = "已导出 \(succeeded) 张到系统相册"
+                exitSelection()
+            } else {
+                selectedPaths = failedPaths
+                toast = succeeded > 0
+                    ? "已导出 \(succeeded) 张，\(failedPaths.count) 张失败，可重试"
+                    : "导出失败：\(lastError ?? "请重试")"
+            }
+        }
     }
 
     @ViewBuilder private var content: some View {
@@ -599,9 +754,27 @@ struct AlbumView: View {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 3) {
                     ForEach(items, id: \.path) { url in
-                        AlbumThumbnailView(url: url,
-                                           isOpening: openingURL == url)
-                            .onTapGesture { viewing = ViewingItem(url: url) }
+                        AlbumThumbnailView(
+                            url: url,
+                            isOpening: openingURL == url,
+                            isSelecting: isSelecting,
+                            isSelected: selectedPaths.contains(url.path))
+                            .onTapGesture {
+                                if isSelecting {
+                                    // 导出中不改选，避免进度与选中集对不上
+                                    guard !isExportingBatch else { return }
+                                    toggleSelection(url)
+                                } else {
+                                    viewing = ViewingItem(url: url)
+                                }
+                            }
+                            .accessibilityLabel(isSelecting
+                                ? (selectedPaths.contains(url.path)
+                                   ? "已选照片，点按取消选择" : "照片，点按选择")
+                                : "照片，点按查看大图")
+                            .accessibilityAddTraits(
+                                isSelecting && selectedPaths.contains(url.path)
+                                ? [.isButton, .isSelected] : .isButton)
                     }
                 }
                 .padding(.horizontal, 3)
@@ -625,6 +798,9 @@ struct AlbumView: View {
         }.value
         items = fetched
         isLoading = false
+        // 刷新后清掉已不存在的选中项；相册空了自动退出多选
+        selectedPaths.formIntersection(Set(fetched.map(\.path)))
+        if fetched.isEmpty { exitSelection() }
     }
 
     /// 点「编辑」：读 APP 相册原图（同名 RAW/Live 伴随文件一并带上）
@@ -672,10 +848,13 @@ struct AlbumView: View {
     }
 }
 
-/// 相册网格缩略图：ImageIO 降采样异步加载；RAW/Live 伴随文件角标
+/// 相册网格缩略图：ImageIO 降采样异步加载；RAW/Live 伴随文件角标；
+/// 多选模式右上角选择圈（选中落日橙黄填充对勾+描边，未选玻璃空圈）
 private struct AlbumThumbnailView: View {
     let url: URL
     var isOpening: Bool = false
+    var isSelecting: Bool = false
+    var isSelected: Bool = false
     @State private var image: UIImage?
 
     private var hasRaw: Bool {
@@ -707,6 +886,30 @@ private struct AlbumThumbnailView: View {
                         .padding(.horizontal, 6).padding(.vertical, 3)
                         .liquidGlass(cornerRadius: 999)
                         .padding(5)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if isSelecting {
+                    ZStack {
+                        if isSelected {
+                            Circle().fill(Color.sunset)
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(.black)
+                        } else {
+                            Circle().strokeBorder(.white.opacity(0.9),
+                                                  lineWidth: 1.5)
+                                .background(Circle().fill(.black.opacity(0.25)))
+                        }
+                    }
+                    .frame(width: 24, height: 24)
+                    .padding(6)
+                }
+            }
+            .overlay {
+                if isSelecting && isSelected {
+                    Rectangle()
+                        .strokeBorder(Color.sunset, lineWidth: 3)
                 }
             }
             .overlay {

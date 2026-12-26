@@ -27,9 +27,13 @@ final class FilmProcessor {
 
     // MARK: - 主管线
 
+    /// preview=true（取景）：只做曝光 + LUT/矩阵/曲线/饱和等色彩步 +
+    /// 强度混合 + 光圈虚化 + 斑马纹；跳过颗粒/halation/暗角/漏光/
+    /// 质感光晕柔肤/机身柔化/锐化等重活与发雾项，取景更透、更省电。
+    /// preview=false（成片/Live/编辑保存）：全套不变（各发雾项已收敛）。
     func process(_ input: CIImage, stock: FilmStock, adj: FilmAdjustments,
                  cubeLUT: CubeLUT? = nil, seed: CGFloat = 0,
-                 zebra: Bool = false) -> CIImage {
+                 zebra: Bool = false, preview: Bool = false) -> CIImage {
         var img = input
         let extent = img.extent
         guard extent.width > 0, extent.height > 0,
@@ -41,7 +45,7 @@ final class FilmProcessor {
         // （默认 f/8 = 全清晰，不拨不动原片）。
         if adj.originalMode {
             var out = input
-            if adj.sharpeningEnabled {
+            if adj.sharpeningEnabled && !preview {
                 out = out.applyingFilter("CIUnsharpMask", parameters: [
                     kCIInputRadiusKey: max(1.5, extent.width / 900.0),
                     kCIInputIntensityKey: 0.65])
@@ -106,28 +110,44 @@ final class FilmProcessor {
         // 色调 = 冷暖 + 对比曲线偏移，颜色 = 饱和/色偏，调色板 = 整体强度
         img = applyPalette(img, adj: adj)
 
-        // 5) Halation：提取高光 → 大半径模糊 → 染红 → 滤色叠加
-        let halationAmount = stock.halation * (0.35 + adj.halation * 1.4)
-        if halationAmount > 0.01 {
+        // 4.7) 黑位锚定（去雾）：烘焙 LUT 的抬黑在强度混合前先压实一档，
+        // 中间调锚定 0.5 不动、高光微提，负片/怀旧的褪色感仍保留大半。
+        // 预览与成片共用此色彩步，所见黑位一致，不再雾蒙蒙发白。
+        img = img.applyingFilter("CIToneCurve", parameters: [
+            "inputPoint0": CIVector(x: 0, y: 0),
+            "inputPoint1": CIVector(x: 0.15, y: 0.12),
+            "inputPoint2": CIVector(x: 0.5, y: 0.5),
+            "inputPoint3": CIVector(x: 0.85, y: 0.87),
+            "inputPoint4": CIVector(x: 1, y: 1)])
+
+        // 5) Halation（仅成片）：只提取真高光（阈值抬高，中间调不进）、
+        // 小半径暖红晕、按量缩放 alpha 后滤色。旧版 brightness -0.72
+        // 把 glow 压到近黑近乎失效且不可控，改成显式缩放，量可预测。
+        let halationAmount = stock.halation * (0.25 + adj.halation * 1.1)
+        if !preview, halationAmount > 0.01 {
             var glow = img.applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": CIVector(x: 1.35, y: 0, z: 0, w: 0),
-                "inputGVector": CIVector(x: 0, y: 0.6, z: 0, w: 0),
-                "inputBVector": CIVector(x: 0, y: 0, z: 0.35, w: 0),
+                "inputRVector": CIVector(x: 1.45, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: 1.1, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 0.5, w: 0),
                 "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
-                "inputBiasVector": CIVector(x: -0.9, y: -0.9, z: -0.9, w: 0)])
-            let radius = max(extent.width, extent.height) * 0.012
+                "inputBiasVector": CIVector(x: -1.0, y: -1.05, z: -1.05, w: 0)])
+            let radius = max(extent.width, extent.height) * 0.008
             glow = glow.clampedToExtent()
                 .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
                 .cropped(to: extent)
-            glow = glow.applyingFilter("CIColorControls", parameters: [
-                kCIInputBrightnessKey: -0.72 + halationAmount * 0.55])
+            let glowScale = CGFloat(min(0.35, halationAmount * 0.55))
+            glow = glow.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: glowScale, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: glowScale, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: glowScale, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: glowScale)])
             img = glow.applyingFilter("CIScreenBlendMode",
                                      parameters: [kCIInputBackgroundImageKey: img])
                 .cropped(to: extent)
         }
 
         // 6) 漏光：右上角暖色径向渐变，滤色叠加
-        if adj.lightLeak > 0.01 {
+        if !preview, adj.lightLeak > 0.01 {
             guard let leak = CIFilter(name: "CIRadialGradient", parameters: [
                 "inputCenter": CIVector(x: extent.maxX, y: extent.maxY),
                 "inputRadius0": 0,
@@ -143,7 +163,7 @@ final class FilmProcessor {
 
         // 8) 暗角（CIVignette 无 inputCenter，真机 setValue 抛 NSUnknownKeyException 闪退；
         // CIVignetteEffect 才有 inputCenter/inputRadius/inputIntensity/inputFalloff）
-        if adj.vignette > 0.01 {
+        if !preview, adj.vignette > 0.01 {
             img = img.applyingFilter("CIVignetteEffect", parameters: [
                 kCIInputCenterKey: CIVector(x: extent.midX, y: extent.midY),
                 kCIInputIntensityKey: adj.vignette * 0.7,
@@ -151,9 +171,12 @@ final class FilmProcessor {
                 "inputFalloff": 0.5])
         }
 
-        // 9) 总强度混合（0...1，烘焙 LUT 已校准，默认 0.9 差异可辨）
+        // 9) 总强度混合 + 封顶映射（Fu：拉到顶点也不能过）：
+        // 实际混合比例 effectiveStrength = UI 强度 × 0.65。
+        // UI 0-100% 不变；默认 UI 48% → 实际 0.31 克制自然，
+        // 满格 UI 100% → 实际 0.65 浓郁上限，不过艳、不发红、不失真。
         // RGB 与 alpha 同比例缩放才是真混合；只缩 alpha 会过曝偏暖
-        let effectiveStrength = min(max(adj.strength, 0), 1.0)
+        let effectiveStrength = min(max(adj.strength, 0), 1.0) * 0.65
         if effectiveStrength < 0.999 {
             let k = effectiveStrength
             let faded = img.applyingFilter("CIColorMatrix", parameters: [
@@ -170,16 +193,18 @@ final class FilmProcessor {
 
         // 9.5) 质感（原生摄影风格）：在影调强度混合之后独立叠加，
         // 与胶片影调/参数面板共存不冲突
-        img = applyTexture(img, adj: adj, extent: extent)
-        img = applySoftnessClarity(img, stock: stock, adj: adj, extent: extent)
+        if !preview {
+            img = applyTexture(img, adj: adj, extent: extent)
+            img = applySoftnessClarity(img, stock: stock, adj: adj, extent: extent)
+        }
 
         // 9.6) 模拟光圈（ƒ 按钮，仿原生景深控制）：f 值越小边缘虚化越强，
         // 中心保持清晰；f/8 及以上不处理（最自然全清晰）
         img = applyAperture(img, adj: adj, extent: extent)
 
         // 10) 颗粒（独立开关，可叠加任意质感；强度沿用参数面板数值）：随机噪声 → 单色 → 按亮度加权（中间调最明显，模拟卤化银统计）
-        let grainAmount = adj.grainEnabled
-            ? (adj.texture == .grain ? adj.grain * 1.1 : stock.grain * adj.grain * 2) : 0
+        let grainAmount = (!preview && adj.grainEnabled)
+            ? (adj.texture == .grain ? adj.grain * 0.9 : stock.grain * adj.grain * 1.4) : 0
         if grainAmount > 0.01 {
             guard var noise = CIFilter(name: "CIRandomGenerator")?.outputImage else {
                 return checkedSize(img, extent: extent, stage: "grain")
@@ -196,7 +221,7 @@ final class FilmProcessor {
                 "inputGVector": CIVector(x: 0.33, y: 0.33, z: 0.33, w: 0),
                 "inputBVector": CIVector(x: 0.33, y: 0.33, z: 0.33, w: 0),
                 "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
-                "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: grainAmount * 0.16)])
+                "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: grainAmount * 0.10)])
             img = noise.applyingFilter("CIOverlayBlendMode",
                                        parameters: [kCIInputBackgroundImageKey: img])
                 .cropped(to: extent)
@@ -303,21 +328,21 @@ final class FilmProcessor {
                 .applyingFilter("CIGaussianBlur",
                                 parameters: [kCIInputRadiusKey: maxSide * 0.0035 * (0.4 + t)])
                 .cropped(to: extent)
-            return blend(blurred, over: img, alpha: t * 0.45, extent: extent)
+            return blend(blurred, over: img, alpha: t * 0.35, extent: extent)
         case .glow:
             // 高光柔光扩散：提取高光大半径模糊，滤色叠加
             var highlights = img.applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": CIVector(x: 1.5, y: 0, z: 0, w: 0),
-                "inputGVector": CIVector(x: 0, y: 1.5, z: 0, w: 0),
-                "inputBVector": CIVector(x: 0, y: 0, z: 1.5, w: 0),
+                "inputRVector": CIVector(x: 1.6, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: 1.6, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 1.6, w: 0),
                 "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
-                "inputBiasVector": CIVector(x: -0.62, y: -0.62, z: -0.62, w: 0)])
+                "inputBiasVector": CIVector(x: -0.95, y: -0.95, z: -0.95, w: 0)])
             highlights = highlights.clampedToExtent()
                 .applyingFilter("CIGaussianBlur",
                                 parameters: [kCIInputRadiusKey: maxSide * 0.02 * (0.4 + t)])
                 .cropped(to: extent)
             highlights = highlights.applyingFilter("CIColorMatrix", parameters: [
-                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: t * 0.85)])
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: t * 0.55)])
             return highlights.applyingFilter("CIScreenBlendMode",
                 parameters: [kCIInputBackgroundImageKey: img]).cropped(to: extent)
         case .grain:
@@ -338,7 +363,7 @@ final class FilmProcessor {
                 .applyingFilter("CIGaussianBlur",
                                 parameters: [kCIInputRadiusKey: maxSide * 0.0016 * (0.4 + soft)])
                 .cropped(to: extent)
-            out = blend(blurred, over: out, alpha: CGFloat(soft * 0.55), extent: extent)
+            out = blend(blurred, over: out, alpha: CGFloat(soft * 0.4), extent: extent)
         }
         if adj.sharpeningEnabled {
             let amount = 0.65

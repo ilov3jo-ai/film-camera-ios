@@ -132,6 +132,12 @@ enum PhotoSaver {
         for index in 0..<count {
             var props = (CGImageSourceCopyPropertiesAtIndex(source, index, nil)
                             as? [CFString: Any]) ?? [:]
+            // 上游像素已转正：强制方向=1，防复制元数据带旧 Orientation 双转
+            props[kCGImagePropertyOrientation] = 1
+            if var tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+                tiff[kCGImagePropertyTIFFOrientation] = 1
+                props[kCGImagePropertyTIFFDictionary] = tiff
+            }
             props[kCGImagePropertyGPSDictionary] = gps
             props[kCGImageDestinationLossyCompressionQuality] = 0.92
             CGImageDestinationAddImageFromSource(dest, source, index,
