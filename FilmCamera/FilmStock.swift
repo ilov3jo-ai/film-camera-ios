@@ -131,6 +131,7 @@ struct FilmAdjustments: Equatable {
     var vignette: Double = 0.35    // 暗角 0...1
     var lightLeak: Double = 0.0    // 漏光 0...1
     var dateStamp: Bool = true
+    var watermark: Bool = false    // 右下角小水印（设置页开关）
     var strength: Double = 1.0     // 影调强度 0...1（与原图混合，实时预览）
     var exposure: Double = 0       // 后期曝光 EV -2...2
     var contrast: Double = 1.0     // 对比倍率 0.7...1.3

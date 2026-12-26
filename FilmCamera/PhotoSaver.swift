@@ -6,6 +6,25 @@ import UIKit
 /// 保存到相册：静态图 / Live Photo（照片+配对视频）/ 胶片化 Live 视频导出。
 enum PhotoSaver {
 
+    // MARK: 原生文件名 IMG_XXXX（序号持久化递增，不重名；RAW/Live 同名配对）
+    private static let counterLock = NSLock()
+    private static let counterKey = "photoFilenameCounter"
+
+    /// 下一个原生风格文件名基名，如 IMG_0001。序号存 UserDefaults，
+    /// 每次保存递增；超过 9999 继续 IMG_10000，不回绕重名。
+    static func nextBaseFilename() -> String {
+        counterLock.lock(); defer { counterLock.unlock() }
+        let next = UserDefaults.standard.integer(forKey: counterKey) + 1
+        UserDefaults.standard.set(next, forKey: counterKey)
+        return String(format: "IMG_%04d", next)
+    }
+
+    private static func options(filename: String) -> PHAssetResourceCreationOptions {
+        let options = PHAssetResourceCreationOptions()
+        options.originalFilename = filename
+        return options
+    }
+
     static func requestAuthorization() async -> Bool {
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         return status == .authorized || status == .limited
@@ -24,29 +43,58 @@ enum PhotoSaver {
             processedMovie = try? await processMovie(url: liveMovieURL, stock: stock,
                                                      adj: adj, cubeLUT: cubeLUT)
         }
+        // 原生文件名：成片 IMG_XXXX.JPG，Live 配对 IMG_XXXX.MOV，
+        // RAW 原片 IMG_XXXX.DNG（同基名配对，一眼对应）
+        let base = nextBaseFilename()
+        defer {
+            // 清理临时 Live 文件，避免 tmp 堆积占空间
+            if let processedMovie { try? FileManager.default.removeItem(at: processedMovie) }
+            if let liveMovieURL { try? FileManager.default.removeItem(at: liveMovieURL) }
+        }
         try await PHPhotoLibrary.shared().performChanges {
             // 第一张：带胶片模拟的成片（+ Live 配对视频）
             let request = PHAssetCreationRequest.forAsset()
-            request.addResource(with: .photo, data: stillJPEG, options: nil)
+            request.creationDate = Date()
+            request.addResource(with: .photo, data: stillJPEG,
+                                options: options(filename: "\(base).JPG"))
             if let movie = processedMovie ?? liveMovieURL {
-                let options = PHAssetResourceCreationOptions()
-                options.shouldMoveFile = false
-                request.addResource(with: .pairedVideo, fileURL: movie, options: options)
+                let movieOptions = options(filename: "\(base).MOV")
+                movieOptions.shouldMoveFile = false
+                request.addResource(with: .pairedVideo, fileURL: movie, options: movieOptions)
             }
             // 第二张：原始 RAW 原片，独立资产，不套任何效果
             if let rawData {
                 let rawRequest = PHAssetCreationRequest.forAsset()
-                let rawOptions = PHAssetResourceCreationOptions()
-                rawOptions.originalFilename = "FilmCamera-RAW.dng"
-                rawRequest.addResource(with: .photo, data: rawData, options: rawOptions)
+                rawRequest.creationDate = Date()
+                rawRequest.addResource(with: .photo, data: rawData,
+                                       options: options(filename: "\(base).DNG"))
             }
         }
     }
 
     static func saveStill(jpeg: Data) async throws {
+        let base = nextBaseFilename()
         try await PHPhotoLibrary.shared().performChanges {
-            PHAssetCreationRequest.forAsset().addResource(with: .photo, data: jpeg, options: nil)
+            let request = PHAssetCreationRequest.forAsset()
+            request.creationDate = Date()
+            request.addResource(with: .photo, data: jpeg,
+                                options: options(filename: "\(base).JPG"))
         }
+    }
+
+    /// 清除缓存：临时 Live/导出文件（设置页「清除缓存」），返回清理字节数
+    @discardableResult
+    static func clearCache() -> Int64 {
+        var freed: Int64 = 0
+        let tmp = FileManager.default.temporaryDirectory
+        let items = (try? FileManager.default.contentsOfDirectory(
+            at: tmp, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        for url in items where url.lastPathComponent.hasPrefix("live-")
+            || url.lastPathComponent.hasPrefix("live-film-") {
+            freed += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))??.fileSize ?? 0)
+            try? FileManager.default.removeItem(at: url)
+        }
+        return freed
     }
 
     /// 用 AVVideoComposition + CoreImage 对 Live 视频逐帧套胶片管线并导出
@@ -59,6 +107,9 @@ enum PhotoSaver {
                                                           preferredTrackID: kCMPersistentTrackID_Invalid)
         else { throw NSError(domain: "FilmCamera", code: 1) }
         let duration = try await asset.load(.duration)
+        guard duration.seconds > 0, duration.seconds.isFinite else {
+            throw NSError(domain: "FilmCamera", code: 5)
+        }
         try compTrack.insertTimeRange(CMTimeRange(start: .zero, duration: duration),
                                       of: track, at: .zero)
         compTrack.preferredTransform = try await track.load(.preferredTransform)
@@ -77,8 +128,10 @@ enum PhotoSaver {
         guard renderSize.width != 0, renderSize.height != 0 else {
             throw NSError(domain: "FilmCamera", code: 4)
         }
-        videoComposition.renderSize = CGSize(width: abs(renderSize.width),
-                                             height: abs(renderSize.height))
+        // 编码器要求偶数尺寸，奇数宽高会导致导出失败
+        videoComposition.renderSize = CGSize(
+            width: max(2, (abs(renderSize.width) / 2).rounded() * 2),
+            height: max(2, (abs(renderSize.height) / 2).rounded() * 2))
         videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
 
         let outURL = FileManager.default.temporaryDirectory

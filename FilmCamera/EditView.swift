@@ -253,9 +253,13 @@ struct EditView: View {
             }
             .tint(.orange)
             .padding(.top, 6)
+            Toggle(isOn: $adj.watermark) {
+                Text("水印").font(.subheadline)
+            }
+            .tint(.orange)
             Button {
                 adj = FilmAdjustments()
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                Haptics.impact(.medium)
             } label: {
                 Label("重置参数", systemImage: "arrow.counterclockwise")
                     .font(.subheadline)
@@ -321,12 +325,19 @@ struct EditView: View {
         // RAW 模式必存原片：编辑只生成新成片，RAW 数据原样保存、永不被覆盖
         let rawData = capture.rawData
         Task.detached(priority: .userInitiated) {
-            _ = await PhotoSaver.requestAuthorization()
+            guard await PhotoSaver.requestAuthorization() else {
+                await MainActor.run {
+                    isSaving = false
+                    toast = "相册权限未开启，请在系统设置里允许访问照片"
+                }
+                return
+            }
             let processed = FilmProcessor.shared.process(
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
                 seed: CGFloat.random(in: 0...100))
             guard let jpeg = FilmProcessor.shared.renderJPEG(
-                processed, dateStamp: currentAdj.dateStamp) else {
+                processed, dateStamp: currentAdj.dateStamp,
+                watermark: currentAdj.watermark) else {
                 await MainActor.run {
                     isSaving = false
                     toast = "渲染失败，请重试"
@@ -339,7 +350,7 @@ struct EditView: View {
                                           cubeLUT: lut, rawData: rawData)
                 await MainActor.run {
                     isSaving = false
-                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    Haptics.success()
                     dismiss()
                 }
             } catch {

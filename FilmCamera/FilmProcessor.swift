@@ -19,7 +19,8 @@ final class FilmProcessor {
     // MARK: - 主管线
 
     func process(_ input: CIImage, stock: FilmStock, adj: FilmAdjustments,
-                 cubeLUT: CubeLUT? = nil, seed: CGFloat = 0) -> CIImage {
+                 cubeLUT: CubeLUT? = nil, seed: CGFloat = 0,
+                 zebra: Bool = false) -> CIImage {
         var img = input
         let extent = img.extent
         guard extent.width > 0, extent.height > 0,
@@ -118,6 +119,7 @@ final class FilmProcessor {
         // 8) 暗角
         if adj.vignette > 0.01 {
             img = img.applyingFilter("CIVignette", parameters: [
+                kCIInputCenterKey: CIVector(x: extent.midX, y: extent.midY),
                 kCIInputIntensityKey: adj.vignette * 1.6,
                 kCIInputRadiusKey: max(extent.width, extent.height) * 0.75])
         }
@@ -147,7 +149,8 @@ final class FilmProcessor {
             let baseScale = max(1.0, extent.width / 1400.0)
             let scale = baseScale * CGFloat(0.35 + adj.grainSize * 1.9)
             noise = noise.transformed(by: CGAffineTransform(scaleX: scale, y: scale)
-                .translatedBy(x: seed * 137.0, y: seed * 89.0))
+                .translatedBy(x: seed.truncatingRemainder(dividingBy: 997) * 137.0,
+                              y: seed.truncatingRemainder(dividingBy: 991) * 89.0))
                 .cropped(to: extent)
             noise = noise.applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: 0.33, y: 0.33, z: 0.33, w: 0),
@@ -160,9 +163,38 @@ final class FilmProcessor {
                 .cropped(to: extent)
         }
 
+        if zebra { img = applyZebra(img, extent: extent) }
         return img.cropped(to: extent)
     }
 
+    /// 过曝斑马纹：亮度 >0.95 区域叠红白斜纹（仅预览，不进成片）
+    private func applyZebra(_ img: CIImage, extent: CGRect) -> CIImage {
+        var mask = img.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
+            "inputGVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
+            "inputBVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+            "inputBiasVector": CIVector(x: -0.95, y: -0.95, z: -0.95, w: 0)])
+        mask = mask.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: 20, y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: 20, z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: 20, w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)])
+        guard let stripes = CIFilter(name: "CIStripesGenerator", parameters: [
+            "inputCenter": CIVector(x: extent.midX, y: extent.midY),
+            "inputColor0": CIColor(red: 1, green: 0.1, blue: 0.1, alpha: 0.85),
+            "inputColor1": CIColor(red: 1, green: 1, blue: 1, alpha: 0.85),
+            "inputWidth": max(6, extent.width * 0.012),
+            "inputSharpness": 1])?.outputImage else { return img }
+        let rotated = stripes.transformed(by: CGAffineTransform(rotationAngle: .pi / 4))
+        let zebraLayer = rotated.applyingFilter("CIMultiplyBlendMode",
+            parameters: [kCIInputBackgroundImageKey: mask]).cropped(to: extent)
+        // mask 黑处 multiply 后为黑，用 screen 前先按 mask 抠 alpha
+        let keyed = zebraLayer.applyingFilter("CIColorMatrix", parameters: [
+            "inputAVector": CIVector(x: 0.33, y: 0.33, z: 0.33, w: 0)])
+        return keyed.applyingFilter("CISourceOverCompositing",
+            parameters: [kCIInputBackgroundImageKey: img]).cropped(to: extent)
+    }
 
     // MARK: - 自定义二维调色板（色调/颜色/调色板强度）
 
@@ -267,13 +299,36 @@ final class FilmProcessor {
 
     /// 渲染为 JPEG Data（可带日期戳）
     func renderJPEG(_ image: CIImage, quality: CGFloat = 0.92,
-                    dateStamp: Bool = false) -> Data? {
+                    dateStamp: Bool = false, watermark: Bool = false) -> Data? {
         guard image.extent.width > 0, image.extent.height > 0,
-              image.extent.width.isFinite, image.extent.height.isFinite,
-              let cg = context.createCGImage(image, from: image.extent) else { return nil }
+              image.extent.width.isFinite, image.extent.height.isFinite else { return nil }
+        // 无日期戳/水印时直接 CIContext 写 JPEG，避免 48MP 全图转 UIImage 爆内存
+        if !dateStamp && !watermark {
+            return try? context.jpegRepresentation(
+                of: image, colorSpace: CGColorSpaceCreateDeviceRGB(),
+                options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality])
+        }
+        guard let cg = context.createCGImage(image, from: image.extent) else { return nil }
         var ui = UIImage(cgImage: cg)
         if dateStamp { ui = Self.drawDateStamp(on: ui) }
+        if watermark { ui = Self.drawWatermark(on: ui) }
         return ui.jpegData(compressionQuality: quality)
+    }
+
+    static func drawWatermark(on image: UIImage) -> UIImage {
+        let size = image.size
+        return UIGraphicsImageRenderer(size: size).image { _ in
+            image.draw(at: .zero)
+            let fontSize = max(22, size.width * 0.024)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: fontSize, weight: .semibold),
+                .foregroundColor: UIColor.white.withAlphaComponent(0.75)]
+            let text = "FilmCamera" as NSString
+            let textSize = text.size(withAttributes: attrs)
+            text.draw(at: CGPoint(x: size.width * 0.04,
+                                  y: size.height - textSize.height - size.height * 0.03),
+                      withAttributes: attrs)
+        }
     }
 
     static func drawDateStamp(on image: UIImage) -> UIImage {
@@ -338,6 +393,8 @@ struct CubeLUT {
     }
 
     static func parse(url: URL) -> CubeLUT? {
+        if let size = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int,
+           size > 64 * 1024 * 1024 { return nil }   // 防异常大文件爆内存
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         var size = 0
         var values: [Float] = []
@@ -345,12 +402,12 @@ struct CubeLUT {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.isEmpty || line.hasPrefix("#") { continue }
             if line.hasPrefix("LUT_3D_SIZE") {
-                size = Int(line.split(separator: " ").last ?? "") ?? 0
+                size = Int(line.split(whereSeparator: { $0 == " " || $0 == "\t" }).last ?? "") ?? 0
                 continue
             }
             if line.hasPrefix("TITLE") || line.hasPrefix("DOMAIN") || line.hasPrefix("LUT_1D") { continue }
-            let parts = line.split(separator: " ").compactMap { Float($0) }
-            if parts.count == 3 { values.append(contentsOf: parts) }
+            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).compactMap { Float($0) }
+            if parts.count == 3, parts.allSatisfy({ $0.isFinite }) { values.append(contentsOf: parts) }
         }
         guard size > 1, size <= 64, values.count == size * size * size * 3 else { return nil }
         var rgba: [Float] = []

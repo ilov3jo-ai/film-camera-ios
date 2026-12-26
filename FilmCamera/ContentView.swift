@@ -91,6 +91,21 @@ extension View {
     }
 }
 
+/// 触感反馈（设置页可关）：统一入口，避免各处直调
+enum Haptics {
+    static var enabled: Bool {
+        UserDefaults.standard.object(forKey: "setHaptics") as? Bool ?? true
+    }
+    static func impact(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
+        guard enabled else { return }
+        UIImpactFeedbackGenerator(style: style).impactOccurred()
+    }
+    static func success() {
+        guard enabled else { return }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+}
+
 // MARK: - 水平仪（取景水平线，CoreMotion 重力方向）
 
 /// 设备倾斜角（度，竖屏正握为 0）。模拟器无传感器时恒为 0，不崩。
@@ -105,6 +120,10 @@ final class LevelMonitor: ObservableObject {
             guard let gravity = data?.gravity else { return }
             self?.rollDegrees = atan2(gravity.x, -gravity.y) * 180 / Double.pi
         }
+    }
+
+    func stop() {
+        if motion.isDeviceMotionActive { motion.stopDeviceMotionUpdates() }
     }
 }
 
@@ -123,7 +142,7 @@ struct TextureControlsView: View {
                         withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
                             adj.texture = style
                         }
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        Haptics.impact(.light)
                     } label: {
                         VStack(spacing: 6) {
                             Image(systemName: style.icon)
@@ -182,7 +201,7 @@ struct TextureControlsView: View {
                     withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                         adj.grainEnabled.toggle()
                     }
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    Haptics.impact(.medium)
                 } label: {
                     VStack(spacing: 6) {
                         ZStack {
@@ -276,7 +295,7 @@ struct StyleThumbnailStrip: View {
 
             if let onCustomize {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    Haptics.impact(.light)
                     onCustomize()
                 } label: {
                     Text("自定义")
@@ -292,7 +311,7 @@ struct StyleThumbnailStrip: View {
             guard let newID, newID != stock.id,
                   let item = FilmStock.all.first(where: { $0.id == newID }) else { return }
             stock = item
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            Haptics.impact(.light)
         }
         .onChange(of: stock.id) { _, newID in
             if scrolledID != newID {
@@ -311,7 +330,7 @@ struct StyleThumbnailStrip: View {
                 scrolledID = item.id
             }
             stock = item
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            Haptics.impact(.light)
         } label: {
             Group {
                 if let image = thumbnails[item.id] {
@@ -403,7 +422,7 @@ struct PalettePadView: View {
                         adj.paletteColor = 0
                         adj.paletteIntensity = 100
                     }
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    Haptics.impact(.medium)
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
                         .foregroundStyle(.white.opacity(0.7))
@@ -548,7 +567,7 @@ struct NativeEditTabBar: View {
                     withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
                         selection = tab
                     }
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    Haptics.impact(.light)
                 } label: {
                     VStack(spacing: 3) {
                         Image(systemName: "arrowtriangle.down.fill")
@@ -634,8 +653,27 @@ struct ContentView: View {
     @State private var showFormatPanel = false
     /// 画幅 / 网格 / 水平仪 / 曝光滑杆（点按对焦后短暂出现，原生式）
     @State private var aspect: CaptureAspect = .ratio43
-    @State private var showGrid = true
-    @State private var showLevel = true
+    // 设置持久化（设置页同 key 读写，改动即时生效）
+    @AppStorage("setGrid") private var showGrid = true
+    @AppStorage("setLevel") private var showLevel = true
+    @AppStorage("setHistogram") private var showHistogram = false
+    @AppStorage("setZebra") private var showZebra = false
+    @AppStorage("setMirror") private var mirrorFront = true
+    @AppStorage("setRetain") private var retainSettings = true
+    @AppStorage("setRaw") private var preferRaw = false
+    @AppStorage("setResolution") private var preferResolution = 24
+    @AppStorage("setLive") private var preferLive = true
+    @AppStorage("setStab") private var preferStab = 1
+    @AppStorage("setHDR") private var preferHDR = true
+    @AppStorage("setDate") private var preferDate = true
+    @AppStorage("setWatermark") private var preferWatermark = false
+    @AppStorage("setSound") private var shutterSound = true
+    @AppStorage("hasSeenGuide") private var hasSeenGuide = false
+    @State private var showSettings = false
+    @State private var showGuide = false
+    @State private var guidePage = 0
+    @State private var histogramBins: [Double] = []
+    @State private var toastToken = 0
     @State private var showExposure = false
     @State private var exposureHideToken = 0
     /// 捏合变焦基准倍率
@@ -701,6 +739,10 @@ struct ContentView: View {
                         .zIndex(6)
                 }
 
+                if showGuide {
+                    guideOverlay.zIndex(10)
+                }
+
                 if let toast {
                     VStack {
                         Spacer()
@@ -739,9 +781,10 @@ struct ContentView: View {
             guard !appeared else { return }
             appeared = true
             BootLog.write("ContentView onAppear, first frame rendered")
+            applyPersistedSettings()
             camera.captureAspect = aspect.value
             camera.onCapture = { capture in
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                Haptics.impact(.medium)
                 updateThumbnail(from: capture.orientedImage)
                 editingCapture = capture   // 拍后进编辑页，可重选影调再保存
             }
@@ -751,7 +794,11 @@ struct ContentView: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 BootLog.write("deferred camera.start")
                 camera.start()
-                levelMonitor.start()
+                if showLevel { levelMonitor.start() }
+                if !hasSeenGuide {
+                    guidePage = 0
+                    withAnimation(glassSpring) { showGuide = true }
+                }
             }
             DispatchQueue.global(qos: .utility).async {
                 var loaded: [String: CubeLUT] = [:]
@@ -769,9 +816,177 @@ struct ContentView: View {
             Task { await importPhoto(item) }
         }
         .sheet(isPresented: $showAdjust) { adjustSheet }
+        .sheet(isPresented: $showSettings) {
+            SettingsView(onRewatchGuide: {
+                showSettings = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    guidePage = 0
+                    withAnimation(glassSpring) { showGuide = true }
+                }
+            }, onClearCache: { lastThumbnail = nil })
+        }
+        .onChange(of: mirrorFront) { _, v in camera.setMirrorFront(v) }
+        .onChange(of: shutterSound) { _, v in camera.shutterSound = v }
+        .onChange(of: preferLive) { _, v in camera.livePhotoEnabled = v }
+        .onChange(of: preferHDR) { _, v in camera.hdrEnabled = v }
+        .onChange(of: preferRaw) { _, v in
+            if v && camera.state == .running && !camera.rawSupported {
+                preferRaw = false   // 不支持时开关回弹，不假装已开
+            } else if v != camera.rawEnabled { camera.setRawEnabled(v) }
+        }
+        .onChange(of: preferResolution) { _, v in
+            if let target = PhotoResolution(rawValue: v) { camera.setResolution(target) }
+        }
+        .onChange(of: preferStab) { _, v in
+            if let level = LiveStabilizationLevel(rawValue: v) {
+                camera.setStabilization(level)
+            }
+        }
+        .onChange(of: adj.dateStamp) { _, v in preferDate = v }
+        .onChange(of: adj.watermark) { _, v in preferWatermark = v }
+        .onChange(of: preferDate) { _, v in adj.dateStamp = v }
+        .onChange(of: preferWatermark) { _, v in adj.watermark = v }
+        .onChange(of: showLevel) { _, v in
+            if v { levelMonitor.start() } else { levelMonitor.stop() }
+        }
+        .onChange(of: camera.rawEnabled) { _, v in if preferRaw != v { preferRaw = v } }
+        .onChange(of: camera.resolution) { _, v in preferResolution = v.rawValue }
+        .onChange(of: camera.livePhotoEnabled) { _, v in preferLive = v }
+        .onChange(of: camera.hdrEnabled) { _, v in preferHDR = v }
+        .onChange(of: camera.stabilization) { _, v in preferStab = v.rawValue }
+        .task(id: showHistogram) { await histogramLoop() }
+        .onDisappear { levelMonitor.stop() }
         .fullScreenCover(item: $editingCapture) { capture in
             EditView(capture: capture, cubeCache: cubeCache, stock: stock, adj: adj)
         }
+    }
+
+    /// 保留设置开：恢复上次格式/像素/Live/防抖/HDR/镜像/声音/日期戳/水印；
+    /// 关：每次启动回到默认（原生「保留设置」行为）
+    private func applyPersistedSettings() {
+        if !retainSettings {
+            preferRaw = false; preferResolution = 24; preferLive = true
+            preferStab = 1; preferHDR = true; preferDate = true
+            preferWatermark = false; showGrid = true; showLevel = true
+            showHistogram = false; showZebra = false
+        }
+        camera.rawEnabled = preferRaw
+        camera.resolution = PhotoResolution(rawValue: preferResolution) ?? .mp24
+        camera.livePhotoEnabled = preferLive
+        camera.stabilization = LiveStabilizationLevel(rawValue: preferStab) ?? .level1
+        camera.hdrEnabled = preferHDR
+        camera.mirrorFront = mirrorFront
+        camera.shutterSound = shutterSound
+        adj.dateStamp = preferDate
+        adj.watermark = preferWatermark
+    }
+
+    /// 直方图小窗数据：开启时每 0.7 秒用取景帧快照后台算亮度分布
+    private func histogramLoop() async {
+        while showHistogram && !Task.isCancelled {
+            if camera.state == .running, let frame = camera.snapshotFrame() {
+                let bins: [Double] = await Task.detached(priority: .utility) {
+                    var image = frame
+                    if image.extent.width > 96 {
+                        let scale = 96 / image.extent.width
+                        image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                    }
+                    guard let cg = FilmProcessor.shared.context.createCGImage(
+                        image, from: image.extent),
+                          let cfData = cg.dataProvider?.data else { return [] }
+                    let data = cfData as Data
+                    let bpp = max(1, cg.bitsPerPixel / 8)
+                    var counts = [Double](repeating: 0, count: 32)
+                    var i = 0
+                    while i + 2 < data.count {
+                        let lum = (0.2126 * Double(data[i]) + 0.7152 * Double(data[i + 1])
+                                   + 0.0722 * Double(data[i + 2])) / 255
+                        counts[min(31, Int(lum * 32))] += 1
+                        i += bpp * 4
+                    }
+                    let peak = counts.max() ?? 1
+                    return counts.map { $0 / max(peak, 1) }
+                }.value
+                if !bins.isEmpty { histogramBins = bins }
+            }
+            try? await Task.sleep(nanoseconds: 700_000_000)
+        }
+    }
+
+    private var histogramOverlay: some View {
+        Canvas { context, size in
+            guard !histogramBins.isEmpty else { return }
+            let barWidth = size.width / CGFloat(histogramBins.count)
+            for (i, value) in histogramBins.enumerated() {
+                let height = max(1, CGFloat(value) * size.height)
+                let rect = CGRect(x: CGFloat(i) * barWidth,
+                                  y: size.height - height,
+                                  width: max(1, barWidth - 1), height: height)
+                context.fill(Path(rect), with: .color(.white.opacity(0.85)))
+            }
+        }
+        .frame(width: 118, height: 44)
+        .padding(8)
+        .liquidGlass(cornerRadius: 14)
+    }
+
+    /// 新手引导：首次打开出现，可跳过，只出现一次（设置页可重看）
+    private var guideOverlay: some View {
+        let pages: [(String, String, String)] = [
+            ("ƒ", "上滑选风格", "取景上滑或点 ƒ，横滑缩略图换胶片影调，点「自定义」拖调色板"),
+            ("camera.aperture", "六点调质感", "点右下六点：质感四档、颗粒开关、Live 防抖一二三级、全部参数"),
+            ("doc.on.doc", "RAW 双存", "顶栏 HEIF 胶囊切普通/RAW 与 12/24/48MP；RAW 存胶片成片 + 原片两张"),
+            ("gearshape", "设置", "顶栏齿轮里有网格、水平仪、直方图、斑马纹、镜像前置等，都会记住"),
+        ]
+        return ZStack {
+            Color.black.opacity(0.55).ignoresSafeArea()
+            VStack(spacing: 18) {
+                HStack {
+                    Spacer()
+                    Button("跳过") { finishGuide() }
+                        .font(.subheadline.bold()).foregroundStyle(.white.opacity(0.8))
+                }
+                Text(pages[guidePage].0 == "ƒ" ? "ƒ" : "")
+                    .font(.system(size: 44, weight: .medium, design: .serif)).italic()
+                    .foregroundStyle(.yellow)
+                    .frame(height: pages[guidePage].0 == "ƒ" ? 54 : 0)
+                if pages[guidePage].0 != "ƒ" {
+                    Image(systemName: pages[guidePage].0)
+                        .font(.system(size: 44, weight: .light))
+                        .foregroundStyle(.yellow)
+                        .frame(height: 54)
+                }
+                Text(pages[guidePage].1).font(.title3.bold()).foregroundStyle(.white)
+                Text(pages[guidePage].2)
+                    .font(.subheadline).foregroundStyle(.white.opacity(0.8))
+                    .multilineTextAlignment(.center)
+                    .frame(minHeight: 66)
+                HStack(spacing: 6) {
+                    ForEach(0..<pages.count, id: \.self) { i in
+                        Circle().fill(i == guidePage ? Color.yellow : .white.opacity(0.3))
+                            .frame(width: 7, height: 7)
+                    }
+                }
+                Button {
+                    if guidePage < pages.count - 1 {
+                        withAnimation(glassSpring) { guidePage += 1 }
+                    } else { finishGuide() }
+                } label: {
+                    Text(guidePage < pages.count - 1 ? "下一步" : "开始拍摄")
+                        .font(.headline).foregroundStyle(.black)
+                        .frame(maxWidth: .infinity).padding(.vertical, 13)
+                        .background(Color.yellow, in: Capsule())
+                }
+            }
+            .padding(24)
+            .liquidGlass(cornerRadius: 32)
+            .padding(.horizontal, 28)
+        }
+    }
+
+    private func finishGuide() {
+        hasSeenGuide = true
+        withAnimation(glassSpring) { showGuide = false }
     }
 
     /// 最近一张缩略图（后台降采样渲染，不卡 UI）
@@ -800,11 +1015,21 @@ struct ContentView: View {
 
     private var topBar: some View {
         HStack(spacing: 0) {
+            Button {
+                showSettings = true
+                Haptics.impact(.light)
+            } label: {
+                Image(systemName: "gearshape.fill")
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(width: 42, height: 48)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("设置")
             // 闪光：关 -> 开 -> 自动 循环，自动带 A 角标（原生式）
             Button {
                 camera.flashMode = camera.flashMode == .off ? .on
                     : (camera.flashMode == .on ? .auto : .off)
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                Haptics.impact(.light)
                 showToast(camera.flashMode == .off ? "闪光灯关"
                           : camera.flashMode == .on ? "闪光灯开" : "闪光灯自动")
             } label: {
@@ -819,7 +1044,7 @@ struct ContentView: View {
                             .offset(x: 6, y: 4)
                     }
                 }
-                .frame(width: 48, height: 48)
+                .frame(width: 44, height: 48)
                 .contentShape(Rectangle())
             }
             .accessibilityLabel("闪光灯")
@@ -827,12 +1052,12 @@ struct ContentView: View {
             // Live Photo 开关
             Button {
                 camera.livePhotoEnabled.toggle()
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                Haptics.impact(.light)
                 showToast(camera.livePhotoEnabled ? "Live Photo 开" : "Live Photo 关")
             } label: {
                 Image(systemName: camera.livePhotoEnabled ? "livephoto" : "livephoto.slash")
                     .foregroundStyle(camera.livePhotoEnabled ? .yellow : .gray)
-                    .frame(width: 48, height: 48)
+                    .frame(width: 44, height: 48)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("Live Photo")
@@ -841,7 +1066,7 @@ struct ContentView: View {
             Button {
                 withAnimation(glassSpring) { aspect = aspect.next }
                 camera.captureAspect = aspect.value
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                Haptics.impact(.light)
                 showToast("画幅 \(aspect.label)")
             } label: {
                 VStack(spacing: 1) {
@@ -850,7 +1075,7 @@ struct ContentView: View {
                     Text(aspect.label).font(.system(size: 10, weight: .semibold))
                 }
                 .foregroundStyle(.white)
-                .frame(width: 48, height: 48)
+                .frame(width: 44, height: 48)
                 .contentShape(Rectangle())
             }
             .accessibilityLabel("画幅 \(aspect.label)")
@@ -862,7 +1087,7 @@ struct ContentView: View {
                     showControlPanel = false
                     showFormatPanel.toggle()
                 }
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                Haptics.impact(.light)
             } label: {
                 VStack(spacing: 0) {
                     Text(camera.rawEnabled ? "RAW" : "HEIF")
@@ -881,19 +1106,19 @@ struct ContentView: View {
             // 夜景/HDR：月亮图标，黄色 = HDR 开（质量优先）
             Button {
                 camera.hdrEnabled.toggle()
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                Haptics.impact(.light)
                 showToast(camera.hdrEnabled ? "HDR 开（夜景质量优先）" : "HDR 关（速度优先）")
             } label: {
                 Image(systemName: camera.hdrEnabled ? "moon.fill" : "moon.slash.fill")
                     .foregroundStyle(camera.hdrEnabled ? .yellow : .gray)
-                    .frame(width: 48, height: 48)
+                    .frame(width: 44, height: 48)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("HDR")
         }
         .font(.system(size: 20, weight: .medium))
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 22).padding(.top, 6).padding(.bottom, 4)
+        .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 4)
     }
 
     // MARK: 格式像素弹窗（液态玻璃，顶栏胶囊形变展开）
@@ -962,7 +1187,7 @@ struct ContentView: View {
                                tint: Color = .yellow,
                                action: @escaping () -> Void) -> some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            Haptics.impact(.light)
             action()
         } label: {
             Text(title)
@@ -982,7 +1207,7 @@ struct ContentView: View {
         let previewHeight = min(aspectHeight, height)
         return ZStack {
             if camera.state == .running {
-                FilmPreviewView(camera: camera, stock: stock, adj: adj, cubeLUT: cubeLUT)
+                FilmPreviewView(camera: camera, stock: stock, adj: adj, cubeLUT: cubeLUT, zebra: showZebra)
             } else {
                 placeholder
             }
@@ -992,6 +1217,14 @@ struct ContentView: View {
             }
             if camera.state == .running && showLevel {
                 levelOverlay.allowsHitTesting(false)
+            }
+            if camera.state == .running && showHistogram {
+                VStack {
+                    HStack { histogramOverlay; Spacer() }
+                    Spacer()
+                }
+                .padding(12)
+                .allowsHitTesting(false)
             }
             if let focusPoint {
                 RoundedRectangle(cornerRadius: 6)
@@ -1038,7 +1271,7 @@ struct ContentView: View {
             .onEnded { value in
                 if value.translation.height < -60 && !showFilmDrawer {
                     openFilmDrawer()
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    Haptics.impact(.light)
                 }
             })
         .animation(glassSpring, value: aspect)
@@ -1106,7 +1339,7 @@ struct ContentView: View {
             ForEach(stops, id: \.self) { stop in
                 let selected = abs(camera.zoom - stop) < 0.26
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    Haptics.impact(.light)
                     camera.setDisplayZoom(stop)
                 } label: {
                     Text(stop == 0.5 ? ".5" : stop == 1 ? "1×" : "\(Int(stop))")
@@ -1134,7 +1367,7 @@ struct ContentView: View {
                 // ƒ 风格按钮：开胶片抽屉（玻璃形变呼出）
                 Button {
                     openFilmDrawer()
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    Haptics.impact(.light)
                 } label: {
                     Text("ƒ")
                         .font(.system(size: 30, weight: .medium, design: .serif))
@@ -1173,7 +1406,7 @@ struct ContentView: View {
                         showFormatPanel = false
                         showControlPanel.toggle()
                     }
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    Haptics.impact(.light)
                 } label: {
                     VStack(spacing: 5) {
                         ForEach(0..<3, id: \.self) { _ in
@@ -1220,7 +1453,7 @@ struct ContentView: View {
                     ForEach(["视频", "照片", "人像"], id: \.self) { mode in
                         Button {
                             if mode != "照片" {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                Haptics.impact(.light)
                                 showToast("\(mode)模式即将推出，先用照片拍胶片")
                             }
                         } label: {
@@ -1240,7 +1473,7 @@ struct ContentView: View {
                 // 翻转摄像头圆钮
                 Button {
                     camera.switchCamera()
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    Haptics.impact(.light)
                 } label: {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .font(.system(size: 21, weight: .semibold))
@@ -1518,6 +1751,14 @@ struct ContentView: View {
                 toggleCapsule("水平仪", icon: "level", isOn: showLevel) {
                     withAnimation(glassSpring) { showLevel.toggle() }
                 }
+                toggleCapsule("直方图", icon: "chart.bar.fill", isOn: showHistogram) {
+                    withAnimation(glassSpring) { showHistogram.toggle() }
+                }
+                toggleCapsule("斑马纹", icon: "exclamationmark.triangle", isOn: showZebra) {
+                    withAnimation(glassSpring) { showZebra.toggle() }
+                }
+            }
+            HStack(spacing: 10) {
                 Button {
                     closeControlPanel()
                     showAdjust = true
@@ -1535,7 +1776,7 @@ struct ContentView: View {
     private func toggleCapsule(_ title: String, icon: String, isOn: Bool,
                                action: @escaping () -> Void) -> some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            Haptics.impact(.light)
             action()
         } label: {
             Label(title, systemImage: icon)
@@ -1600,6 +1841,10 @@ struct ContentView: View {
                                     Text("日期戳").foregroundStyle(.white)
                                 }
                                 .tint(.orange)
+                                Toggle(isOn: $adj.watermark) {
+                                    Text("水印").foregroundStyle(.white)
+                                }
+                                .tint(.orange)
                             }
                             Text("预设为按胶片特性做的曲线/矩阵近似，非官方 LUT。把开源 .cube 放进 LUTs 文件夹即可替换，见 README。")
                                 .font(.footnote).foregroundStyle(.white.opacity(0.55))
@@ -1643,24 +1888,33 @@ struct ContentView: View {
     // MARK: 业务
 
     private func importPhoto(_ item: PhotosPickerItem) async {
-        guard let data = try? await item.loadTransferable(type: Data.self),
-              let ci = CIImage(data: data) else { return }
-        // 导入的照片也进编辑页，可重新选影调/调参数
+        defer { pickerItem = nil }   // 失败也清掉，否则同一张照片无法重选
+        guard let data = try? await item.loadTransferable(type: Data.self) else {
+            showToast("导入失败，请重试")
+            return
+        }
+        // applyOrientationProperty：尊重 EXIF 方向，竖拍导入不横躺
+        guard let ci = CIImage(data: data,
+                               options: [.applyOrientationProperty: true]) else {
+            showToast("这张照片无法读取")
+            return
+        }
         let isRaw = data.count > 4 && (data[0] == 0x49 && data[1] == 0x49
                                        || data[0] == 0x4D && data[1] == 0x4D)
         updateThumbnail(from: ci)
-        editingCapture = CapturedPhoto(orientedImage: ci.oriented(forExifOrientation: 1),
+        editingCapture = CapturedPhoto(orientedImage: ci,
                                        rawData: isRaw ? data : nil,
                                        liveURL: nil,
                                        size: ci.extent.size,
                                        isRAW: isRaw)
-        pickerItem = nil
     }
 
     private func showToast(_ text: String) {
+        toastToken += 1
+        let token = toastToken
         withAnimation { toast = text }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
-            withAnimation { if toast == text { toast = nil } }
+            if toastToken == token { withAnimation { toast = nil } }
         }
     }
 }
@@ -1674,6 +1928,7 @@ struct FilmPreviewView: UIViewRepresentable {
     let stock: FilmStock
     let adj: FilmAdjustments
     let cubeLUT: CubeLUT?
+    var zebra: Bool = false
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -1694,6 +1949,7 @@ struct FilmPreviewView: UIViewRepresentable {
         context.coordinator.stock = stock
         context.coordinator.adj = adj
         context.coordinator.cubeLUT = cubeLUT
+        context.coordinator.zebra = zebra
         camera.onFrame = { [weak coordinator = context.coordinator] image in
             if coordinator?.latestImage == nil { BootLog.write("first camera frame") }
             coordinator?.latestImage = image
@@ -1706,6 +1962,11 @@ struct FilmPreviewView: UIViewRepresentable {
         context.coordinator.stock = stock
         context.coordinator.adj = adj
         context.coordinator.cubeLUT = cubeLUT
+        context.coordinator.zebra = zebra
+    }
+
+    static func dismantleUIView(_ view: UIView, coordinator: Coordinator) {
+        coordinator.latestImage = nil   // 释放最后一帧，不占像素缓冲
     }
 
     final class Coordinator: NSObject, MTKViewDelegate {
@@ -1714,6 +1975,7 @@ struct FilmPreviewView: UIViewRepresentable {
         private var _stock: FilmStock = FilmStock.all[0]
         private var _adj = FilmAdjustments()
         private var _cubeLUT: CubeLUT?
+        private var _zebra = false
         private var frameSeed: CGFloat = 0
         private var commandQueue: MTLCommandQueue?
 
@@ -1732,6 +1994,10 @@ struct FilmPreviewView: UIViewRepresentable {
         var cubeLUT: CubeLUT? {
             get { lock.lock(); defer { lock.unlock() }; return _cubeLUT }
             set { lock.lock(); _cubeLUT = newValue; lock.unlock() }
+        }
+        var zebra: Bool {
+            get { lock.lock(); defer { lock.unlock() }; return _zebra }
+            set { lock.lock(); _zebra = newValue; lock.unlock() }
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -1754,7 +2020,8 @@ struct FilmPreviewView: UIViewRepresentable {
             }
             frameSeed += 1
             let processed = FilmProcessor.shared.process(
-                image, stock: stock, adj: adj, cubeLUT: cubeLUT, seed: frameSeed)
+                image, stock: stock, adj: adj, cubeLUT: cubeLUT, seed: frameSeed,
+                zebra: zebra)
             // aspect-fill 到 drawable
             let target = CGRect(origin: .zero, size: view.drawableSize)
             let scale = max(target.width / processed.extent.width,
@@ -1768,6 +2035,196 @@ struct FilmPreviewView: UIViewRepresentable {
                 bounds: target, colorSpace: CGColorSpaceCreateDeviceRGB())
             commandBuffer.present(drawable)
             commandBuffer.commit()
+        }
+    }
+}
+
+// MARK: - 设置页（参考原生相机设置，液态玻璃列表，全部持久化即时生效）
+
+struct SettingsView: View {
+    var onRewatchGuide: () -> Void
+    var onClearCache: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @AppStorage("setGrid") private var grid = true
+    @AppStorage("setLevel") private var level = true
+    @AppStorage("setHistogram") private var histogram = false
+    @AppStorage("setZebra") private var zebra = false
+    @AppStorage("setMirror") private var mirror = true
+    @AppStorage("setRetain") private var retain = true
+    @AppStorage("setRaw") private var raw = false
+    @AppStorage("setResolution") private var resolution = 24
+    @AppStorage("setLive") private var live = true
+    @AppStorage("setStab") private var stab = 1
+    @AppStorage("setHDR") private var hdr = true
+    @AppStorage("setDate") private var dateStamp = true
+    @AppStorage("setWatermark") private var watermark = false
+    @AppStorage("setSound") private var sound = true
+    @AppStorage("setHaptics") private var haptics = true
+    @State private var cacheMessage: String?
+
+    private var versionText: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "版本 \(version)（\(build)）"
+    }
+
+    var body: some View {
+        LiquidGlassContainer(spacing: 18) {
+            ZStack {
+                LinearGradient(colors: [Color(red: 0.05, green: 0.05, blue: 0.09), .black],
+                               startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea()
+                Circle().fill(Color.orange.opacity(0.13)).frame(width: 300, height: 300)
+                    .blur(radius: 90).offset(x: -140, y: -340)
+                    .allowsHitTesting(false)
+
+                VStack(spacing: 14) {
+                    HStack {
+                        Text("设置").font(.title3.bold()).foregroundStyle(.white)
+                        Spacer()
+                        Button { dismiss() } label: {
+                            Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
+                                .padding(.horizontal, 18).padding(.vertical, 8)
+                                .background(Color.yellow, in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 20).padding(.top, 18)
+
+                    ScrollView {
+                        VStack(spacing: 16) {
+                            card("取景") {
+                                toggleRow("网格", "grid", $grid)
+                                toggleRow("水平仪", "level", $level)
+                                toggleRow("直方图", "chart.bar.fill", $histogram)
+                                toggleRow("过曝斑马纹", "exclamationmark.triangle", $zebra)
+                                toggleRow("镜像前置", "arrow.left.and.right.righttriangle.left.righttriangle.right", $mirror)
+                            }
+                            card("拍摄") {
+                                pickerRow("格式", "doc", selection: $raw,
+                                          options: [(false, "普通"), (true, "RAW")])
+                                pickerRow("像素", "square.grid.3x3.fill", selection: $resolution,
+                                          options: [(12, "12MP"), (24, "24MP"), (48, "48MP")])
+                                toggleRow("Live Photo", "livephoto", $live)
+                                pickerRow("Live 防抖", "hand.raised.fill", selection: $stab,
+                                          options: [(0, "关闭"), (1, "一级"), (2, "二级"), (3, "三级")])
+                                toggleRow("HDR", "moon.fill", $hdr)
+                                toggleRow("保留设置", "pin.fill", $retain)
+                                Text("保留设置关：每次打开回到默认格式/像素/影调开关")
+                                    .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            card("成片") {
+                                toggleRow("日期戳", "calendar", $dateStamp)
+                                toggleRow("水印", "signature", $watermark)
+                                Text("照片文件名保持原生格式 IMG_0001.JPG，RAW 为同名 .DNG")
+                                    .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            card("声音与触感") {
+                                toggleRow("快门声音", "speaker.wave.2.fill", $sound)
+                                toggleRow("触感反馈", "iphone.radiowaves.left.and.right", $haptics)
+                            }
+                            card("通用") {
+                                buttonRow("重看新手引导", "questionmark.circle") {
+                                    onRewatchGuide()
+                                }
+                                buttonRow("清除缓存", "trash") {
+                                    let freed = PhotoSaver.clearCache()
+                                    onClearCache()
+                                    cacheMessage = freed > 0
+                                        ? String(format: "已清理 %.1f MB 临时文件",
+                                                 Double(freed) / 1_000_000)
+                                        : "没有可清理的缓存"
+                                    Haptics.impact(.medium)
+                                }
+                                if let cacheMessage {
+                                    Text(cacheMessage)
+                                        .font(.caption2).foregroundStyle(.white.opacity(0.55))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            card("关于") {
+                                HStack {
+                                    Label("胶片相机", systemImage: "camera.aperture")
+                                        .foregroundStyle(.white)
+                                    Spacer()
+                                    Text(versionText)
+                                        .font(.subheadline).foregroundStyle(.white.opacity(0.6))
+                                }
+                                Text("自然不锐化 · 胶片影调 · RAW 双存。胶片预设为曲线/矩阵近似，非官方 LUT；开源 LUT 致谢见 README。")
+                                    .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .padding(.horizontal, 16).padding(.bottom, 28)
+                    }
+                }
+            }
+        }
+        .presentationDetents([.large])
+        .presentationBackground(.black)
+    }
+
+    private func card<Content: View>(_ title: String,
+                                     @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 13) {
+            Text(title).font(.subheadline.bold()).foregroundStyle(.white.opacity(0.85))
+            content()
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .liquidGlass(cornerRadius: 28)
+    }
+
+    private func toggleRow(_ title: String, _ icon: String,
+                           _ binding: Binding<Bool>) -> some View {
+        Toggle(isOn: binding) {
+            Label(title, systemImage: icon).foregroundStyle(.white)
+        }
+        .tint(.orange)
+    }
+
+    private func pickerRow<T: Hashable>(_ title: String, _ icon: String,
+                                        selection: Binding<T>,
+                                        options: [(T, String)]) -> some View {
+        HStack {
+            Label(title, systemImage: icon).foregroundStyle(.white)
+            Spacer()
+            HStack(spacing: 3) {
+                ForEach(options, id: \.1) { value, label in
+                    Button {
+                        selection.wrappedValue = value
+                        Haptics.impact(.light)
+                    } label: {
+                        Text(label)
+                            .font(.caption.bold())
+                            .foregroundStyle(selection.wrappedValue == value
+                                             ? .black : .white.opacity(0.85))
+                            .padding(.horizontal, 11).padding(.vertical, 6)
+                            .background(selection.wrappedValue == value
+                                        ? Color.yellow : Color.clear, in: Capsule())
+                    }
+                }
+            }
+            .padding(3)
+            .liquidGlass(cornerRadius: 999, interactive: true)
+        }
+    }
+
+    private func buttonRow(_ title: String, _ icon: String,
+                           action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.impact(.light)
+            action()
+        } label: {
+            HStack {
+                Label(title, systemImage: icon).foregroundStyle(.white)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.bold()).foregroundStyle(.white.opacity(0.45))
+            }
+            .contentShape(Rectangle())
         }
     }
 }
