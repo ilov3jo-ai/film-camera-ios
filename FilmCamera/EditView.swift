@@ -4,8 +4,11 @@ import Photos
 import UIKit
 
 /// 拍后编辑页：RAW/JPEG/相册导入统一入口。
-/// 可重新选择胶片影调，调节颗粒大小/强度、曝光、对比、饱和、
-/// halation、暗角、漏光、日期戳，实时预览后保存到相册。
+/// 布局固定：图片占页面 2/3 高度，完整可见），下半为固定高度
+/// 面板、内容在面板内滚动，面板不会拉大盖图；顶栏与保存按钮固定。
+/// 可重新选择相机/风格（阵容来自 FilmStock.all，不硬编码），调节
+/// 颗粒（大小随强度联动）、曝光、对比、饱和、halation、暗角、
+/// 漏光、日期戳，实时预览后保存到相册。
 struct EditView: View {
     let capture: CapturedPhoto
     let cubeCache: [String: CubeLUT]
@@ -17,6 +20,8 @@ struct EditView: View {
 
     @State private var previewImage: UIImage?
     @State private var isSaving = false
+    @State private var showsSaveOptions = false
+    enum SaveDestination { case system, app, both }
     @State private var toast: String?
     @State private var renderTask: Task<Void, Never>?
     /// 底部图标栏当前面板：风格/质感/调整（原生相册编辑式）
@@ -83,178 +88,271 @@ struct EditView: View {
 
     var body: some View {
         LiquidGlassContainer(spacing: 20) {
-        ZStack {
-            LinearGradient(colors: [Color(red: 0.05, green: 0.05, blue: 0.09),
-                                    Color(red: 0.02, green: 0.02, blue: 0.04)],
-                           startPoint: .top, endPoint: .bottom)
-                .ignoresSafeArea()
-            Circle().fill(Color.sunset.opacity(0.16)).frame(width: 300, height: 300)
-                .blur(radius: 90).offset(x: -140, y: -330)
-            Circle().fill(Color(red: 0.25, green: 0.45, blue: 0.95).opacity(0.14))
-                .frame(width: 280, height: 280).blur(radius: 90).offset(x: 150, y: 360)
-
-            VStack(spacing: 12) {
-                topBar
-                preview
-                panel
-                if let toast {
-                    Text(toast).font(.footnote).foregroundStyle(.white.opacity(0.85))
-                        .lineLimit(2).multilineTextAlignment(.center)
-                        .frame(minHeight: 18)
+        GeometryReader { geo in
+            // 图片至少占页面 2/3 高度，调整效果一眼可见；顶栏浮在图上
+            // 并留安全区内边距不被刘海遮挡；下边统一高度面板
+            // （风格/质感/调整/调色盘共用，内部滚动）+ 底栏。
+            let spacing: CGFloat = 8
+            let tabHeight: CGFloat = 56
+            let previewHeight = geo.size.height * 2 / 3
+            let panelHeight = max(120, geo.size.height - previewHeight
+                                      - tabHeight - spacing * 2 - 12)
+            ZStack {
+                LinearGradient(colors: [Color(red: 0.05, green: 0.05, blue: 0.09),
+                                        Color(red: 0.02, green: 0.02, blue: 0.04)],
+                               startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea()
+                VStack(spacing: spacing) {
+                    preview(height: previewHeight)
+                        .overlay(alignment: .top) {
+                            // 顶栏固定：锚在预览顶部安全区内，固定高度，
+                            // 切换面板/调色盘/滚动都不参与布局、永不移动
+                            topBar
+                                .frame(height: 36)
+                                .padding(.horizontal, 12)
+                                .padding(.top, max(geo.safeAreaInsets.top, 8))
+                        }
+                        .zIndex(10)
+                    panel(height: panelHeight)
+                    NativeEditTabBar(selection: $panelTab)
+                        .frame(height: tabHeight)
                 }
-                saveToAlbumButton
-                NativeEditTabBar(selection: $panelTab)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
             }
-            .padding(.horizontal, 14).padding(.vertical, 10)
         }
+        }
+        .confirmationDialog("保存到哪里", isPresented: $showsSaveOptions,
+                            titleVisibility: .visible) {
+            Button("系统相册") { save(to: .system) }
+            Button("APP 内相册") { save(to: .app) }
+            Button("两者都保存") { save(to: .both) }
+            Button("取消", role: .cancel) {}
         }
         .onAppear { scheduleRender() }
         .onChange(of: stock) { _, _ in scheduleRender() }
         .onChange(of: adj) { _, _ in scheduleRender() }
+        .onChange(of: adj.grain) { _, newValue in
+            let linked = 0.3 + 0.5 * min(max(newValue, 0), 1)
+            if abs(adj.grainSize - linked) > 0.001 { adj.grainSize = linked }
+        }
     }
 
     // MARK: 顶栏（取消玻璃胶囊 / 面板名 / 完成黄色胶囊，原生式）
 
+    /// 取消/保存固定位置：左右按钮固定 64×32 尺寸贴边，标题居中叠放
+    /// （标题文字变化不推挤按钮），保存中转圈与「保存」同尺寸不跳动；
+    /// 顶栏不参与面板切换动画，位置恒定、不被遮挡。
     private var topBar: some View {
-        HStack {
-            Button {
-                if showsPalette && panelTab == .style {
-                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                        showsPalette = false
-                    }
-                } else {
-                    dismiss()
-                }
-            } label: {
-                Text("取消").font(.subheadline.bold()).foregroundStyle(.white)
-                    .padding(.horizontal, 18).padding(.vertical, 8)
-                    .liquidGlass(cornerRadius: 999, interactive: true)
-            }
-            .disabled(isSaving)
-            Spacer()
+        ZStack {
             Text(showsPalette && panelTab == .style ? "自定义" : panelTab.label)
-                .font(.headline).foregroundStyle(.white.opacity(0.85))
-            Spacer()
-            Button { save() } label: {
-                if isSaving {
-                    ProgressView().tint(.black)
-                        .padding(.horizontal, 18).padding(.vertical, 8)
-                        .background(Color.sunset, in: Capsule())
-                } else {
-                    Text("保存").font(.subheadline.bold()).foregroundStyle(.black)
-                        .padding(.horizontal, 18).padding(.vertical, 8)
-                        .background(Color.sunset, in: Capsule())
+                .font(.subheadline.bold()).foregroundStyle(.white.opacity(0.85))
+                .lineLimit(1).minimumScaleFactor(0.8)
+                .frame(maxWidth: 140)
+            HStack {
+                Button {
+                    if showsPalette && panelTab == .style {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                            showsPalette = false
+                        }
+                    } else {
+                        dismiss()
+                    }
+                } label: {
+                    Text("取消").font(.footnote.bold()).foregroundStyle(.white)
+                        .lineLimit(1)
+                        .frame(width: 64, height: 32)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
                 }
+                .disabled(isSaving)
+                Spacer(minLength: 8)
+                Button { showsSaveOptions = true } label: {
+                    Group {
+                        if isSaving {
+                            ProgressView().tint(.black)
+                        } else {
+                            Text("保存").font(.footnote.bold()).foregroundStyle(.black)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(width: 64, height: 32)
+                    .background(Color.sunset, in: Capsule())
+                }
+                .disabled(isSaving)
             }
-            .disabled(isSaving)
         }
+        .frame(height: 36)
+        .animation(nil, value: showsPalette)
+        .animation(nil, value: panelTab)
+        .animation(nil, value: isSaving)
     }
 
     // MARK: 面板切换（风格/质感/调整）
+    //
+    // 面板高度由 body 固定传入（下半分区），三页共用同一高度：
+    // 内容超出时只在面板内部 ScrollView 滚动，永不拉大盖图，
+    // 也不挤压顶栏/保存按钮。玻璃底铺满整个固定高度。
+
+    private func panel(height: CGFloat) -> some View {
+        Group {
+            if panelTab == .style && showsPalette {
+                PalettePadView(adj: $adj, compact: true)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: height)
+                    .transition(.opacity)
+            } else {
+                ScrollView(showsIndicators: true) {
+                    panelContent
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                }
+                .frame(height: height)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .liquidGlass(cornerRadius: 26)
+        .glassMorphID("editPanel", in: glassNamespace)
+    }
 
     @ViewBuilder
-    private var panel: some View {
+    private var panelContent: some View {
         switch panelTab {
         case .style:
-            if showsPalette {
-                PalettePadView(adj: $adj)
-                    .padding(16)
-                    .liquidGlass(cornerRadius: 30)
-                    .glassMorphID("editPanel", in: glassNamespace)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-            } else {
-                VStack(spacing: 12) {
-                    StyleThumbnailStrip(
-                        stock: $stock, adj: adj, cubeCache: cubeCache,
-                        baseImage: baseImage,
-                        onCustomize: {
-                            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                                showsPalette = true
-                            }
-                        })
-                    HStack(spacing: 10) {
-                        Text("模拟强度").font(.subheadline).foregroundStyle(.white)
-                            .lineLimit(1)
-                            .frame(width: 84, alignment: .leading)
-                        GuardedSlider(value: $adj.strength, range: 0...0.65)
-                        Text("\(Int((adj.strength / 0.65 * 100).rounded()))")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.75))
-                            .frame(width: 36, alignment: .trailing)
-                    }
+            VStack(spacing: 8) {
+                StyleThumbnailStrip(
+                    stock: $stock, adj: adj, cubeCache: cubeCache,
+                    baseImage: baseImage,
+                    onCustomize: {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                            showsPalette = true
+                        }
+                    })
+                // 模拟强度只留这一处入口（调整页的重复行已删）
+                HStack(spacing: 8) {
+                    Text("模拟强度").font(.footnote).foregroundStyle(.white)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                        .frame(width: 68, alignment: .leading)
+                    GuardedSlider(value: $adj.strength, range: 0...1)
+                        .frame(height: 28)
+                    Text("\(Int((min(max(adj.strength, 0), 1) * 100).rounded()))")
+                        .font(.caption2.monospacedDigit())
+                        .lineLimit(1)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .frame(width: 32, alignment: .trailing)
                 }
-                .padding(16)
-                .liquidGlass(cornerRadius: 30)
-                .glassMorphID("editPanel", in: glassNamespace)
+                .frame(height: 28)
             }
         case .texture:
             texturePanel
         case .adjust:
-            ScrollView(showsIndicators: true) {
-                VStack(spacing: 14) {
-                    parameterPanel
-                    if capture.rawData != nil {
-                        // RAW 模式固定保存两张：胶片成片 + 原始 RAW（无效果）
-                        Label("将保存两张：胶片成片 + RAW 原片（无效果，可后期重调）",
-                              systemImage: "doc.on.doc")
-                            .font(.subheadline)
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 18).padding(.vertical, 12)
-                            .liquidGlass(cornerRadius: 22)
-                    }
+            VStack(spacing: 10) {
+                parameterPanel
+                if capture.rawData != nil {
+                    // RAW 模式固定保存两张：胶片成片 + 原始 RAW（无效果）
+                    Label("将保存两张：胶片成片 + RAW 原片（无效果，可后期重调）",
+                          systemImage: "doc.on.doc")
+                        .font(.footnote)
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12).padding(.vertical, 9)
+                        .liquidGlass(cornerRadius: 18)
                 }
-                .padding(.bottom, 6)
             }
-            .frame(height: 286)
         }
     }
 
     // MARK: 预览（降采样渲染，保证滑动参数不卡）
 
-    private var preview: some View {
+    /// 图片固定占页面 2/3 高度（由 body 传入），完整 scaledToFit
+    /// 显示、不被面板遮挡；提示语以浮层叠在图上，不占布局高度、不挤压任何控件
+    private func preview(height: CGFloat) -> some View {
         ZStack {
             Color.black.opacity(0.5)
             if let previewImage {
                 Image(uiImage: previewImage)
                     .resizable().scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ProgressView().tint(.white).padding(60)
+                ProgressView().tint(.white)
             }
         }
-        .frame(height: 300)
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
         .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
                 .strokeBorder(.white.opacity(0.18), lineWidth: 1))
         .overlay(alignment: .bottomLeading) {
             Text(adj.originalMode ? "原片 · 无模拟" : "\(stock.cameraName) \(stock.name) · \(adj.texture.label)质感\(adj.grainEnabled && adj.texture != .grain ? " · 颗粒" : "")")
-                .font(.caption.bold()).foregroundStyle(.white)
-                .padding(.horizontal, 12).padding(.vertical, 6)
+                .font(.caption2.bold()).foregroundStyle(.white)
+                .lineLimit(1).minimumScaleFactor(0.7)
+                .padding(.horizontal, 10).padding(.vertical, 5)
                 .liquidGlass(cornerRadius: 999)
-                .padding(12)
+                .padding(10)
+        }
+        .overlay(alignment: .top) {
+            if let toast {
+                Text(toast)
+                    .font(.caption).foregroundStyle(.white)
+                    .lineLimit(2).multilineTextAlignment(.center)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .liquidGlass(cornerRadius: 999)
+                    // 提示语在固定顶栏下方，不遮挡取消/保存
+                .padding(.horizontal, 16).padding(.top, 56)
+            }
         }
     }
 
     // MARK: 质感+颗粒（与拍摄页同一原生形式）
 
     private var texturePanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        // 玻璃底与内边距由固定高度面板容器统一提供，这里只排内容
+        VStack(alignment: .leading, spacing: 8) {
             Label("质感", systemImage: "camera.aperture")
-                .font(.subheadline.bold()).foregroundStyle(.white)
+                .font(.footnote.bold()).foregroundStyle(.white)
+                .lineLimit(1)
             TextureControlsView(adj: $adj)
         }
-        .padding(16)
-        .liquidGlass(cornerRadius: 26)
-        .glassMorphID("editPanel", in: glassNamespace)
     }
 
-    // MARK: 参数面板（数值实时显示）
+    // MARK: 参数面板（数值实时显示，紧凑行高；玻璃底由面板容器提供）
+    //
+    // 精简后只保留：曝光/对比/饱和/光圈、颗粒（一根滑杆）、
+    // Halation/暗角/漏光、原片/锐化/日期戳/水印开关、重置。
+    // 模拟强度只在风格页调，不在此重复。
+
+    /// 颗粒合并为一根滑杆：0 = 关颗粒，>0 开颗粒；
+    /// 大小随强度联动写回（grainSize = 0.3 + 0.5 * grain），
+    /// 质感页颗粒档改强度时由 body 的 onChange 同步同一公式。
+    private var grainBinding: Binding<Double> {
+        Binding(
+            get: { adj.grainEnabled ? min(max(adj.grain, 0), 1) : 0 },
+            set: { newValue in
+                let v = min(max(newValue, 0), 1)
+                adj.grain = v
+                adj.grainSize = 0.3 + 0.5 * v
+                adj.grainEnabled = v > 0.01
+            })
+    }
+
+    /// 清晰/锐化合并为一个锐化开关：开 = sharpeningEnabled 且清掉
+    /// clarity（避免柔和/清晰与锐化互相打架）；关 = 两者都关，
+    /// 但保留负 clarity 的柔和效果。拍摄页带来的正 clarity 也显示为开。
+    private var sharpeningBinding: Binding<Bool> {
+        Binding(
+            get: { adj.sharpeningEnabled || adj.clarity > 0.2 },
+            set: { on in
+                adj.sharpeningEnabled = on
+                adj.clarity = on ? 0 : min(adj.clarity, 0)
+            })
+    }
 
     private var parameterPanel: some View {
-        VStack(spacing: 4) {
-            paramRow("模拟强度", value: $adj.strength, range: 0...0.65,
-                     format: { "\(Int(($0 / 0.65 * 100).rounded()))" })
+        VStack(spacing: 2) {
             paramRow("曝光", value: $adj.exposure, range: -2...2,
                      format: { String(format: "%+.1f EV", $0) })
             paramRow("对比", value: $adj.contrast, range: 0.7...1.3,
@@ -263,87 +361,61 @@ struct EditView: View {
                      format: { String(format: "%.2f", $0) })
             paramRow("光圈", value: $adj.aperture, range: 1.4...16,
                      format: { String(format: "ƒ/%.1f", $0) })
-            Divider().overlay(.white.opacity(0.15)).padding(.vertical, 6)
-            paramRow("颗粒强度", value: $adj.grain, range: 0...1, format: percent)
-            paramRow("颗粒大小", value: $adj.grainSize, range: 0...1, format: percent)
+            Divider().overlay(.white.opacity(0.15)).padding(.vertical, 3)
+            paramRow("颗粒", value: grainBinding, range: 0...1, format: percent)
             paramRow("Halation", value: $adj.halation, range: 0...1, format: percent)
             paramRow("暗角", value: $adj.vignette, range: 0...1, format: percent)
             paramRow("漏光", value: $adj.lightLeak, range: 0...1, format: percent)
-            Toggle(isOn: $adj.originalMode) {
-                Text("原片（关模拟直拍）").font(.subheadline)
-            }
-            .tint(Color.sunset)
-            .padding(.top, 6)
-            Toggle(isOn: $adj.sharpeningEnabled) {
-                Text("锐化").font(.subheadline)
-            }
-            .tint(Color.sunset)
-            Toggle(isOn: $adj.dateStamp) {
-                Text("日期戳").font(.subheadline)
-            }
-            .tint(Color.sunset)
-            .padding(.top, 6)
-            Toggle(isOn: $adj.watermark) {
-                Text("水印").font(.subheadline)
-            }
-            .tint(Color.sunset)
+            Divider().overlay(.white.opacity(0.15)).padding(.vertical, 3)
+            toggleRow("原片（关模拟直拍）", isOn: $adj.originalMode)
+            toggleRow("锐化", isOn: sharpeningBinding)
+            toggleRow("日期戳", isOn: $adj.dateStamp)
+            toggleRow("水印", isOn: $adj.watermark)
             Button {
                 adj = FilmAdjustments()
                 Haptics.impact(.medium)
             } label: {
                 Label("重置参数", systemImage: "arrow.counterclockwise")
-                    .font(.subheadline)
+                    .font(.footnote)
+                    .lineLimit(1)
             }
             .foregroundStyle(Color.sunset)
-            .padding(.top, 8)
+            .frame(height: 30)
+            .padding(.top, 2)
         }
         .foregroundStyle(.white)
-        .padding(16)
-        .liquidGlass(cornerRadius: 26)
-        .glassMorphID("editPanel", in: glassNamespace)
     }
 
-    /// 明确的保存按钮：把编辑结果存进手机系统相册（新照片，不覆盖原图）
-    private var saveToAlbumButton: some View {
-        Button { save() } label: {
-            HStack(spacing: 8) {
-                if isSaving {
-                    ProgressView().tint(.black)
-                    Text("保存中…")
-                } else {
-                    Image(systemName: "square.and.arrow.down")
-                    Text("保存到系统相册")
-                }
-            }
-            .font(.headline).foregroundStyle(.black)
-            .lineLimit(1)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 13)
-            .background(Color.sunset, in: Capsule())
+    private func toggleRow(_ title: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            Text(title).font(.footnote).lineLimit(1).minimumScaleFactor(0.8)
         }
-        .disabled(isSaving)
-        .opacity(isSaving ? 0.7 : 1)
-        .accessibilityLabel("保存到系统相册")
+        .tint(Color.sunset)
+        .frame(height: 30)
     }
 
-    private func percent(_ v: Double) -> String { "\(Int((v * 100).rounded()))" }
+    private func percent(_ v: Double) -> String {
+        "\(Int((min(max(v, 0), 1) * 100).rounded()))"
+    }
 
+    /// 紧凑滑杆行：行高 28、标签 footnote、数值 caption2，
+    /// 标签/数值固定宽度且单行缩放，文字不重叠；防误触沿用 GuardedSlider
     private func paramRow(_ title: String, value: Binding<Double>,
                           range: ClosedRange<Double>,
                           format: @escaping (Double) -> String) -> some View {
-        HStack(spacing: 10) {
-            Text(title).font(.subheadline)
-                .lineLimit(1).minimumScaleFactor(0.8)
-                .frame(width: 84, alignment: .leading)
+        HStack(spacing: 8) {
+            Text(title).font(.footnote)
+                .lineLimit(1).minimumScaleFactor(0.75)
+                .frame(width: 68, alignment: .leading)
             GuardedSlider(value: value, range: range)
+                .frame(height: 28)
             Text(format(value.wrappedValue))
-                .font(.caption.monospacedDigit())
-                .lineLimit(1)
+                .font(.caption2.monospacedDigit())
+                .lineLimit(1).minimumScaleFactor(0.8)
                 .foregroundStyle(.white.opacity(0.75))
-                .frame(width: 58, alignment: .trailing)
+                .frame(width: 46, alignment: .trailing)
         }
-        .frame(minHeight: 32)
-        .padding(.vertical, 2)
+        .frame(height: 28)
     }
 
     // MARK: 渲染与保存
@@ -372,7 +444,7 @@ struct EditView: View {
         }
     }
 
-    private func save() {
+    private func save(to destination: SaveDestination) {
         guard !isSaving else { return }
         isSaving = true
         toast = "冲洗保存中…"
@@ -382,12 +454,14 @@ struct EditView: View {
         // RAW 模式必存原片：编辑只生成新成片，RAW 数据原样保存、永不被覆盖
         let rawData = capture.rawData
         Task.detached(priority: .userInitiated) {
-            guard await PhotoSaver.requestAuthorization() else {
-                await MainActor.run {
-                    isSaving = false
-                    toast = "相册权限未开启，请在系统设置里允许访问照片"
+            if destination != .app {
+                guard await PhotoSaver.requestAuthorization() else {
+                    await MainActor.run {
+                        isSaving = false
+                        toast = "相册权限未开启，请在系统设置里允许访问照片"
+                    }
+                    return
                 }
-                return
             }
             let processed = FilmProcessor.shared.process(
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
@@ -403,13 +477,20 @@ struct EditView: View {
                 return
             }
             do {
-                try await PhotoSaver.save(stillJPEG: jpeg, liveMovieURL: liveURL,
-                                          stock: currentStock, adj: currentAdj,
-                                          cubeLUT: lut, rawData: rawData)
+                if destination != .app {
+                    try await PhotoSaver.save(stillJPEG: jpeg, liveMovieURL: liveURL,
+                                              stock: currentStock, adj: currentAdj,
+                                              cubeLUT: lut, rawData: rawData)
+                }
+                if destination != .system {
+                    try Self.saveToAppAlbum(jpeg: jpeg, rawData: rawData)
+                }
                 await MainActor.run {
                     isSaving = false
                     Haptics.success()
-                    toast = "已保存到系统相册"
+                    toast = destination == .app ? "已保存到 APP 内相册"
+                        : destination == .both ? "已保存到系统相册和 APP 内相册"
+                        : "已保存到系统相册"
                     // 让用户看清保存成功再返回
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
                         dismiss()
@@ -421,6 +502,21 @@ struct EditView: View {
                     toast = "保存失败：\(error.localizedDescription)"
                 }
             }
+        }
+    }
+    /// APP 内相册：存 Documents/AppAlbum
+    private static func saveToAppAlbum(jpeg: Data, rawData: Data?) throws {
+        let dir = FileManager.default.urls(for: .documentDirectory,
+                                           in: .userDomainMask)[0]
+            .appendingPathComponent("AppAlbum", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir,
+                                                withIntermediateDirectories: true)
+        let base = PhotoSaver.nextBaseFilename()
+        try jpeg.write(to: dir.appendingPathComponent("\(base).JPG"),
+                       options: .atomic)
+        if let rawData {
+            try rawData.write(to: dir.appendingPathComponent("\(base).DNG"),
+                              options: .atomic)
         }
     }
 }

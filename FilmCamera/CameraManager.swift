@@ -1,8 +1,10 @@
 import AVFoundation
 import CoreImage
+import CoreLocation
 import Photos
 import UIKit
 import AudioToolbox
+import VideoToolbox
 
 /// 像素档位：默认 24MP（清晰与速度平衡），可切 12MP（快）/ 48MP（满血）
 enum PhotoResolution: Int, CaseIterable, Identifiable {
@@ -66,6 +68,83 @@ struct CapturedPhoto: Identifiable {
     /// 拍摄画幅（宽/高，竖屏如 3/4、1、9/16）；nil = 不裁切。
     /// 编辑页按此中心裁切成片，RAW 原片数据本身不裁。
     var cropAspect: CGFloat? = nil
+    /// 拍摄瞬间的位置（定位开关开且有新鲜定位时），保存时写入相册资产
+    var location: CLLocation? = nil
+}
+
+/// 定位跟踪：开关读 UserDefaults "setLocation"（默认开，设置页写该 key）。
+/// 相机启动/拍照/录制/保存时 refresh()：未授权则请求 WhenInUse，
+/// 已授权则持续更新，latestLocation 只给 5 分钟内的新鲜位置。
+/// CLLocationManager 只在主线程创建/操作（回调需要 runloop），
+/// latestLocation 加锁供会话/保存后台线程读。
+final class LocationTracker: NSObject, CLLocationManagerDelegate {
+    static let shared = LocationTracker()
+    private var manager: CLLocationManager?
+    private let lock = NSLock()
+    private var last: CLLocation?
+
+    static var isEnabled: Bool {
+        UserDefaults.standard.object(forKey: "setLocation") as? Bool ?? true
+    }
+
+    var latestLocation: CLLocation? {
+        guard Self.isEnabled else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        guard let last, last.horizontalAccuracy >= 0,
+              abs(last.timestamp.timeIntervalSinceNow) < 300 else { return nil }
+        return last
+    }
+
+    /// 主线程确保 manager 存在（delegate 回调走主 runloop）
+    private func ensureManager() -> CLLocationManager {
+        if let manager { return manager }
+        let m = CLLocationManager()
+        m.delegate = self
+        m.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+        m.distanceFilter = 10
+        manager = m
+        return m
+    }
+
+    func refresh() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let m = self.ensureManager()
+            guard Self.isEnabled else {
+                m.stopUpdatingLocation()
+                return
+            }
+            switch m.authorizationStatus {
+            case .notDetermined:
+                m.requestWhenInUseAuthorization()
+            case .authorizedWhenInUse, .authorizedAlways:
+                m.startUpdatingLocation()
+            default:
+                break   // 拒绝/受限：静默无定位，不打扰拍摄
+            }
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager,
+                         didUpdateLocations locations: [CLLocation]) {
+        guard let loc = locations.last else { return }
+        lock.lock(); last = loc; lock.unlock()
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        if Self.isEnabled,
+           manager.authorizationStatus == .authorizedWhenInUse
+            || manager.authorizationStatus == .authorizedAlways {
+            manager.startUpdatingLocation()
+        }
+    }
+}
+
+extension CLLocation {
+    /// ISO 6709 字符串（视频 location metadata 用），如 +31.2304+121.4737/
+    var iso6709String: String {
+        String(format: "%+.6f%+.6f/", coordinate.latitude, coordinate.longitude)
+    }
 }
 
 /// 相机核心：AVCaptureSession + 实时帧回调（胶片预览）+ 像素可切换/HDR/Live/RAW 拍照。
@@ -107,6 +186,13 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var isRecording = false
     @Published var recordingSeconds = 0
     @Published var videoFormat: VideoFormatOption = .hd30
+    /// 当前视频格式是否真正以 HDR（HLG/Dolby Vision）录制，降级 SDR 时为 false
+    @Published var videoHDRActive = false
+    /// 原片模式/锐化开关（ContentView 需把 adj.originalMode / adj.sharpeningEnabled
+    /// 同步进来，见 setOriginalMode）：决定拍照 qualityPrioritization，
+    /// 原片预览也应据此直通原帧（预览管线在 ContentView）。
+    var originalMode = false
+    var sharpeningEnabled = false
     @Published var torchOn = false
     /// 启动状态机：首帧只渲染 UI，start() 后才碰相机硬件
     enum State: Equatable { case idle, requestingPermission, configuring, running, denied, failed(String) }
@@ -147,6 +233,17 @@ final class CameraManager: NSObject, ObservableObject {
     private var queueLiveEnabled = true
     private var queueVideoMode = false
     private var queueVideoFormat: VideoFormatOption = .hd30
+    private var queueOriginalMode = false
+    private var queueSharpeningEnabled = false
+    private var queueVideoHDRActive = false
+    /// 成片连接旋转角（会话队列副本）：随设备物理方向变，竖拍 90/横拍 0 或 180。
+    /// 预览连接恒 90（UI 竖屏锁定），只有照片/视频连接跟随设备方向。
+    private var queueCaptureRotationAngle: CGFloat = 90
+    /// 连接层是否已做前置镜像（支持时为 true，帧/成片不再手动翻转，防双重镜像）
+    private var previewMirroredByConnection = false
+    private var photoMirroredByConnection = false
+    private var pendingLocation: CLLocation?
+    private var pendingCropAspect: CGFloat?
     private var lastZoomApplied: CGFloat = 0
     private var lastExposureApplied: Float = .nan
 
@@ -192,6 +289,82 @@ final class CameraManager: NSObject, ObservableObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(sessionInterruptionEnded(_:)),
             name: AVCaptureSession.interruptionEndedNotification, object: session)
+        // 设备物理方向感知：UI 竖屏锁定也要知道横拍，成片方向才对
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(deviceOrientationChanged),
+            name: UIDevice.orientationDidChangeNotification, object: nil)
+        if let angle = Self.rotationAngle(for: UIDevice.current.orientation) {
+            queueCaptureRotationAngle = angle
+        }
+    }
+
+    /// 设备方向 -> 成片连接 rotationAngle（与旧 videoOrientation 映射等价）：
+    /// 竖拍 90、倒置 270、横拍（home 在右/左）0/180；平放/未知返回 nil 保持上次。
+    static func rotationAngle(for orientation: UIDeviceOrientation) -> CGFloat? {
+        switch orientation {
+        case .portrait: return 90
+        case .portraitUpsideDown: return 270
+        case .landscapeLeft: return 0
+        case .landscapeRight: return 180
+        default: return nil
+        }
+    }
+
+    @objc private func deviceOrientationChanged() {
+        guard let angle = Self.rotationAngle(for: UIDevice.current.orientation) else { return }
+        sessionQueue.async {
+            guard angle != self.queueCaptureRotationAngle else { return }
+            self.queueCaptureRotationAngle = angle
+            BootLog.write("device orientation -> capture rotationAngle \(angle)")
+            // 录制中不改方向（会毁掉正在录的视频），下次录制/拍照时生效
+            guard self.isConfigured, !self.movieOutput.isRecording else { return }
+            self.session.beginConfiguration()
+            self.applyConnectionSettings()
+            self.session.commitConfiguration()
+        }
+    }
+
+    /// 统一设置三条连接的方向与镜像（会话队列调用，调用方负责 begin/commit，
+    /// startRecording/capturePhoto 里单独调用时系统允许直接改连接属性）：
+    /// - 预览（videoOutput）恒竖屏 90，UI 竖屏锁定不跟随横拍；
+    /// - 照片/视频连接跟随设备物理方向，横拍成片就是横图；
+    /// - 前置镜像只在连接层做一次（isVideoMirrored），预览帧/成片/Live/视频
+    ///   全部一致；连接不支持镜像时才回退帧/成片手动翻转（见回调处标志）。
+    private func applyConnectionSettings() {
+        let mirror = currentPosition == .front && queueMirrorFront
+        if let conn = videoOutput.connection(with: .video) {
+            if conn.isVideoRotationAngleSupported(90) { conn.videoRotationAngle = 90 }
+            conn.automaticallyAdjustsVideoMirroring = false
+            previewMirroredByConnection = conn.isVideoMirroringSupported
+            if conn.isVideoMirroringSupported { conn.isVideoMirrored = mirror }
+        }
+        if let conn = photoOutput.connection(with: .video) {
+            if conn.isVideoRotationAngleSupported(queueCaptureRotationAngle) {
+                conn.videoRotationAngle = queueCaptureRotationAngle
+            }
+            conn.automaticallyAdjustsVideoMirroring = false
+            photoMirroredByConnection = conn.isVideoMirroringSupported
+            if conn.isVideoMirroringSupported { conn.isVideoMirrored = mirror }
+        }
+        if let conn = movieOutput.connection(with: .video) {
+            if conn.isVideoRotationAngleSupported(queueCaptureRotationAngle) {
+                conn.videoRotationAngle = queueCaptureRotationAngle
+            }
+            conn.automaticallyAdjustsVideoMirroring = false
+            if conn.isVideoMirroringSupported { conn.isVideoMirrored = mirror }
+        }
+    }
+
+    /// 原片/锐化同步入口（ContentView 在 adj 变化时调用）：
+    /// 决定拍照 qualityPrioritization（原片无锐化=.speed 绕开 Deep Fusion）。
+    func setOriginalMode(_ original: Bool, sharpeningEnabled sharpen: Bool) {
+        originalMode = original
+        sharpeningEnabled = sharpen
+        sessionQueue.async {
+            self.queueOriginalMode = original
+            self.queueSharpeningEnabled = sharpen
+        }
     }
 
     @objc private func sessionRuntimeError(_ note: Notification) {
@@ -234,6 +407,7 @@ final class CameraManager: NSObject, ObservableObject {
         guard state == .idle || state == .denied || { if case .failed = state { return true }; return false }() else {
             BootLog.write("camera.start ignored, state=\(state)"); return
         }
+        LocationTracker.shared.refresh()   // 定位开关开时请求/启动定位
         BootLog.write("camera.start, auth=\(AVCaptureDevice.authorizationStatus(for: .video).rawValue)")
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
@@ -266,12 +440,15 @@ final class CameraManager: NSObject, ObservableObject {
     private func syncQueueCopies() {
         let res = resolution, raw = rawEnabled, stab = stabilization
         let mirror = mirrorFront, live = livePhotoEnabled
+        let original = originalMode, sharpen = sharpeningEnabled
         sessionQueue.async {
             self.queueResolution = res
             self.queueRawEnabled = raw
             self.queueStabilization = stab
             self.queueMirrorFront = mirror
             self.queueLiveEnabled = live
+            self.queueOriginalMode = original
+            self.queueSharpeningEnabled = sharpen
         }
     }
 
@@ -342,19 +519,16 @@ final class CameraManager: NSObject, ObservableObject {
         // 拍照时 photoQualityPrioritization = .quality 即开启最强 HDR/Deep Fusion。
         photoOutput.maxPhotoQualityPrioritization = .quality
 
-        for output in [videoOutput, photoOutput] as [AVCaptureOutput] {
-            if let conn = output.connection(with: .video),
-               conn.isVideoRotationAngleSupported(90) {
-                conn.videoRotationAngle = 90   // 竖屏
-            }
-        }
+        applyConnectionSettings()
         // 若进入视频模式时相机还没就绪，configure 时一并挂 movie 输出
         if queueVideoMode {
             if session.canAddOutput(movieOutput) { session.addOutput(movieOutput) }
-            applyVideoFormat(queueVideoFormat)
-            if let conn = movieOutput.connection(with: .video),
-               conn.isVideoRotationAngleSupported(90) {
-                conn.videoRotationAngle = 90
+            let result = applyVideoFormat(queueVideoFormat)
+            applyConnectionSettings()
+            if !result.hdr {
+                DispatchQueue.main.async {
+                    self.onVideoMessage?("当前镜头/格式不支持 HDR 视频，已用 SDR 录制")
+                }
             }
         }
         // 防抖：拍照随 Live，视频按偏好
@@ -643,18 +817,15 @@ final class CameraManager: NSObject, ObservableObject {
         if photoOutput.isAppleProRAWSupported {
             photoOutput.isAppleProRAWEnabled = queueRawEnabled
         }
-        for output in [videoOutput, photoOutput] as [AVCaptureOutput] {
-            if let conn = output.connection(with: .video),
-               conn.isVideoRotationAngleSupported(90) {
-                conn.videoRotationAngle = 90
-            }
-        }
+        applyConnectionSettings()
         // 视频模式换镜头后恢复视频 format（applyFormat 刚按拍照档位设过）
         if queueVideoMode {
-            applyVideoFormat(queueVideoFormat)
-            if let conn = movieOutput.connection(with: .video),
-               conn.isVideoRotationAngleSupported(90) {
-                conn.videoRotationAngle = 90
+            let result = applyVideoFormat(queueVideoFormat)
+            applyConnectionSettings()
+            if !result.hdr {
+                DispatchQueue.main.async {
+                    self.onVideoMessage?("当前镜头/格式不支持 HDR 视频，已用 SDR 录制")
+                }
             }
         }
         // 新镜头重新应用防抖等级（不支持时降级提示）
@@ -666,7 +837,13 @@ final class CameraManager: NSObject, ObservableObject {
 
     func setMirrorFront(_ enabled: Bool) {
         mirrorFront = enabled
-        sessionQueue.async { self.queueMirrorFront = enabled }
+        sessionQueue.async {
+            self.queueMirrorFront = enabled
+            guard self.isConfigured else { return }
+            self.session.beginConfiguration()
+            self.applyConnectionSettings()
+            self.session.commitConfiguration()
+        }
     }
 
     func switchCamera() {
@@ -788,7 +965,15 @@ final class CameraManager: NSObject, ObservableObject {
         let wantRaw = rawEnabled && rawSupported
         let wantLive = livePhotoEnabled && !wantRaw
         let hdr = hdrEnabled, flash = flashMode
-        BootLog.write("capturePhoto resolution=\(resolution.label) raw=\(wantRaw) live=\(wantLive) hdr=\(hdrEnabled) zoom=\(zoom)")
+        let original = originalMode, sharpen = sharpeningEnabled
+        // 拍摄瞬间方向/位置/画幅在主线程定格：横拍时画幅宽高互换
+        // （3:4 横拍裁 4:3，不把横图裁成竖图），位置取最新新鲜定位
+        let captureAngle = Self.rotationAngle(for: UIDevice.current.orientation)
+        LocationTracker.shared.refresh()
+        let captureLocation = LocationTracker.shared.latestLocation
+        let isLandscape = captureAngle == 0 || captureAngle == 180
+        let aspect = captureAspect.map { isLandscape && $0 > 0 ? 1 / $0 : $0 }
+        BootLog.write("capturePhoto resolution=\(resolution.label) raw=\(wantRaw) live=\(wantLive) hdr=\(hdrEnabled) original=\(original) sharpen=\(sharpen) angle=\(String(describing: captureAngle)) zoom=\(zoom)")
         sessionQueue.async {
             guard self.session.isRunning,
                   self.photoOutput.connection(with: .video)?.isActive == true else {
@@ -798,6 +983,10 @@ final class CameraManager: NSObject, ObservableObject {
                 }
                 return
             }
+            if let captureAngle { self.queueCaptureRotationAngle = captureAngle }
+            self.applyConnectionSettings()   // 照片/Live 连接方向=拍摄瞬间设备方向
+            self.pendingLocation = captureLocation
+            self.pendingCropAspect = aspect
             // RAW/ProRAW：raw 像素格式 + 处理后 HEVC 双路输出，编辑页用 RAW 重新影调。
             // ProRAW 在 16 Pro 主摄可达 48MP；普通 Bayer RAW 系统会自行限尺寸，
             // maxPhotoDimensions 仍按当前档位传，系统取可达值，不会因此报错。
@@ -817,7 +1006,16 @@ final class CameraManager: NSObject, ObservableObject {
                 settings = AVCapturePhotoSettings()
             }
             settings.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions
-            settings.photoQualityPrioritization = hdr ? .quality : .balanced  // HDR 开=质量优先
+            // HDR/去锐化真有效：
+            // - 原片+锐化开 = .quality（多帧 Deep Fusion/HDR 层次，锐利）；
+            // - 原片+锐化关 = .speed（绕开 Deep Fusion 的锐化/多帧融合，油润）；
+            // - 模拟模式按 HDR 开关：开=.quality（Smart HDR 层次），
+            //   关=.speed（真关多帧锐化，不用 .balanced 假装关）。
+            // 注意 .speed 在部分档位可能限制实际像素/无 Live 高质量融合，真机验证。
+            settings.photoQualityPrioritization = original
+                ? (sharpen ? .quality : .speed)
+                : (hdr ? .quality : .speed)
+            BootLog.write("photoQualityPrioritization=\(settings.photoQualityPrioritization.rawValue)")
             if let device = self.device, device.hasFlash,
                self.photoOutput.supportedFlashModes.contains(flash) {
                 settings.flashMode = flash
@@ -849,6 +1047,8 @@ final class CameraManager: NSObject, ObservableObject {
                     self.currentCaptureID = nil
                     self.pendingRawData = nil
                     self.pendingLiveURL = nil
+                    self.pendingLocation = nil
+                    self.pendingCropAspect = nil
                     DispatchQueue.main.async {
                         self.isCapturing = false
                         self.errorMessage = "拍照超时，请重试"
@@ -872,8 +1072,10 @@ final class CameraManager: NSObject, ObservableObject {
                                     liveURL: pendingLiveURL,
                                     size: still.size,
                                     isRAW: pendingRawData != nil,
-                                    cropAspect: captureAspect)
+                                    cropAspect: pendingCropAspect ?? captureAspect,
+                                    location: pendingLocation)
         pendingStill = nil; pendingRawData = nil; pendingLiveURL = nil
+        pendingLocation = nil; pendingCropAspect = nil
         expectingLive = false; expectingRaw = false
         DispatchQueue.main.async {
             self.isCapturing = false
@@ -891,16 +1093,25 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                        didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        // 明确指定输入色彩空间 sRGB（与 applyFormat 锁定的 activeColorSpace 一致），
-        // 不依赖像素缓冲附件猜测，避免附件缺失/为 HLG 时被错误解码导致过曝发红。
+        // 输入色彩空间按帧附件判定：拍照/视频 SDR 时 applyFormat/applyVideoFormat
+        // 锁定 sRGB；视频 HDR 时帧为 HLG 编码，必须按 HLG 解码再由 CI 转 sRGB 显示，
+        // 否则预览过曝发红。附件缺失时回退 sRGB（拍照路径恒 sRGB）。
+        let attachments = CVBufferCopyAttachments(pixelBuffer, .shouldPropagate)
+            as? [String: Any]
+        let isHLG = (attachments?[kCVImageBufferTransferFunctionKey as String] as? String)
+            == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String)
+        let frameColorSpace = isHLG
+            ? (CGColorSpace(name: CGColorSpace.itur_2100_HLG)
+               ?? CGColorSpaceCreateDeviceRGB())
+            : CGColorSpaceCreateDeviceRGB()
         var image = CIImage(cvPixelBuffer: pixelBuffer, options: [
-            .colorSpace: CGColorSpaceCreateDeviceRGB()])
+            .colorSpace: frameColorSpace])
         if !loggedFirstFrameAttachments {
             loggedFirstFrameAttachments = true
-            let attachments = CVBufferCopyAttachments(pixelBuffer, .shouldPropagate)
-            BootLog.write("first frame pixelFormat=\(CVPixelBufferGetPixelFormatType(pixelBuffer)) attachments=\(String(describing: attachments))")
+            BootLog.write("first frame pixelFormat=\(CVPixelBufferGetPixelFormatType(pixelBuffer)) hlg=\(isHLG) attachments=\(String(describing: attachments))")
         }
-        if currentPosition == .front && queueMirrorFront {
+        // 前置镜像已在连接层做时帧已镜像，不再手动翻（防双重镜像）；不支持时才手动
+        if currentPosition == .front && queueMirrorFront && !previewMirroredByConnection {
             image = image.transformed(by: CGAffineTransform(scaleX: -1, y: 1)
                 .translatedBy(x: -image.extent.width, y: 0))
         }
@@ -971,9 +1182,11 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             }
             return
         }
+        // EXIF orientation 一次性应用到像素（横拍/倒置/前置镜像方向都在里面），
+        // 之后像素已转正；保存层再归一化写 orientation=1/无方向元数据，防双重旋转。
         var oriented = ci.oriented(forExifOrientation: Int32(photo.metadata[kCGImagePropertyOrientation as String] as? Int ?? 1))
-        if currentPosition == .front && queueMirrorFront {
-            // 镜像前置：成片与预览一致镜像（原生镜像前置行为）
+        if currentPosition == .front && queueMirrorFront && !photoMirroredByConnection {
+            // 连接不支持镜像时的回退：手动翻成与预览一致的镜像自拍
             oriented = oriented.transformed(by: CGAffineTransform(scaleX: -1, y: 1)
                 .translatedBy(x: -oriented.extent.width, y: 0))
         }
@@ -1016,12 +1229,16 @@ extension CameraManager {
                 if self.session.canAddOutput(self.movieOutput) {
                     self.session.addOutput(self.movieOutput)
                 }
-                self.applyVideoFormat(format)
-                if let conn = self.movieOutput.connection(with: .video),
-                   conn.isVideoRotationAngleSupported(90) {
-                    conn.videoRotationAngle = 90
+                let result = self.applyVideoFormat(format)
+                self.applyConnectionSettings()
+                DispatchQueue.main.async {
+                    self.onVideoMessage?(result.hdr
+                        ? "视频模式 · HDR（Dolby Vision）"
+                        : "当前镜头/格式不支持 HDR 视频，已用 SDR 录制")
                 }
             } else {
+                self.queueVideoHDRActive = false
+                DispatchQueue.main.async { self.videoHDRActive = false }
                 if self.session.outputs.contains(self.movieOutput) {
                     self.session.removeOutput(self.movieOutput)
                 }
@@ -1035,6 +1252,7 @@ extension CameraManager {
                                      resolution: self.queueResolution)
                     self.refreshCapabilities(device: device)
                 }
+                self.applyConnectionSettings()
             }
             self.applyStabilization(self.effectiveStabilization, notify: false)
             self.session.commitConfiguration()
@@ -1053,26 +1271,34 @@ extension CameraManager {
         sessionQueue.async {
             self.queueVideoFormat = option
             self.session.beginConfiguration()
-            let ok = self.applyVideoFormat(option)
-            if let conn = self.movieOutput.connection(with: .video),
-               conn.isVideoRotationAngleSupported(90) {
-                conn.videoRotationAngle = 90
-            }
+            let result = self.applyVideoFormat(option)
+            self.applyConnectionSettings()
             self.applyStabilization(self.effectiveStabilization, notify: false)
             self.session.commitConfiguration()
             DispatchQueue.main.async {
-                self.onVideoMessage?(ok ? "视频格式 \(option.label)"
-                                        : "当前镜头不支持 \(option.label)，已用最接近的格式")
+                let hdrText = result.hdr ? " · HDR" : " · SDR（当前镜头不支持 HDR）"
+                self.onVideoMessage?(result.exact
+                    ? "视频格式 \(option.label)\(hdrText)"
+                    : "当前镜头不支持 \(option.label)，已用最接近的格式\(hdrText)")
             }
         }
     }
 
+    /// 视频格式应用结果：尺寸是否精确匹配 + 是否真正 HDR 录制
+    struct VideoFormatResult { var exact: Bool; var hdr: Bool }
+
     /// 按视频格式选 device format（会话队列调用，调用方已 beginConfiguration）：
-    /// 优先尺寸精确匹配且帧率范围覆盖目标 fps，其次尺寸不小于目标的最小者。
+    /// 尺寸/fps 逻辑不回退（精确匹配优先，其次不小于目标的最小者，4K60 照旧），
+    /// 同等尺寸下优先支持 HLG 的 format 以录 Dolby Vision HDR：
+    /// activeColorSpace=.hlgBT2020 + isVideoHDREnabled，movie 输出 HEVC Main10，
+    /// 系统自动写 Dolby Vision 元数据。不支持 HLG 时降级 SDR sRGB 并由调用方 toast。
+    /// Apple Log 不当 HDR 用（是后期调色格式，直出灰片），只认 HLG。
+    /// iOS 17 deployment target：.hlgBT2020/isVideoHDRSupported 均 iOS 14+，无需 guard；
+    /// .appleLog 为 iOS 17+ 亦可用，但本管线不选它。
     @discardableResult
-    private func applyVideoFormat(_ option: VideoFormatOption) -> Bool {
-        guard let device else { return false }
-        var best: (format: AVCaptureDevice.Format, score: Double)?
+    private func applyVideoFormat(_ option: VideoFormatOption) -> VideoFormatResult {
+        guard let device else { return VideoFormatResult(exact: false, hdr: false) }
+        var best: (format: AVCaptureDevice.Format, score: Double, hdr: Bool)?
         for format in device.formats {
             let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             guard dims.width >= option.width, dims.height >= option.height else { continue }
@@ -1080,11 +1306,16 @@ extension CameraManager {
                 $0.maxFrameRate >= option.fps - 0.5
             }
             guard fpsOK else { continue }
+            let hdrCapable = format.supportedColorSpaces.contains(.hlgBT2020)
+                && format.isVideoHDRSupported
             let excess = Double(dims.width - option.width) + Double(dims.height - option.height)
-            let score = excess + (dims.width == option.width && dims.height == option.height ? 0 : 10000)
-            if best == nil || score < best!.score { best = (format, score) }
+            // HDR 只作同尺寸 tiebreak（-0.5），绝不为 HDR 牺牲尺寸/fps 档位
+            let score = excess
+                + (dims.width == option.width && dims.height == option.height ? 0 : 10000)
+                - (hdrCapable ? 0.5 : 0)
+            if best == nil || score < best!.score { best = (format, score, hdrCapable) }
         }
-        guard let best else { return false }
+        guard let best else { return VideoFormatResult(exact: false, hdr: false) }
         do {
             try device.lockForConfiguration()
             device.activeFormat = best.format
@@ -1092,18 +1323,47 @@ extension CameraManager {
             device.activeVideoMinFrameDuration = duration
             device.activeVideoMaxFrameDuration = duration
             device.automaticallyAdjustsVideoHDREnabled = false
-            if best.format.isVideoHDRSupported { device.isVideoHDREnabled = false }
-            if best.format.supportedColorSpaces.contains(.sRGB) {
-                device.activeColorSpace = .sRGB
+            if best.hdr {
+                // 先切 HLG 色彩空间再开 HDR，避免 sRGB 下开 HDR 抛 ObjC 异常
+                device.activeColorSpace = .hlgBT2020
+                device.isVideoHDREnabled = true
+            } else {
+                if best.format.isVideoHDRSupported { device.isVideoHDREnabled = false }
+                if best.format.supportedColorSpaces.contains(.sRGB) {
+                    device.activeColorSpace = .sRGB
+                }
             }
             device.unlockForConfiguration()
         } catch {
             BootLog.write("applyVideoFormat lock failed: \(error)")
-            return false
+            return VideoFormatResult(exact: false, hdr: false)
         }
+        queueVideoHDRActive = best.hdr
+        DispatchQueue.main.async { self.videoHDRActive = best.hdr }
+        applyMovieOutputSettings(hdr: best.hdr)
         let dims = CMVideoFormatDescriptionGetDimensions(best.format.formatDescription)
-        BootLog.write("videoFormat \(option.label) actual \(dims.width)x\(dims.height) fps=\(option.fps) exact=\(best.score < 10000)")
-        return best.score < 10000
+        let exact = dims.width == option.width && dims.height == option.height
+        BootLog.write("videoFormat \(option.label) actual \(dims.width)x\(dims.height) fps=\(option.fps) exact=\(exact) hdr=\(best.hdr) colorSpace=\(device.activeColorSpace.rawValue)")
+        return VideoFormatResult(exact: exact, hdr: best.hdr)
+    }
+
+    /// movie 输出编码设置（会话队列调用）：HEVC 优先，HDR 时 Main10 profile，
+    /// Dolby Vision/HLG 元数据由系统在 HLG 色彩空间下自动写入，不手动伪造。
+    /// 不支持 HEVC 时清掉设置走系统默认（H.264），不让录制失败。
+    private func applyMovieOutputSettings(hdr: Bool) {
+        guard let conn = movieOutput.connection(with: .video) else { return }
+        guard movieOutput.availableVideoCodecTypes.contains(.hevc) else {
+            movieOutput.setOutputSettings(nil, for: conn)
+            BootLog.write("movie output: HEVC unavailable, system default codec")
+            return
+        }
+        var settings: [String: Any] = [AVVideoCodecKey: AVVideoCodecType.hevc]
+        if hdr {
+            settings[AVVideoCompressionPropertiesKey] = [
+                AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel]
+        }
+        movieOutput.setOutputSettings(settings, for: conn)
+        BootLog.write("movie output HEVC hdr=\(hdr)")
     }
 
     /// 视频闪光灯（常亮 torch）
@@ -1142,6 +1402,9 @@ extension CameraManager {
     }
 
     private func startRecording(withAudio: Bool) {
+        let recordAngle = Self.rotationAngle(for: UIDevice.current.orientation)
+        LocationTracker.shared.refresh()
+        let recordLocation = LocationTracker.shared.latestLocation
         sessionQueue.async {
             guard self.queueVideoMode, !self.movieOutput.isRecording else { return }
             if withAudio, self.audioInput == nil,
@@ -1154,11 +1417,23 @@ extension CameraManager {
                 }
                 self.session.commitConfiguration()
             }
-            if let conn = self.movieOutput.connection(with: .video) {
-                if conn.isVideoRotationAngleSupported(90) { conn.videoRotationAngle = 90 }
-                if conn.isVideoStabilizationSupported {
-                    conn.preferredVideoStabilizationMode = self.effectiveStabilization.mode
-                }
+            // 录制方向=按下录制时设备方向（横拍录横视频），镜像与预览一致
+            if let recordAngle { self.queueCaptureRotationAngle = recordAngle }
+            self.applyConnectionSettings()
+            self.applyMovieOutputSettings(hdr: self.queueVideoHDRActive)
+            if let conn = self.movieOutput.connection(with: .video),
+               conn.isVideoStabilizationSupported {
+                conn.preferredVideoStabilizationMode = self.effectiveStabilization.mode
+            }
+            // 位置写入视频 metadata（ISO 6709），保存时相册资产也带 location
+            if let recordLocation {
+                let item = AVMutableMetadataItem()
+                item.identifier = .commonIdentifierLocation
+                item.keySpace = .common
+                item.value = recordLocation.iso6709String as NSString
+                self.movieOutput.metadata = [item]
+            } else {
+                self.movieOutput.metadata = []
             }
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("video-\(UUID().uuidString).mov")

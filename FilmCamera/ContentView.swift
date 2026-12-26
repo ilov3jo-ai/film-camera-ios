@@ -4,6 +4,7 @@ import CoreMotion
 import CoreImage
 import MetalKit
 import UIKit
+import UniformTypeIdentifiers
 
 extension Color {
     /// 落日橙黄：与 App 图标落日同色（RGB 255,140,60），全界面统一选中色
@@ -110,34 +111,72 @@ enum Haptics {
     }
 }
 
-/// 防误触滑杆：只有从滑块附近起手拖动才生效，碰旁边不跳值（Fu 反馈）
+/// 液态阻尼滑杆（Fu 要求）：拖动时滑块拉长形变、轨道变粗，
+/// 数值带阻尼跟随手指（不瞬间跳），松手弹簧落定；
+/// 防误触：只有从滑块附近起手才生效，碰旁边不跳值。
 struct GuardedSlider: View {
     @Binding var value: Double
     var range: ClosedRange<Double>
     var tint: Color = Color.sunset
+    @State private var dragging = false
+    @State private var dragTarget: Double?
+    @State private var startFraction: Double = 0
+
+    private var fraction: Double {
+        min(max((value - range.lowerBound)
+                / (range.upperBound - range.lowerBound), 0), 1)
+    }
+
     var body: some View {
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
-            let fraction = min(max((value - range.lowerBound)
-                                   / (range.upperBound - range.lowerBound), 0), 1)
+            let f = fraction
             ZStack(alignment: .leading) {
-                Capsule().fill(.white.opacity(0.25)).frame(height: 4)
-                Capsule().fill(tint).frame(width: width * fraction, height: 4)
-                Circle().fill(.white)
-                    .frame(width: 26, height: 26)
+                Capsule().fill(.white.opacity(0.22))
+                    .frame(height: dragging ? 9 : 4)
+                Capsule().fill(tint)
+                    .frame(width: max(width * f, dragging ? 9 : 4),
+                           height: dragging ? 9 : 4)
+                // 液态滑块：拖动时横向拉长、纵向压扁，松手弹回正圆
+                Capsule().fill(.white)
+                    .frame(width: dragging ? 44 : 26, height: dragging ? 22 : 26)
                     .shadow(color: .black.opacity(0.35), radius: 4, y: 2)
-                    .offset(x: width * fraction - 13)
+                    .offset(x: width * f - (dragging ? 22 : 13))
             }
-            .frame(height: 30)
+            .frame(height: 32)
             .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 3).onChanged { drag in
-                // 起手点离滑块太远 = 误触，直接忽略
-                guard abs(drag.startLocation.x - width * fraction) < 34 else { return }
-                let f = min(max(drag.location.x / width, 0), 1)
-                value = range.lowerBound + f * (range.upperBound - range.lowerBound)
-            })
+            .animation(.spring(response: 0.32, dampingFraction: 0.62), value: dragging)
+            .gesture(DragGesture(minimumDistance: 2)
+                .onChanged { drag in
+                    if !dragging {
+                        // 起手点离滑块太远 = 误触，直接忽略
+                        guard abs(drag.startLocation.x - width * f) < 38 else { return }
+                        dragging = true
+                        startFraction = f
+                    }
+                    let targetF = min(max(drag.location.x / width, 0), 1)
+                    let target = range.lowerBound
+                        + targetF * (range.upperBound - range.lowerBound)
+                    dragTarget = target
+                    // 阻尼跟随：每次事件只向目标靠拢一部分，手感黏滞有弹性
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.78)) {
+                        value += (target - value) * 0.62
+                    }
+                }
+                .onEnded { _ in
+                    guard dragging else { return }
+                    dragging = false
+                    // 松手弹簧落定到目标值（轻微过冲回弹）
+                    if let target = dragTarget {
+                        withAnimation(.spring(response: 0.38, dampingFraction: 0.66)) {
+                            value = target
+                        }
+                    }
+                    dragTarget = nil
+                    Haptics.impact(.light)
+                })
         }
-        .frame(height: 30)
+        .frame(height: 32)
     }
 }
 
@@ -233,7 +272,11 @@ struct TextureControlsView: View {
             }
             VStack(spacing: 2) {
                 if isGrain {
-                    GuardedSlider(value: $adj.grain, range: 0...1, tint: .white)
+                    // 颗粒单滑杆：大小随强度联动，不再分开调
+                    GuardedSlider(value: Binding(
+                        get: { adj.grain },
+                        set: { adj.grain = $0; adj.grainSize = 0.3 + 0.5 * $0 }),
+                                  range: 0...1, tint: .white)
                 } else {
                     GuardedSlider(value: $adj.textureIntensity, range: 0...0.65, tint: .white)
                 }
@@ -411,7 +454,7 @@ struct StyleThumbnailStrip: View {
             thumbAdj.paletteTone = 0
             thumbAdj.paletteColor = 0
             thumbAdj.aperture = 16
-            thumbAdj.strength = 0.45
+            thumbAdj.strength = 1
             thumbAdj.originalMode = false
             thumbAdj.texture = .standard
             thumbAdj.dateStamp = false
@@ -439,11 +482,13 @@ struct StyleThumbnailStrip: View {
 /// 顶部胶囊显示 色调/颜色/调色板 数值，底部 - 刻度 + 调强度。
 struct PalettePadView: View {
     @Binding var adj: FilmAdjustments
+    /// 编辑页紧凑模式：缩小到与风格/质感/调整面板统一高度内
+    var compact: Bool = false
 
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: compact ? 6 : 16) {
             // 顶部数值胶囊
-            HStack(spacing: 18) {
+            HStack(spacing: compact ? 10 : 18) {
                 valueLabel("色调", adj.paletteTone)
                 valueLabel("颜色", adj.paletteColor)
                 valueLabel("调色板", adj.paletteIntensity)
@@ -457,11 +502,16 @@ struct PalettePadView: View {
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
                         .foregroundStyle(.white.opacity(0.7))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("重置调色板")
             }
-            .font(.subheadline)
-            .frame(width: 64, height: 38)
+            .font(compact ? .footnote : .subheadline)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 14)
+            .frame(height: compact ? 30 : 38)
             .liquidGlass(cornerRadius: 999, interactive: true)
 
             pad
@@ -512,7 +562,7 @@ struct PalettePadView: View {
     /// 方形点阵渐变板：左上浅灰、右上暖橙、底部压黑（参考原生截图）
     private var pad: some View {
         GeometryReader { geo in
-            let size = min(geo.size.width, 280)
+            let size = min(geo.size.width, compact ? 104 : 280)
             ZStack {
                 RoundedRectangle(cornerRadius: 28, style: .continuous)
                     .fill(LinearGradient(
@@ -562,7 +612,7 @@ struct PalettePadView: View {
                 adj.paletteTone = (100 - y / size * 200).rounded()
             })
         }
-        .frame(height: 280)
+        .frame(height: compact ? 104 : 280)
     }
 }
 
@@ -655,17 +705,6 @@ enum CaptureAspect: CaseIterable, Equatable {
     }
 }
 
-/// 六点面板页签：胶片（相机模拟）/ 质感；原片为旁侧单独开关
-enum ControlPanelTab: CaseIterable {
-    case film, texture
-    var label: String {
-        switch self {
-        case .film: return "胶片"
-        case .texture: return "质感"
-        }
-    }
-}
-
 /// 拍摄模式：视频（原始录制）/ 照片（胶片）/ 人像（占位）
 enum CaptureMode: String, CaseIterable {
     case video = "视频", photo = "照片", portrait = "人像"
@@ -689,7 +728,6 @@ struct ContentView: View {
     @State private var showFilmDrawer = false
     /// 六点面板：胶片/质感（默认打开先看到胶片选项）
     @State private var showControlPanel = false
-    @State private var controlTab: ControlPanelTab = .film
     /// 二级菜单上拉展开三级（相机介绍/色彩/画质/画幅/相机条）
     @State private var controlExpanded = false
     /// 顶栏格式胶囊弹窗：普通/RAW + 12/24/48MP
@@ -740,8 +778,18 @@ struct ContentView: View {
     @State private var drawerShowsPalette = false
     /// 拍后/导入后进入编辑页
     @State private var editingCapture: CapturedPhoto?
+    /// 用户导入的 .cube LUT 名（Documents/LUTs）
+    @State private var importedLUTNames: [String] = []
+    @State private var showLUTImporter = false
     /// 玻璃形变命名空间（按钮 <-> 面板液态形变）
     @Namespace private var glassNamespace
+
+    /// 预览参数：锐化只作用成片，取景预览永不带锐化
+    private var previewAdj: FilmAdjustments {
+        var a = adj
+        a.sharpeningEnabled = false
+        return a
+    }
 
     private var cubeLUT: CubeLUT? {
         guard let name = stock.cubeName else { return nil }
@@ -768,6 +816,12 @@ struct ContentView: View {
         presentedView
             .onAppear { handleAppear() }
             .onChange(of: stock.id) { _, _ in
+                adj.strength = stock.defaultStrength
+                if stock.id.hasPrefix("iphone5s") {
+                    adj.grainEnabled = true
+                    if adj.grain < 0.2 { adj.grain = 0.35 }
+                    adj.grainSize = 0.3 + 0.5 * adj.grain
+                }
                 showToast("\(stock.cameraName) · \(stock.name)")
             }
             .task(id: showHistogram) { await histogramLoop() }
@@ -781,6 +835,12 @@ struct ContentView: View {
             .onChange(of: shutterSound) { _, v in camera.shutterSound = v }
             .onChange(of: preferLive) { _, v in camera.setLivePhotoEnabled(v) }
             .onChange(of: preferHDR) { _, v in camera.hdrEnabled = v }
+            .onChange(of: adj.originalMode) { _, v in
+                camera.setOriginalMode(v, sharpeningEnabled: adj.sharpeningEnabled)
+            }
+            .onChange(of: adj.sharpeningEnabled) { _, v in
+                camera.setOriginalMode(adj.originalMode, sharpeningEnabled: v)
+            }
             .onChange(of: preferRaw) { _, v in
                 if v && camera.state == .running && !camera.rawSupported {
                     preferRaw = false   // 不支持时开关回弹，不假装已开
@@ -836,6 +896,11 @@ struct ContentView: View {
         .fullScreenCover(item: $editingCapture) { capture in
             EditView(capture: capture, cubeCache: cubeCache, stock: stock, adj: adj)
         }
+        .fileImporter(isPresented: $showLUTImporter,
+                      allowedContentTypes: [UTType(filenameExtension: "cube") ?? .data],
+                      allowsMultipleSelection: false) { result in
+            handleLUTImport(result)
+        }
     }
 
     /// 主场景（取景 + 面板 + 提示），独立子视图便于类型检查
@@ -851,13 +916,17 @@ struct ContentView: View {
 
                 GeometryReader { geo in
                     VStack(spacing: 0) {
+                        // 层级淡化：一级菜单（顶栏/底部）被二级面板压住时淡化
                         topBar
+                            .opacity(anyPanelOpen ? 0.3 : 1)
+                            .allowsHitTesting(!anyPanelOpen)
                         preview(width: geo.size.width,
                                 height: max(240, geo.size.height - 58 - 176))
                         bottomControls
-                            .opacity(anyPanelOpen ? 0 : 1)
+                            .opacity(anyPanelOpen ? 0.18 : 1)
                             .allowsHitTesting(!anyPanelOpen)
                     }
+                    .animation(glassSpring, value: anyPanelOpen)
                 }
 
                 panelOverlays
@@ -976,8 +1045,26 @@ struct ContentView: View {
                     loaded[name] = lut
                 }
             }
+            // 用户导入的 LUT（Documents/LUTs）一并加载
+            var imported: [String] = []
+            if let docs = FileManager.default.urls(
+                for: .documentDirectory, in: .userDomainMask).first {
+                let dir = docs.appendingPathComponent("LUTs")
+                let files = (try? FileManager.default.contentsOfDirectory(
+                    at: dir, includingPropertiesForKeys: nil)) ?? []
+                for url in files where url.pathExtension.lowercased() == "cube" {
+                    let name = url.deletingPathExtension().lastPathComponent
+                    if let lut = CubeLUT.parse(url: url) {
+                        loaded[name] = lut
+                        imported.append(name)
+                    }
+                }
+            }
             BootLog.write("LUT load done: \(loaded.count)")
-            DispatchQueue.main.async { cubeCache = loaded }
+            DispatchQueue.main.async {
+                cubeCache = loaded
+                importedLUTNames = imported.sorted()
+            }
         }
     }
 
@@ -999,6 +1086,8 @@ struct ContentView: View {
         camera.shutterSound = shutterSound
         adj.dateStamp = preferDate
         adj.watermark = preferWatermark
+        camera.setOriginalMode(adj.originalMode,
+                               sharpeningEnabled: adj.sharpeningEnabled)
     }
 
     /// 直方图小窗数据：开启时每 0.7 秒用取景帧快照后台算亮度分布
@@ -1172,7 +1261,8 @@ struct ContentView: View {
             do {
                 try await PhotoSaver.save(stillJPEG: jpeg, liveMovieURL: capture.liveURL,
                                           stock: currentStock, adj: currentAdj,
-                                          cubeLUT: lut, rawData: capture.rawData)
+                                          cubeLUT: lut, rawData: capture.rawData,
+                                          location: capture.location)
                 await MainActor.run {
                     Haptics.success()
                     showToast(capture.rawData != nil ? "已保存（成片 + RAW 原片）" : "已保存到相册")
@@ -1575,9 +1665,11 @@ struct ContentView: View {
             Spacer(minLength: 0)
             ZStack {
             if camera.state == .running {
-                FilmPreviewView(camera: camera, stock: stock, adj: adj, cubeLUT: cubeLUT,
+                FilmPreviewView(camera: camera, stock: stock,
+                                adj: previewAdj, cubeLUT: cubeLUT,
                                 zebra: showZebra && captureMode != .video && !adj.originalMode,
-                                rawPreview: captureMode == .video)
+                                // 取景框原生：视频/原片直通原帧，不走处理管线
+                                rawPreview: captureMode == .video || adj.originalMode)
             } else {
                 placeholder
             }
@@ -1694,10 +1786,9 @@ struct ContentView: View {
             VStack(spacing: 10) {
                 Image(systemName: "sun.max.fill")
                     .font(.caption).foregroundStyle(Color.sunset)
-                Slider(value: Binding(
+                GuardedSlider(value: Binding(
                     get: { Double(camera.exposureBias) },
-                    set: { camera.setExposureBias(Float($0)) }), in: -2...2)
-                    .tint(Color.sunset)
+                    set: { camera.setExposureBias(Float($0)) }), range: -2...2)
                     .frame(width: 150)
                     .rotationEffect(.degrees(-90))
                     .frame(width: 44, height: 150)
@@ -1820,7 +1911,6 @@ struct ContentView: View {
                     if !showControlPanel {
                         drawerSnapshot = camera.snapshotFrame()
                         drawerSnapshotToken += 1
-                        controlTab = .film
                     }
                     withAnimation(glassSpring) {
                         showFilmDrawer = false
@@ -2081,8 +2171,8 @@ struct ContentView: View {
             HStack(spacing: 12) {
                 Text("模拟强度").font(.subheadline).foregroundStyle(.white)
                     .frame(width: 76, alignment: .leading)
-                GuardedSlider(value: $adj.strength, range: 0...0.65)
-                Text("\(Int((adj.strength / 0.65 * 100).rounded()))")
+                GuardedSlider(value: $adj.strength, range: 0...1)
+                Text("\(Int((adj.strength * 100).rounded()))")
                     .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.75))
                     .frame(width: 36, alignment: .trailing)
             }
@@ -2118,20 +2208,30 @@ struct ContentView: View {
                     })
                     .accessibilityLabel(controlExpanded ? "下拉收回" : "上拉展开相机详情")
 
+                // 三级展开时二级页签淡化（层级淡化）
                 controlPanelHeader
+                    .opacity(controlExpanded ? 0.45 : 1)
 
                 if adj.originalMode {
                     // 原片独立菜单：只有锐化/像素/HDR/防抖/Live/画幅，
                     // 不与胶片/质感同一菜单，无三级、无变灰残留
                     originalPanel
-                } else if controlExpanded {
-                    ScrollView(showsIndicators: false) {
-                        cameraDetailPanel
-                            .padding(.bottom, 4)
-                    }
-                    .frame(maxHeight: 620)
                 } else {
-                    controlPanelBody
+                    // 模拟相机栏在最上（胶片/质感、原图下方），先选相机再调参数
+                    cameraStripSection
+                        .opacity(controlExpanded ? 0.45 : 1)
+                    if controlExpanded {
+                        ScrollView(showsIndicators: false) {
+                            cameraDetailPanel
+                                .padding(.bottom, 4)
+                        }
+                        .frame(maxHeight: 540)
+                    } else {
+                        ScrollView(showsIndicators: false) {
+                            controlPanelBody
+                        }
+                        .frame(maxHeight: 540)
+                    }
                 }
 
                 if !controlExpanded && !adj.originalMode {
@@ -2163,23 +2263,8 @@ struct ContentView: View {
     /// 一眼看出不生效；斜杠用落日色系外的灰白，不抢选中色。
     private var controlPanelHeader: some View {
         HStack(spacing: 10) {
-          if adj.originalMode {
-            Text("原片").font(.headline).foregroundStyle(.white)
-                .frame(width: 52, alignment: .leading)
-          } else {
-            HStack(spacing: 4) {
-                ForEach(ControlPanelTab.allCases, id: \.label) { tab in
-                    segmentButton(tab.label,
-                                  selected: controlTab == tab && !adj.originalMode) {
-                        withAnimation(glassSpring) { controlTab = tab }
-                    }
-                    .disabled(adj.originalMode)
-                }
-            }
-            .padding(4)
-            .liquidGlass(cornerRadius: 999, interactive: true)
-            .opacity(adj.originalMode ? 0.45 : 1)
-          }
+            Text(adj.originalMode ? "原片" : "胶片 · 质感")
+                .font(.headline).foregroundStyle(.white)
 
             // 原片单独开关（不与胶片/质感连体）
             HStack(spacing: 6) {
@@ -2217,23 +2302,138 @@ struct ContentView: View {
         }
     }
 
-    @ViewBuilder private var controlPanelBody: some View {
-        switch controlTab {
-        case .film:
+    /// 胶片与质感合并一页：风格/强度/质感/颗粒/导入 LUT
+    private var controlPanelBody: some View {
+        VStack(spacing: 14) {
             StyleThumbnailStrip(
                 stock: $stock, adj: adj, cubeCache: cubeCache,
                 baseImage: drawerSnapshot, refreshToken: drawerSnapshotToken)
             strengthRow
-        case .texture:
             TextureControlsView(adj: $adj)
-            Text(adj.texture == .standard
-                 ? "标准质感无强度调节"
-                 : adj.texture == .grain
-                    ? "拖动刻度调节颗粒强度，取景实时预览"
-                    : "拖动刻度调节强度（最高 65%），取景实时预览")
-                .font(.caption2).foregroundStyle(.white.opacity(0.5))
-                .lineLimit(1).minimumScaleFactor(0.8)
+            grainRow
+            importedLUTSection
         }
+    }
+
+    /// 颗粒单滑杆：强度与大小联动，拉到 0 即关
+    private var grainRow: some View {
+        HStack(spacing: 12) {
+            Text("颗粒").font(.subheadline).foregroundStyle(.white)
+                .frame(width: 76, alignment: .leading)
+            GuardedSlider(value: Binding(
+                get: { adj.grainEnabled ? adj.grain : 0 },
+                set: { v in
+                    adj.grain = v
+                    adj.grainEnabled = v > 0.02
+                    adj.grainSize = 0.3 + 0.5 * v
+                }), range: 0...1)
+            Text("\(Int(((adj.grainEnabled ? adj.grain : 0) * 100).rounded()))")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.75))
+                .frame(width: 36, alignment: .trailing)
+        }
+    }
+
+    /// 导入 LUT：文件选择导入 .cube，列表可选可删
+    private var importedLUTSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("导入 LUT").font(.subheadline.bold()).foregroundStyle(.white)
+                Spacer()
+                Button {
+                    showLUTImporter = true
+                    Haptics.impact(.light)
+                } label: {
+                    Label("导入 .cube", systemImage: "plus.circle.fill")
+                        .font(.caption.bold()).foregroundStyle(Color.sunset)
+                }
+            }
+            if importedLUTNames.isEmpty {
+                Text("还没有导入的 LUT，点右上角从「文件」选 .cube")
+                    .font(.caption2).foregroundStyle(.white.opacity(0.5))
+            } else {
+                ForEach(importedLUTNames, id: \.self) { name in
+                    HStack(spacing: 10) {
+                        Button {
+                            stock = FilmStock.importedLUT(name: name)
+                            Haptics.impact(.light)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: stock.cubeName == name
+                                      && stock.cameraID == "custom"
+                                      ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(Color.sunset)
+                                Text(name).font(.subheadline).foregroundStyle(.white)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        Button {
+                            deleteImportedLUT(name: name)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption).foregroundStyle(.white.opacity(0.55))
+                        }
+                        .accessibilityLabel("删除 \(name)")
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(.white.opacity(0.07),
+                                in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+            }
+        }
+    }
+
+    private func handleLUTImport(_ result: Result<[URL], Error>) {
+        guard case .success(let urls) = result, let source = urls.first else {
+            if case .failure = result { showToast("导入失败，请重试") }
+            return
+        }
+        let name = source.deletingPathExtension().lastPathComponent
+        guard source.pathExtension.lowercased() == "cube" else {
+            showToast("只支持 .cube 文件")
+            return
+        }
+        let accessing = source.startAccessingSecurityScopedResource()
+        defer { if accessing { source.stopAccessingSecurityScopedResource() } }
+        guard let docs = FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first else { return }
+        let dir = docs.appendingPathComponent("LUTs")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent("\(name).cube")
+        try? FileManager.default.removeItem(at: dest)
+        do {
+            try FileManager.default.copyItem(at: source, to: dest)
+        } catch {
+            showToast("导入失败：\(error.localizedDescription)")
+            return
+        }
+        guard let lut = CubeLUT.parse(url: dest) else {
+            try? FileManager.default.removeItem(at: dest)
+            showToast("这个 .cube 解析不了（需 LUT_3D_SIZE）")
+            return
+        }
+        cubeCache[name] = lut
+        if !importedLUTNames.contains(name) {
+            importedLUTNames.append(name)
+            importedLUTNames.sort()
+        }
+        stock = FilmStock.importedLUT(name: name)
+        showToast("已导入并应用 \(name)")
+    }
+
+    private func deleteImportedLUT(name: String) {
+        if let docs = FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first {
+            try? FileManager.default.removeItem(
+                at: docs.appendingPathComponent("LUTs/\(name).cube"))
+        }
+        cubeCache[name] = nil
+        importedLUTNames.removeAll { $0 == name }
+        if stock.cameraID == "custom" && stock.cubeName == name {
+            stock = FilmStock.all[0]
+        }
+        showToast("已删除 \(name)")
     }
 
     private var strengthRow: some View {
@@ -2241,8 +2441,8 @@ struct ContentView: View {
             Text("模拟强度").font(.subheadline).foregroundStyle(.white)
                 .lineLimit(1)
                 .frame(width: 76, alignment: .leading)
-            GuardedSlider(value: $adj.strength, range: 0...0.65)
-            Text("\(Int((adj.strength / 0.65 * 100).rounded()))")
+            GuardedSlider(value: $adj.strength, range: 0...1)
+            Text("\(Int((adj.strength * 100).rounded()))")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.white.opacity(0.75))
                 .frame(width: 36, alignment: .trailing)
@@ -2318,7 +2518,7 @@ struct ContentView: View {
             colorConfigSection
             qualitySection
             aspectSection
-            cameraStripSection
+            importedLUTSection
         }
         .opacity(adj.originalMode ? 0.85 : 1)
     }
@@ -2403,33 +2603,13 @@ struct ContentView: View {
 
     private var qualitySection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("画质风格").font(.headline).foregroundStyle(.white)
-            HStack(spacing: 4) {
-                segmentButton("柔和", selected: adj.clarity < -0.2) { adj.clarity = -0.6 }
-                segmentButton("原生清晰", selected: abs(adj.clarity) <= 0.2) { adj.clarity = 0 }
-                segmentButton("清晰", selected: adj.clarity > 0.2) { adj.clarity = 0.6 }
-            }
-            .padding(4)
-            .liquidGlass(cornerRadius: 999, interactive: true)
-            Toggle(isOn: Binding(
-                get: { adj.grainEnabled },
-                set: { on in
-                    adj.grainEnabled = on
-                    if on && adj.grain < 0.05 { adj.grain = 0.4 }
-                })) {
-                Text("颗粒感").font(.subheadline).foregroundStyle(.white)
+            Text("画质").font(.headline).foregroundStyle(.white)
+            // 清晰与锐化合并：只有一个锐化开关（默认关=无锐化油润）
+            Toggle(isOn: $adj.sharpeningEnabled) {
+                Text("锐化").font(.subheadline).foregroundStyle(.white)
             }
             .tint(Color.sunset)
-            if adj.grainEnabled {
-                HStack(spacing: 12) {
-                    Text("颗粒强度").font(.caption).foregroundStyle(.white.opacity(0.75))
-                    GuardedSlider(value: $adj.grain, range: 0...1)
-                    Text("\(Int((adj.grain * 100).rounded()))")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.75))
-                        .frame(width: 36, alignment: .trailing)
-                }
-            }
+            grainRow
             Toggle(isOn: $adj.watermark) {
                 Text("水印").font(.subheadline).foregroundStyle(.white)
             }
@@ -2472,40 +2652,38 @@ struct ContentView: View {
         }
     }
 
+    /// 模拟相机栏（最上，胶片/质感与原图下方）：横滑选相机
     private var cameraStripSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("模拟相机").font(.headline).foregroundStyle(.white)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
-                    ForEach(FilmStock.cameras) { cameraItem in
-                        let selected = stock.cameraID == cameraItem.id
-                        Button {
-                            if let first = FilmStock.stocks(forCamera: cameraItem.id).first {
-                                stock = first
-                            }
-                            Haptics.impact(.light)
-                        } label: {
-                            VStack(spacing: 8) {
-                                Image(systemName: "camera.fill")
-                                    .font(.system(size: 24, weight: .medium))
-                                    .foregroundStyle(selected ? Color.sunset : .white.opacity(0.8))
-                                    .frame(width: 72, height: 52)
-                                    .liquidGlass(cornerRadius: 16, interactive: true)
-                                Text(cameraItem.name)
-                                    .font(.caption.bold())
-                                    .foregroundStyle(selected ? .black : .white)
-                                    .padding(.horizontal, 12).padding(.vertical, 5)
-                                    .background(selected ? Color.sunset : .clear,
-                                                in: Capsule())
-                            }
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(FilmStock.cameras) { cameraItem in
+                    let selected = stock.cameraID == cameraItem.id
+                    Button {
+                        if let first = FilmStock.stocks(forCamera: cameraItem.id).first {
+                            stock = first
                         }
-                        .disabled(adj.originalMode)
-                        .opacity(adj.originalMode ? 0.4 : 1)
-                        .accessibilityLabel(cameraItem.name)
+                        Haptics.impact(.light)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "camera.fill")
+                                .font(.system(size: 13, weight: .medium))
+                            Text(cameraItem.name)
+                                .font(.subheadline.bold())
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(selected ? .black : .white)
+                        .padding(.horizontal, 14).padding(.vertical, 9)
+                        .background(selected ? Color.sunset : .white.opacity(0.10),
+                                    in: Capsule())
+                        .overlay(Capsule().strokeBorder(
+                            selected ? Color.sunset : .white.opacity(0.2), lineWidth: 1))
                     }
+                    .disabled(adj.originalMode)
+                    .opacity(adj.originalMode ? 0.4 : 1)
+                    .accessibilityLabel(cameraItem.name)
                 }
-                .padding(.vertical, 4)
             }
+            .padding(.vertical, 2)
         }
     }
 
@@ -2703,19 +2881,13 @@ struct SettingsView: View {
     @AppStorage("setZebra") private var zebra = false
     @AppStorage("setMirror") private var mirror = true
     @AppStorage("setRetain") private var retain = true
-    @AppStorage("setRaw") private var raw = false
-    @AppStorage("setResolution") private var resolution = 24
-    @AppStorage("setLive") private var live = true
-    @AppStorage("setStab") private var stab = 1
-    @AppStorage("setHDR") private var hdr = true
-    @AppStorage("setDate") private var dateStamp = true
-    @AppStorage("setWatermark") private var watermark = false
     @AppStorage("setSound") private var sound = true
+    @AppStorage("setLocation") private var location = true
     @AppStorage("setHaptics") private var haptics = true
     @State private var cacheMessage: String?
 
     private var versionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.01"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return "版本 \(version)（\(build)）"
     }
@@ -2746,7 +2918,6 @@ struct SettingsView: View {
                         VStack(spacing: 16) {
                             viewfinderSettingsCard
                             shootingSettingsCard
-                            outputSettingsCard
                             soundSettingsCard
                             generalSettingsCard
                             aboutSettingsCard
@@ -2772,33 +2943,16 @@ struct SettingsView: View {
 
     private var shootingSettingsCard: some View {
         card("拍摄") {
-            pickerRow("格式", "doc", selection: $raw,
-                      options: [(false, "普通"), (true, "RAW")])
-            pickerRow("像素", "square.grid.3x3.fill", selection: $resolution,
-                      options: [(12, "12MP"), (24, "24MP"), (48, "48MP")])
-            toggleRow("Live Photo", "livephoto", $live)
-            pickerRow("防抖", "hand.raised.fill", selection: $stab,
-                      options: [(0, "关闭"), (1, "一级"), (2, "二级"), (3, "三级")])
-                .disabled(!live)
-                .opacity(live ? 1 : 0.45)
-            if !live {
-                Text("Live 关闭时防抖随之关闭，重新打开 Live 自动恢复所选档位")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.5))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            toggleRow("HDR", "moon.fill", $hdr)
-            toggleRow("保留设置", "pin.fill", $retain)
-            Text("保留设置关：每次打开回到默认格式/像素/影调开关")
+            // 格式/像素/Live/防抖/HDR 在拍摄菜单里调，设置页不重复
+            toggleRow("地理位置", "location.fill", $location)
+                .onChange(of: location) { _, on in
+                    if on { LocationTracker.shared.refresh() }
+                }
+            Text("开：照片写入拍摄地点，可在相册地图里看；关：不记录位置")
                 .font(.caption2).foregroundStyle(.white.opacity(0.5))
                 .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private var outputSettingsCard: some View {
-        card("成片") {
-            toggleRow("日期戳", "calendar", $dateStamp)
-            toggleRow("水印", "signature", $watermark)
-            Text("照片文件名保持原生格式 IMG_0001.JPG，RAW 为同名 .DNG")
+            toggleRow("保留设置", "pin.fill", $retain)
+            Text("保留设置关：每次打开回到默认格式/像素/影调开关")
                 .font(.caption2).foregroundStyle(.white.opacity(0.5))
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -2842,7 +2996,14 @@ struct SettingsView: View {
                 Text(versionText)
                     .font(.subheadline).foregroundStyle(.white.opacity(0.6))
             }
-            Text("自然不锐化 · 胶片影调 · RAW 双存。胶片预设为曲线/矩阵近似，非官方 LUT；开源 LUT 致谢见 README。")
+            HStack {
+                Label("作者", systemImage: "person.fill")
+                    .foregroundStyle(.white)
+                Spacer()
+                Text("Fu × Muse")
+                    .font(.subheadline).foregroundStyle(.white.opacity(0.6))
+            }
+            Text("Lumen Film 是一款胶片模拟相机：诺基亚 808、哈苏 X2D、iPhone 5s、理光 GR、富士经典四款，自然不锐化、油润直出，支持 RAW 双存与导入 LUT。")
                 .font(.caption2).foregroundStyle(.white.opacity(0.5))
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -2865,33 +3026,6 @@ struct SettingsView: View {
             Label(title, systemImage: icon).foregroundStyle(.white)
         }
         .tint(Color.sunset)
-    }
-
-    private func pickerRow<T: Hashable>(_ title: String, _ icon: String,
-                                        selection: Binding<T>,
-                                        options: [(T, String)]) -> some View {
-        HStack {
-            Label(title, systemImage: icon).foregroundStyle(.white)
-            Spacer()
-            HStack(spacing: 3) {
-                ForEach(options, id: \.1) { value, label in
-                    Button {
-                        selection.wrappedValue = value
-                        Haptics.impact(.light)
-                    } label: {
-                        Text(label)
-                            .font(.caption.bold())
-                            .foregroundStyle(selection.wrappedValue == value
-                                             ? .black : .white.opacity(0.85))
-                            .padding(.horizontal, 11).padding(.vertical, 6)
-                            .background(selection.wrappedValue == value
-                                        ? Color.sunset : Color.clear, in: Capsule())
-                    }
-                }
-            }
-            .padding(3)
-            .liquidGlass(cornerRadius: 999, interactive: true)
-        }
     }
 
     private func buttonRow(_ title: String, _ icon: String,

@@ -104,7 +104,7 @@ final class FilmProcessor {
         img = applyPalette(img, adj: adj)
 
         // 5) Halation：提取高光 → 大半径模糊 → 染红 → 滤色叠加
-        let halationAmount = stock.halation * adj.halation * 0.6
+        let halationAmount = stock.halation * (0.35 + adj.halation * 1.4)
         if halationAmount > 0.01 {
             var glow = img.applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: 1.35, y: 0, z: 0, w: 0),
@@ -117,7 +117,7 @@ final class FilmProcessor {
                 .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
                 .cropped(to: extent)
             glow = glow.applyingFilter("CIColorControls", parameters: [
-                kCIInputBrightnessKey: -0.68 + halationAmount * 0.3])
+                kCIInputBrightnessKey: -0.72 + halationAmount * 0.55])
             img = glow.applyingFilter("CIScreenBlendMode",
                                      parameters: [kCIInputBackgroundImageKey: img])
                 .cropped(to: extent)
@@ -148,9 +148,9 @@ final class FilmProcessor {
                 "inputFalloff": 0.5])
         }
 
-        // 9) 总强度混合（封顶 0.65，默认 0.45，克制自然防失真）
+        // 9) 总强度混合（0...1，烘焙 LUT 已校准，默认 0.9 差异可辨）
         // RGB 与 alpha 同比例缩放才是真混合；只缩 alpha 会过曝偏暖
-        let effectiveStrength = min(max(adj.strength, 0), 0.65)
+        let effectiveStrength = min(max(adj.strength, 0), 1.0)
         if effectiveStrength < 0.999 {
             let k = effectiveStrength
             let faded = img.applyingFilter("CIColorMatrix", parameters: [
@@ -308,7 +308,7 @@ final class FilmProcessor {
     /// 0 且机身无柔化时完全不处理，保持最自然无锐化。
     private func applySoftnessClarity(_ img: CIImage, stock: FilmStock,
                                       adj: FilmAdjustments, extent: CGRect) -> CIImage {
-        let soft = min(max(stock.softness - min(adj.clarity, 0), 0), 1)
+        let soft = min(max(stock.softness, 0), 1)
         var out = img
         if soft > 0.01 {
             let maxSide = max(extent.width, extent.height)
@@ -318,8 +318,8 @@ final class FilmProcessor {
                 .cropped(to: extent)
             out = blend(blurred, over: out, alpha: CGFloat(soft * 0.55), extent: extent)
         }
-        if adj.clarity > 0.01 || adj.sharpeningEnabled {
-            let amount = adj.sharpeningEnabled ? 0.65 : adj.clarity * 0.45
+        if adj.sharpeningEnabled {
+            let amount = 0.65
             out = out.applyingFilter("CIUnsharpMask", parameters: [
                 kCIInputRadiusKey: max(1.5, extent.width / 900.0),
                 kCIInputIntensityKey: amount]).cropped(to: extent)

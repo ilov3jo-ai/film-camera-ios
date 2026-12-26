@@ -32,6 +32,8 @@
 	<string>需要使用麦克风为视频录制声音</string>
 	<key>NSMotionUsageDescription</key>
 	<string>需要检测设备倾斜以显示取景水平仪</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>需要使用位置把拍摄地点记录到照片和视频中，可在设置里关闭</string>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>

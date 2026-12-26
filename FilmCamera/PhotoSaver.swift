@@ -1,5 +1,7 @@
 import AVFoundation
 import CoreImage
+import CoreLocation
+import ImageIO
 import Photos
 import UIKit
 
@@ -30,6 +32,60 @@ enum PhotoSaver {
         return status == .authorized || status == .limited
     }
 
+    /// 成片归一化：方向 + HEIF 优先。
+    /// 解码时 applyOrientationProperty 把 EXIF 方向一次性应用到像素，
+    /// 再编码 HEIF（失败回退 JPEG），输出不带方向元数据（等价 orientation=1），
+    /// 像素方向与元数据永远一致，杜绝双重旋转。相册原生支持 HEIC，
+    /// Live Photo 配对 HEIC+MOV 也是原生组合，文件名 IMG_XXXX.HEIC。
+    /// 已是 HEIF 且 orientation=1/无方向的输入原样保留（保 HDR gain map）；
+    /// 解码失败原样返回 JPG，绝不因转码丢照片。RAW DNG 不走这里，原样保存。
+    static func normalizedStill(_ data: Data) -> (data: Data, fileExtension: String) {
+        if isHEIF(data), (imageOrientation(data) ?? 1) == 1 {
+            return (data, "HEIC")
+        }
+        guard let image = CIImage(data: data, options: [
+                .applyOrientationProperty: true,
+                .colorSpace: CGColorSpaceCreateDeviceRGB()]),
+              image.extent.width > 0, image.extent.height > 0 else {
+            return (data, "JPG")
+        }
+        let quality: [CIImageRepresentationOption: Any] = [
+            CIImageRepresentationOption(
+                rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.92]
+        if let heif = try? FilmProcessor.shared.context.heifRepresentation(
+                of: image, format: .RGBA8,
+                colorSpace: CGColorSpaceCreateDeviceRGB(), options: quality),
+           !heif.isEmpty {
+            return (heif, "HEIC")
+        }
+        if let jpeg = try? FilmProcessor.shared.context.jpegRepresentation(
+                of: image, colorSpace: CGColorSpaceCreateDeviceRGB(),
+                options: quality), !jpeg.isEmpty {
+            return (jpeg, "JPG")
+        }
+        return (data, "JPG")
+    }
+
+    private static func isHEIF(_ data: Data) -> Bool {
+        let head = [UInt8](data.prefix(12))
+        guard head.count == 12 else { return false }
+        let brand = String(bytes: head[8..<12], encoding: .ascii) ?? ""
+        return ["heic", "heix", "hevc", "mif1", "mif2", "heim", "heis"].contains(brand)
+            && String(bytes: head[4..<8], encoding: .ascii) == "ftyp"
+    }
+
+    private static func imageOrientation(_ data: Data) -> Int? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+                as? [CFString: Any] else { return nil }
+        return props[kCGImagePropertyOrientation] as? Int
+    }
+
+    /// 保存用位置：显式传入（拍摄瞬间）优先，否则取定位跟踪的最新新鲜位置
+    private static func effectiveLocation(_ location: CLLocation?) -> CLLocation? {
+        location ?? LocationTracker.shared.latestLocation
+    }
+
     /// 保存胶片处理后的静态图；如有 Live 视频，先把视频也套同一胶片管线再成对保存，
     /// 这样长按 Live Photo 时动态部分与静态图影调一致。
     /// RAW 模式保存两张独立资产：一张带胶片模拟的成片，一张原始 RAW
@@ -37,13 +93,16 @@ enum PhotoSaver {
     /// 普通格式 rawData 为 nil，只存胶片成片一张。
     static func save(stillJPEG: Data, liveMovieURL: URL?,
                      stock: FilmStock, adj: FilmAdjustments, cubeLUT: CubeLUT?,
-                     rawData: Data? = nil) async throws {
+                     rawData: Data? = nil, location: CLLocation? = nil) async throws {
+        // 成片归一化（方向转正 + HEIF 优先）；RAW 原片不转码、EXIF 原样
+        let still = normalizedStill(stillJPEG)
+        let saveLocation = effectiveLocation(location)
         var processedMovie: URL? = nil
         if let liveMovieURL {
             processedMovie = try? await processMovie(url: liveMovieURL, stock: stock,
                                                      adj: adj, cubeLUT: cubeLUT)
         }
-        // 原生文件名：成片 IMG_XXXX.JPG，Live 配对 IMG_XXXX.MOV，
+        // 原生文件名：成片 IMG_XXXX.HEIC（回退 JPG），Live 配对 IMG_XXXX.MOV，
         // RAW 原片 IMG_XXXX.DNG（同基名配对，一眼对应）
         let base = nextBaseFilename()
         defer {
@@ -55,8 +114,9 @@ enum PhotoSaver {
             // 第一张：带胶片模拟的成片（+ Live 配对视频）
             let request = PHAssetCreationRequest.forAsset()
             request.creationDate = Date()
-            request.addResource(with: .photo, data: stillJPEG,
-                                options: options(filename: "\(base).JPG"))
+            request.location = saveLocation   // GPS 进相册资产（地图/地点可见）
+            request.addResource(with: .photo, data: still.data,
+                                options: options(filename: "\(base).\(still.fileExtension)"))
             if let movie = processedMovie ?? liveMovieURL {
                 let movieOptions = options(filename: "\(base).MOV")
                 movieOptions.shouldMoveFile = false
@@ -66,6 +126,7 @@ enum PhotoSaver {
             if let rawData {
                 let rawRequest = PHAssetCreationRequest.forAsset()
                 rawRequest.creationDate = Date()
+                rawRequest.location = saveLocation
                 rawRequest.addResource(with: .photo, data: rawData,
                                        options: options(filename: "\(base).DNG"))
             }
@@ -73,25 +134,30 @@ enum PhotoSaver {
     }
 
     /// 保存原始视频（视频模式录制，不套胶片），原生文件名 IMG_XXXX.MOV
-    static func saveVideo(url: URL) async throws {
+    static func saveVideo(url: URL, location: CLLocation? = nil) async throws {
         let base = nextBaseFilename()
+        let saveLocation = effectiveLocation(location)
         defer { try? FileManager.default.removeItem(at: url) }
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
             request.creationDate = Date()
+            request.location = saveLocation
             let opts = options(filename: "\(base).MOV")
             opts.shouldMoveFile = false
             request.addResource(with: .video, fileURL: url, options: opts)
         }
     }
 
-    static func saveStill(jpeg: Data) async throws {
+    static func saveStill(jpeg: Data, location: CLLocation? = nil) async throws {
         let base = nextBaseFilename()
+        let still = normalizedStill(jpeg)
+        let saveLocation = effectiveLocation(location)
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
             request.creationDate = Date()
-            request.addResource(with: .photo, data: jpeg,
-                                options: options(filename: "\(base).JPG"))
+            request.location = saveLocation
+            request.addResource(with: .photo, data: still.data,
+                                options: options(filename: "\(base).\(still.fileExtension)"))
         }
     }
 
@@ -156,6 +222,14 @@ enum PhotoSaver {
         exporter.videoComposition = videoComposition
         exporter.outputURL = outURL
         exporter.outputFileType = .mov
+        // Live 配对视频也带位置 metadata（资产 location 在 save() 里另设）
+        if let loc = LocationTracker.shared.latestLocation {
+            let item = AVMutableMetadataItem()
+            item.identifier = .commonIdentifierLocation
+            item.keySpace = .common
+            item.value = loc.iso6709String as NSString
+            exporter.metadata = [item]
+        }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             exporter.exportAsynchronously { cont.resume() }
         }
