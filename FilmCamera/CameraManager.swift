@@ -668,7 +668,7 @@ final class CameraManager: NSObject, ObservableObject {
                 settings = AVCapturePhotoSettings()
             }
             settings.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions
-            settings.photoQualityPrioritization = hdrEnabled ? .quality : .balanced  // HDR 开=质量优先
+            settings.photoQualityPrioritization = self.hdrEnabled ? .quality : .balanced  // HDR 开=质量优先
             if let device = self.device, device.hasFlash,
                self.photoOutput.supportedFlashModes.contains(self.flashMode) {
                 settings.flashMode = self.flashMode
