@@ -1,4 +1,4 @@
-# 胶片相机 FilmCamera（原生 iOS）
+# Lumen Film（原生 iOS 胶片相机）
 
 Swift + SwiftUI + AVFoundation + Metal/CoreImage，iOS 17+，为 iPhone 16 Pro 优化。
 实时取景即胶片效果，所见即所得；拍照 HDR + 最高像素（主摄 4800 万）+ 真 Live Photo。
@@ -38,7 +38,7 @@ Swift + SwiftUI + AVFoundation + Metal/CoreImage，iOS 17+，为 iPhone 16 Pro �
    输入你的**免费 Apple ID** 登录（AltStore 用它做个人签名，不收费）。
 4. iPhone 上：设置 → 通用 → VPN与设备管理 → 信任你的 Apple ID 开发者证书。
 5. 打开 AltStore App → My Apps → 左上角 + → 选下载好的 `FilmCamera-unsigned.ipa` 安装。
-6. 首次打开胶片相机，按提示允许相机和相册权限。
+6. 首次打开Lumen Film，按提示允许相机和相册权限。
 
 ### 3. 7 天重签（免费账号的限制）
 免费 Apple ID 签名的 App **7 天后过期**打不开。解决办法：
@@ -62,7 +62,7 @@ SideStore 是 AltStore 的分支，可在手机上通过本地 VPN 自续签，�
 `Velvia.cube`、`ClassicChrome.cube`、`TriX400.cube`、`CineStill800T.cube`，二选一：
 - 放进工程 `FilmCamera/LUTs/` 后重新编译（Xcode 里需把 LUTs 文件夹拖入工程，
   选 Create folder references）；或
-- 装好 App 后用「文件」App 放进「我的 iPhone > 胶片相机 > LUTs」，重启 App 生效。
+- 装好 App 后用「文件」App 放进「我的 iPhone > Lumen Film > LUTs」，重启 App 生效。
 有 LUT 的胶片自动改用 LUT 定色，颗粒/halation 等质感层仍叠加。
 
 推荐来源：
