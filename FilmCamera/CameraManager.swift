@@ -12,6 +12,37 @@ enum PhotoResolution: Int, CaseIterable, Identifiable {
     var targetPixels: Double { Double(rawValue) * 1_000_000 }
 }
 
+/// Live Photo 防抖等级：关闭 / 一级 / 二级 / 三级，默认一级。
+/// 映射 AVFoundation 视频防抖：off / standard / cinematic / cinematicExtended。
+enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
+    case off = 0, level1 = 1, level2 = 2, level3 = 3
+    var id: Int { rawValue }
+    var label: String {
+        switch self {
+        case .off: return "关闭"
+        case .level1: return "一级"
+        case .level2: return "二级"
+        case .level3: return "三级"
+        }
+    }
+    var mode: AVCaptureVideoStabilizationMode {
+        switch self {
+        case .off: return .off
+        case .level1: return .standard
+        case .level2: return .cinematic
+        case .level3: return .cinematicExtended
+        }
+    }
+    init(mode: AVCaptureVideoStabilizationMode) {
+        switch mode {
+        case .standard: self = .level1
+        case .cinematic: self = .level2
+        case .cinematicExtended: self = .level3
+        default: self = .off
+        }
+    }
+}
+
 /// 一次拍摄的完整结果：方向校正后的原图 + 可选 RAW 原片 + Live 视频，
 /// 交给拍后编辑页重新选影调/调参数后再保存。
 struct CapturedPhoto: Identifiable {
@@ -31,6 +62,8 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var zoom: CGFloat = 1.0
     @Published var exposureBias: Float = 0
     @Published var livePhotoEnabled = true
+    /// Live 防抖等级（默认一级），切换不中断预览
+    @Published var stabilization: LiveStabilizationLevel = .level1
     /// 当前像素档位（默认 24MP，不默认满血 48MP 以免卡顿/占空间）
     @Published var resolution: PhotoResolution = .mp24
     @Published var isSwitchingResolution = false
@@ -52,6 +85,8 @@ final class CameraManager: NSObject, ObservableObject {
     var onCapture: ((CapturedPhoto) -> Void)?
     /// 像素切换结果提示（成功/回退），UI 显示 toast
     var onResolutionMessage: ((String) -> Void)?
+    /// 防抖切换/降级提示，UI 显示 toast
+    var onStabilizationMessage: ((String) -> Void)?
 
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "film.camera.session")
@@ -195,6 +230,8 @@ final class CameraManager: NSObject, ObservableObject {
                 conn.videoRotationAngle = 90   // 竖屏
             }
         }
+        // Live 防抖（默认一级）：应用到视频数据输出 + Live 配对视频路径
+        applyStabilization(stabilization, notify: false)
         session.commitConfiguration()
         updateMaxPhotoText()
         BootLog.write("configure: commit done, startRunning")
@@ -298,6 +335,8 @@ final class CameraManager: NSObject, ObservableObject {
             if self.photoOutput.isAppleProRAWSupported {
                 self.photoOutput.isAppleProRAWEnabled = self.rawEnabled
             }
+            // format 变化后防抖支持可能变，重新应用当前等级（不支持时降级提示）
+            self.applyStabilization(self.stabilization, notify: false)
             self.session.commitConfiguration()
             self.refreshCapabilities(device: device)
             self.updateMaxPhotoText()
@@ -329,6 +368,64 @@ final class CameraManager: NSObject, ObservableObject {
                 self.session.beginConfiguration()
                 self.photoOutput.isAppleProRAWEnabled = enabled
                 self.session.commitConfiguration()
+            }
+        }
+    }
+
+    /// 切换 Live 防抖等级：只改连接的 preferredVideoStabilizationMode，
+    /// 不重配会话、不中断预览。相机未就绪时先记下，configure 时生效。
+    func setStabilization(_ level: LiveStabilizationLevel) {
+        guard level != stabilization else { return }
+        stabilization = level
+        BootLog.write("setStabilization \(level.label)")
+        guard state == .running else {
+            onStabilizationMessage?("Live 防抖\(level.label)（相机就绪后生效）")
+            return
+        }
+        sessionQueue.async {
+            self.applyStabilization(level, notify: true)
+        }
+    }
+
+    /// 把防抖应用到视频数据输出（预览帧）与照片输出（Live 配对视频）两条连接。
+    /// 会话队列调用。设备/格式不支持时降级并提示，绝不抛错中断预览：
+    /// - 两条连接都不支持防抖且选了非关闭档 → 降为关闭，UI 同步回关闭；
+    /// - 系统实际生效档位低于所选（activeVideoStabilizationMode）→ 提示实际档位，
+    ///   保留用户选择，换格式/摄像头后可能恢复。
+    private func applyStabilization(_ level: LiveStabilizationLevel, notify: Bool) {
+        let connections = [videoOutput, photoOutput]
+            .compactMap { $0.connection(with: .video) }
+        guard !connections.isEmpty else { return }
+        let supported = connections.filter { $0.isVideoStabilizationSupported }
+        if level != .off && supported.isEmpty {
+            BootLog.write("stabilization unsupported, degrade to off")
+            DispatchQueue.main.async {
+                self.stabilization = .off
+                self.onStabilizationMessage?("当前摄像头不支持防抖，已关闭")
+            }
+            return
+        }
+        for conn in supported {
+            conn.preferredVideoStabilizationMode = level.mode
+        }
+        BootLog.write("stabilization preferred=\(level.label) connections=\(supported.count)")
+        guard notify else { return }
+        // 等系统把 active 档位定下来再核对，避免读到切换前的旧值误报降级
+        sessionQueue.asyncAfter(deadline: .now() + 0.5) {
+            // 期间用户又切了档位则以最新为准，不再提示旧结果
+            guard self.stabilization == level else { return }
+            let liveConn = self.photoOutput.connection(with: .video)
+            let active = liveConn?.activeVideoStabilizationMode ?? level.mode
+            let actual = LiveStabilizationLevel(mode: active)
+            DispatchQueue.main.async {
+                if actual == level {
+                    self.onStabilizationMessage?(
+                        level == .off ? "Live 防抖已关闭" : "Live 防抖\(level.label)")
+                } else {
+                    BootLog.write("stabilization degraded \(level.label) -> \(actual.label)")
+                    self.onStabilizationMessage?(
+                        "当前格式防抖最高\(actual.label)，已按\(actual.label)生效")
+                }
             }
         }
     }
@@ -386,6 +483,8 @@ final class CameraManager: NSObject, ObservableObject {
                    conn.isVideoRotationAngleSupported(90) { conn.videoRotationAngle = 90 }
                 if let conn = self.photoOutput.connection(with: .video),
                    conn.isVideoRotationAngleSupported(90) { conn.videoRotationAngle = 90 }
+                // 新摄像头重新应用防抖等级（不支持时降级提示）
+                self.applyStabilization(self.stabilization, notify: false)
             } else {
                 // 切换失败时恢复原输入，避免会话无输入源
                 for input in oldInputs where self.session.canAddInput(input) {

@@ -601,6 +601,7 @@ struct ContentView: View {
                 editingCapture = capture   // 拍后进编辑页，可重选影调再保存
             }
             camera.onResolutionMessage = { message in showToast(message) }
+            camera.onStabilizationMessage = { message in showToast(message) }
             // 首帧只渲染 UI；相机/Metal/LUT 全部延迟异步初始化，失败走错误界面不崩
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 BootLog.write("deferred camera.start")
@@ -1026,6 +1027,33 @@ struct ContentView: View {
                         .font(.caption.bold()).foregroundStyle(.white)
                         .padding(.horizontal, 12).padding(.vertical, 6)
                         .background(Color.white.opacity(0.10), in: Capsule())
+                }
+            }
+
+            // Live 防抖：关闭/一级/二级/三级，默认一级，切换不中断预览
+            HStack(spacing: 10) {
+                Label("防抖", systemImage: "hand.raised.fill")
+                    .font(.caption.bold()).foregroundStyle(.white.opacity(0.8))
+                HStack(spacing: 4) {
+                    ForEach(LiveStabilizationLevel.allCases) { level in
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            camera.setStabilization(level)
+                        } label: {
+                            Text(level.label)
+                                .font(.caption.bold())
+                                .foregroundStyle(camera.stabilization == level ? .black : .white.opacity(0.8))
+                                .padding(.horizontal, 11).padding(.vertical, 6)
+                                .background(camera.stabilization == level ? Color.yellow : Color.white.opacity(0.10),
+                                            in: Capsule())
+                        }
+                        .accessibilityLabel("Live 防抖\(level.label)")
+                    }
+                }
+                Spacer()
+                if !camera.livePhotoEnabled {
+                    Text("Live 已关")
+                        .font(.caption2).foregroundStyle(.white.opacity(0.45))
                 }
             }
 
