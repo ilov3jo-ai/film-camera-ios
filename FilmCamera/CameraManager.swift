@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreImage
+import ImageIO
 import CoreLocation
 import Photos
 import UIKit
@@ -77,6 +78,13 @@ struct CapturedPhoto: Identifiable {
     var cropAspect: CGFloat? = nil
     /// 拍摄瞬间的位置（定位开关开且有新鲜定位时），保存时写入相册资产
     var location: CLLocation? = nil
+    /// 系统深度图（光圈 <7.9 且深度交付成功时）：已转 disparity
+    /// （1/米，近大远小）并与 orientedImage 同方向（EXIF/镜像已应用），
+    /// 尺寸为系统深度分辨率（远小于成片），FilmProcessor 按 extent
+    /// 对齐缩放。保存/编辑路径需把它传给
+    /// FilmProcessor.process(..., depth: capture.depthImage)，
+    /// 否则成片光圈虚化仍走人像分割/径向回退。
+    var depthImage: CIImage? = nil
 }
 
 /// 定位跟踪：开关读 UserDefaults "setLocation"（默认开，设置页写该 key）。
@@ -200,6 +208,14 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var zoom: CGFloat = 1.0
     @Published var exposureBias: Float = 0
     @Published var livePhotoEnabled = true
+    /// Live 在最终配置（format+maxPhotoDimensions+防抖+输出集合）下
+    /// 实测是否真支持；UI 提示以此为准，不假装支持
+    @Published var livePhotoSupported = false
+    /// 系统深度在最终配置下实测是否真支持（光圈 <7.9 时才尝试开启）
+    @Published var depthSupported = false
+    /// 当前模拟光圈 f 值（ContentView 需把 adj.aperture 同步进来，
+    /// 见 setAperture）：<7.9 时优先选支持深度的 device/format
+    @Published var aperture: Double = 8.0
     /// 防抖等级（默认一级），切换不中断预览；预览/照片/视频三条连接都生效
     @Published var stabilization: LiveStabilizationLevel = .level2
     /// 当前像素档位（默认 24MP，不默认满血 48MP 以免卡顿/占空间）
@@ -269,6 +285,7 @@ final class CameraManager: NSObject, ObservableObject {
     private var recordTimer: Timer?
     private var device: AVCaptureDevice?
     private var pendingStill: (data: Data, size: CGSize, image: CIImage)?
+    private var pendingDepthImage: CIImage?
     private var pendingRawData: Data?
     private var pendingLiveURL: URL?
     private var expectingLive = false
@@ -282,6 +299,14 @@ final class CameraManager: NSObject, ObservableObject {
     private var queueStabilization: LiveStabilizationLevel = .level2
     private var queueMirrorFront = true
     private var queueLiveEnabled = true
+    private var queueAperture: Double = 8.0
+    /// 实际生效像素档（Live/深度约束下可能低于用户偏好 queueResolution）
+    private var actualPhotoTier: PhotoResolution = .mp24
+    /// 为启用 Live 而对照片连接防抖的封顶（nil=不封顶）；预览连接不受影响
+    private var photoStabilizationCap: LiveStabilizationLevel?
+    /// 当前是否在用虚拟深度 device（LiDAR/三摄/双摄/TrueDepth）
+    private var usingDepthDevice = false
+    private var isReconciling = false
     private var queueVideoMode = false
     private var queueVideoFormat: VideoFormatOption = .hd30
     private var queueOriginalMode = false
@@ -300,6 +325,8 @@ final class CameraManager: NSObject, ObservableObject {
     /// 不认 queueCaptureRotationAngle 的旧值，防平放/换握后误转 90°。
     private var pendingFreshCaptureAngle: CGFloat?
     private var lastZoomApplied: CGFloat = 0
+    /// 显示倍率会话队列副本（深度虚拟 device 切换时修正变焦用）
+    private var queueDisplayZoom: CGFloat = 1.0
     private var lastExposureApplied: Float = .nan
 
     private var isConfigured = false
@@ -542,6 +569,7 @@ final class CameraManager: NSObject, ObservableObject {
     private func syncQueueCopies() {
         let res = resolution, raw = rawEnabled, stab = stabilization
         let mirror = mirrorFront, live = livePhotoEnabled
+        let apertureValue = aperture
         let original = originalMode, sharpen = sharpeningEnabled
         let frontSim = frontLandscapeSim
         sessionQueue.async {
@@ -550,6 +578,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.queueStabilization = stab
             self.queueMirrorFront = mirror
             self.queueLiveEnabled = live
+            self.queueAperture = apertureValue
             self.queueOriginalMode = original
             self.queueSharpeningEnabled = sharpen
             self.queueFrontLandscapeSim = frontSim
@@ -570,22 +599,51 @@ final class CameraManager: NSObject, ObservableObject {
         return queueLiveEnabled ? queueStabilization : .off
     }
 
-    /// Live 开关统一入口：同步 photoOutput 的 Live 捕获开关，
-    /// 并按联动规则重申防抖（照片 Live 开才生效/关则关闭）。
+    /// Live 开关统一入口：不只翻开关。开启时在最终配置下重新探针，
+    /// 不支持则自动搜真支持的 format+maxPhotoDimensions（必要时
+    /// 降像素档/封顶照片防抖/降质量优先，见 reconcilePhotoFeatures），
+    /// 并明确 toast 实际结果；关闭时恢复用户像素档。
+    /// Live 含声音需麦克风输入（Apple 文档）：首次开启且未决定时
+    /// 请求权限，拒绝则 Live 无声但仍可拍，日志明示。
     func setLivePhotoEnabled(_ enabled: Bool) {
         guard enabled != livePhotoEnabled else { return }
         livePhotoEnabled = enabled
         BootLog.write("setLivePhotoEnabled \(enabled)")
+        if enabled,
+           AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                BootLog.write("live microphone permission granted=\(granted)")
+                guard granted, let self else { return }
+                self.sessionQueue.async {
+                    guard self.isConfigured, self.queueLiveEnabled else { return }
+                    self.reconcilePhotoFeatures(reason: "liveMicGranted",
+                                                 notify: false, forceSearch: true)
+                }
+            }
+        }
         sessionQueue.async {
             self.queueLiveEnabled = enabled
             guard self.isConfigured else { return }
-            self.session.beginConfiguration()
-            if self.photoOutput.isLivePhotoCaptureSupported {
-                self.photoOutput.isLivePhotoCaptureEnabled = enabled
-            }
-            self.applyStabilization(self.effectiveStabilization, notify: false)
-            self.session.commitConfiguration()
-            BootLog.write("live output supported=\(self.photoOutput.isLivePhotoCaptureSupported) enabled=\(self.photoOutput.isLivePhotoCaptureEnabled)")
+            self.reconcilePhotoFeatures(reason: "setLivePhotoEnabled",
+                                         notify: true, forceSearch: true)
+        }
+    }
+
+    /// 光圈同步入口（ContentView 在 adj.aperture 变化时调用，
+    /// 并在相机启动同步处补一次初值）：跨过 7.9 阈值才重配——
+    /// <7.9 优先切支持深度的 device/format 并开启深度交付，
+    /// >=7.9 切回普通镜头恢复像素档/Live。阈值内滑动只更新数值，
+    /// 不反复重配会话。
+    func setAperture(_ value: Double) {
+        let clamped = min(max(value, 1.4), 16)
+        let crossed = (clamped < 7.9) != (aperture < 7.9)
+        aperture = clamped
+        if crossed { BootLog.write("setAperture \(clamped) crossedDepthThreshold") }
+        sessionQueue.async {
+            self.queueAperture = clamped
+            guard crossed, self.isConfigured else { return }
+            self.reconcilePhotoFeatures(reason: "setAperture",
+                                         notify: true, forceSearch: true)
         }
     }
 
@@ -622,16 +680,17 @@ final class CameraManager: NSObject, ObservableObject {
         if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
         if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
         BootLog.write("configure: outputs added")
-        // 输出已挂上会话后再设 format / maxPhotoDimensions，避免未连接时设置抛异常
+        // 输出已挂上会话后再设 format / maxPhotoDimensions，避免未连接时设置抛异常。
+        // 这里只是初始 format；Live/深度真支持与否不在此处下结论——
+        // 旧逻辑在此探针、之后才设 maxPhotoQualityPrioritization/防抖，
+        // 24/48MP 档探针结果会被最终配置推翻（三档都报不支持的根源之一）。
+        // 最终探针与降级搜索统一在 commit 后、startRunning 前的
+        // reconcilePhotoFeatures 里做（Apple 建议 Live/高分辨率在
+        // startRunning 前开启，避免运行中重配打断管线）。
         Self.applyFormat(to: device, photoOutput: photoOutput, resolution: queueResolution, preferLive: queueLiveEnabled && !queueRawEnabled)
+        actualPhotoTier = queueResolution
         refreshCapabilities(device: device)
         BootLog.write("configure: format applied maxPhoto=\(photoOutput.maxPhotoDimensions.width)x\(photoOutput.maxPhotoDimensions.height)")
-
-        // Live Photo 真支持（设备支持时）
-        if photoOutput.isLivePhotoCaptureSupported {
-            photoOutput.isLivePhotoCaptureEnabled = queueLiveEnabled
-        }
-        BootLog.write("live supported=\(photoOutput.isLivePhotoCaptureSupported) enabled=\(photoOutput.isLivePhotoCaptureEnabled)")
         // HDR：iOS 17 上照片 HDR 由系统 Smart HDR + 质量优先共同决定，
         // 拍照时 photoQualityPrioritization = .quality 即开启最强 HDR/Deep Fusion。
         photoOutput.maxPhotoQualityPrioritization = .quality
@@ -651,6 +710,14 @@ final class CameraManager: NSObject, ObservableObject {
         // 防抖：三条连接统一应用所选等级（4K60 封顶一级）
         applyStabilization(effectiveStabilization, notify: false)
         session.commitConfiguration()
+        // 最终配置（format/maxPhotoDimensions/防抖/质量优先/输出集合
+        // 全部定版）下探针 Live/深度，不支持则自动降档搜索真支持配置；
+        // 视频模式下 movie 输出在会话内，Live 本就 false（Apple 文档），
+        // 退出视频模式时再 reconcile。
+        if !queueVideoMode {
+            reconcilePhotoFeatures(reason: "configure", notify: true,
+                                   forceSearch: true)
+        }
         updateMaxPhotoText()
         BootLog.write("configure: commit done, startRunning")
         session.startRunning()
@@ -661,15 +728,28 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 按像素档位选 format：在带可用视频流（预览/Live 需要 ≥1280×720）的 format 里，
-    /// 找 supportedMaxPhotoDimensions 与目标像素最接近的组合。
-    /// 48MP 档对应 8064×6048，24MP 对应 5712×4284 一类，12MP 对应 4032×3024。
-    /// 返回实际生效的尺寸，nil 表示该设备达不到（调用方负责回退）。
-    @discardableResult
-    private static func applyFormat(to device: AVCaptureDevice,
-                                    photoOutput: AVCapturePhotoOutput,
-                                    resolution: PhotoResolution,
-                                    preferLive: Bool = true) -> CMVideoDimensions? {
+    /// 一个 (format, maxPhotoDimensions) 候选。Live/深度支持没有
+    /// per-format 属性可查（isLivePhotoCaptureSupported /
+    /// isDepthDataDeliverySupported 只在 AVCapturePhotoOutput 上，
+    /// 反映当前会话最终配置），只能逐个激活实测。
+    private struct FormatCandidate {
+        var format: AVCaptureDevice.Format
+        var dim: CMVideoDimensions
+        var score: Double
+        /// 该 format 是否带深度格式（supportedDepthDataFormats 非空；
+        /// Apple 无 isDepthDataSupported 这种 per-format 布尔属性）
+        var depthCapable: Bool { !format.supportedDepthDataFormats.isEmpty }
+    }
+
+    /// 按像素档位生成候选：在带可用视频流（预览/Live 需要 ≥1280×720）
+    /// 的 format 里，找 supportedMaxPhotoDimensions 与目标像素最接近
+    /// 的组合，按评分升序。48MP 档对应 8064×6048，24MP 对应
+    /// 5712×4284 一类，12MP 对应 4032×3024。
+    /// preferDepth 时深度 format 排最前（不为深度牺牲像素档：
+    /// 同档内优先，跨档由 reconcile 的降档搜索决定）。
+    private static func formatCandidates(
+        device: AVCaptureDevice, resolution: PhotoResolution,
+        preferDepth: Bool = false) -> [FormatCandidate] {
         let candidates = device.formats.filter { format in
             let video = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             return !format.videoSupportedFrameRateRanges.isEmpty
@@ -677,9 +757,7 @@ final class CameraManager: NSObject, ObservableObject {
                 && !format.supportedMaxPhotoDimensions.isEmpty
         }
         let pool = candidates.isEmpty ? device.formats : candidates
-        // 每个 (format, 尺寸) 打分：与目标像素的相对偏差越小越好；
-        // 同等偏差时偏好视频流分辨率更高的 format（预览更清晰）
-        var scored: [(format: AVCaptureDevice.Format, dim: CMVideoDimensions, score: Double)] = []
+        var scored: [FormatCandidate] = []
         for format in pool {
             let video = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             let videoPixels = Double(video.width) * Double(video.height)
@@ -692,39 +770,53 @@ final class CameraManager: NSObject, ObservableObject {
                 // 同像素档优先支持强防抖的 format（更稳），不为防抖牺牲像素档
                 let stabBonus = format.isVideoStabilizationModeSupported(.cinematicExtended) ? 0.02 : 0
                 let score = deviation - min(videoPixels / 100_000_000, 0.05) - stabBonus
-                scored.append((format, dim, score))
+                scored.append(FormatCandidate(format: format, dim: dim, score: score))
             }
         }
-        scored.sort { $0.score < $1.score }
-        guard let fallback = scored.first else { return nil }
-        var best = fallback
+        scored.sort {
+            if preferDepth, $0.depthCapable != $1.depthCapable {
+                return $0.depthCapable
+            }
+            return $0.score < $1.score
+        }
+        return scored
+    }
+
+    /// 激活一个候选：activeFormat + 深度 format + SDR/sRGB +
+    /// maxPhotoDimensions 全部设完才返回，调用方在此之后探针
+    /// isLivePhotoCaptureSupported / isDepthDataDeliverySupported
+    /// 才是最终配置结论（旧逻辑探针在 maxPhotoDimensions 之前，
+    /// 24/48MP 档结论会被推翻）。会话队列调用，调用方负责
+    /// begin/commitConfiguration。返回是否成功。
+    @discardableResult
+    private static func applyCandidate(_ candidate: FormatCandidate,
+                                       to device: AVCaptureDevice,
+                                       photoOutput: AVCapturePhotoOutput,
+                                       preferDepth: Bool) -> Bool {
         do {
             try device.lockForConfiguration()
-            // Live 支持没有 per-format 属性可查：isLivePhotoCaptureSupported
-            // 只在 AVCapturePhotoOutput 上，反映当前会话配置（activeFormat、
-            // 是否挂了 movie 输出等）。Live 开时按评分顺序逐个激活候选
-            // format 实测，首个支持 Live 的胜出；试满上限或无一支持则
-            // 回退评分最佳，拍照不中断。调用方均已把 device 输入与
-            // photoOutput 挂上会话、且处于 beginConfiguration 事务内。
-            if preferLive {
-                var tried = Set<ObjectIdentifier>()
-                for candidate in scored {
-                    guard tried.count < 10 else { break }
-                    guard tried.insert(ObjectIdentifier(candidate.format)).inserted else { continue }
-                    if device.activeFormat != candidate.format {
-                        device.activeFormat = candidate.format
-                    }
-                    if photoOutput.isLivePhotoCaptureSupported {
-                        best = candidate
-                        break
-                    }
+            if device.activeFormat != candidate.format {
+                device.activeFormat = candidate.format
+            }
+            // 深度 format：选分辨率最高的 disparity 格式（与双摄/
+            // TrueDepth 默认一致，FilmProcessor 按 disparity 解读）；
+            // 无 disparity 时退而选任意深度格式，采集时再转 disparity。
+            // 不需要深度时清掉，避免管线为深度预留资源影响 Live。
+            if preferDepth {
+                let depthFormats = candidate.format.supportedDepthDataFormats
+                let disparity = depthFormats.filter {
+                    let type = CMFormatDescriptionGetMediaSubType($0.formatDescription)
+                    return type == kCVPixelFormatType_DisparityFloat16
+                        || type == kCVPixelFormatType_DisparityFloat32
                 }
-                if device.activeFormat != best.format {
-                    device.activeFormat = best.format
+                let chosen = (disparity.isEmpty ? depthFormats : disparity).max {
+                    let a = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
+                    let b = CMVideoFormatDescriptionGetDimensions($1.formatDescription)
+                    return Int(a.width) * Int(a.height) < Int(b.width) * Int(b.height)
                 }
-                BootLog.write("applyFormat live probe tried=\(tried.count) supported=\(photoOutput.isLivePhotoCaptureSupported)")
-            } else if device.activeFormat != best.format {
-                device.activeFormat = best.format
+                device.activeDepthDataFormat = chosen
+            } else if device.activeDepthDataFormat != nil {
+                device.activeDepthDataFormat = nil
             }
             // 预览与成片一致：强制 SDR + sRGB 视频帧。
             // 默认 automaticallyAdjustsVideoHDREnabled=true，夜间系统会自动开
@@ -733,21 +825,411 @@ final class CameraManager: NSObject, ObservableObject {
             // 而照片走 Smart HDR 成片正常）。关掉视频 HDR 并锁定 sRGB 后，
             // 预览帧与成片（renderJPEG 输出 DeviceRGB）同一色彩编码。
             // 照片 HDR 不受影响：仍由 photoQualityPrioritization=.quality 决定。
+            // 深度变焦范围可能是离散的（如 [2...2, 4...4]），
+            // 范围外设 zoom 抛异常（Apple 文档）：开启深度前
+            // 把当前 zoom 吸附到最近的深度支持范围
+            if preferDepth {
+                let ranges = candidate.format
+                    .supportedVideoZoomRangesForDepthDataDelivery
+                if !ranges.isEmpty,
+                   !ranges.contains(where: { $0.contains(device.videoZoomFactor) }) {
+                    let bounds = ranges.flatMap { [$0.lowerBound, $0.upperBound] }
+                    if let nearest = bounds.min(by: {
+                        abs($0 - device.videoZoomFactor)
+                            < abs($1 - device.videoZoomFactor)
+                    }) {
+                        BootLog.write("applyCandidate depth zoom snap \(device.videoZoomFactor) -> \(nearest) ranges=\(ranges)")
+                        device.videoZoomFactor = nearest
+                    }
+                }
+            }
             device.automaticallyAdjustsVideoHDREnabled = false
-            if best.format.isVideoHDRSupported {
+            if candidate.format.isVideoHDRSupported {
                 device.isVideoHDREnabled = false
             }
-            if best.format.supportedColorSpaces.contains(.sRGB) {
+            if candidate.format.supportedColorSpaces.contains(.sRGB) {
                 device.activeColorSpace = .sRGB
             }
             device.unlockForConfiguration()
-            BootLog.write("applyFormat colorSpace=\(device.activeColorSpace.rawValue) videoHDR=\(device.isVideoHDREnabled)")
         } catch {
-            BootLog.write("applyFormat lock failed: \(error)")
+            BootLog.write("applyCandidate lock failed: \(error)")
+            return false
+        }
+        // 必须在探针之前设：maxPhotoDimensions 本身就可能翻转
+        // isLivePhotoCaptureSupported（24/48MP 档尤其）
+        photoOutput.maxPhotoDimensions = candidate.dim
+        return true
+    }
+
+    /// 按像素档位选 format 并激活（不做 Live/深度降档搜索，
+    /// 那是 reconcilePhotoFeatures 的职责；这里只保证探针在
+    /// maxPhotoDimensions 之后）。返回实际生效尺寸，nil 表示
+    /// 该设备达不到（调用方负责回退）。
+    @discardableResult
+    private static func applyFormat(to device: AVCaptureDevice,
+                                    photoOutput: AVCapturePhotoOutput,
+                                    resolution: PhotoResolution,
+                                    preferLive: Bool = true,
+                                    preferDepth: Bool = false) -> CMVideoDimensions? {
+        let scored = formatCandidates(device: device, resolution: resolution,
+                                      preferDepth: preferDepth)
+        guard let fallback = scored.first else { return nil }
+        var best = fallback
+        if preferLive || preferDepth {
+            var tried = 0
+            for candidate in scored {
+                guard tried < 12 else { break }
+                tried += 1
+                guard applyCandidate(candidate, to: device,
+                                     photoOutput: photoOutput,
+                                     preferDepth: preferDepth) else { continue }
+                let liveOK = !preferLive || photoOutput.isLivePhotoCaptureSupported
+                let depthOK = !preferDepth || photoOutput.isDepthDataDeliverySupported
+                BootLog.write("applyFormat probe dim=\(candidate.dim.width)x\(candidate.dim.height) liveSupported=\(photoOutput.isLivePhotoCaptureSupported) depthSupported=\(photoOutput.isDepthDataDeliverySupported)")
+                if liveOK && depthOK { best = candidate; break }
+            }
+            BootLog.write("applyFormat probe tried=\(tried) liveSupported=\(photoOutput.isLivePhotoCaptureSupported) depthSupported=\(photoOutput.isDepthDataDeliverySupported)")
+        }
+        guard applyCandidate(best, to: device, photoOutput: photoOutput,
+                             preferDepth: preferDepth) else { return nil }
+        BootLog.write("applyFormat colorSpace=\(device.activeColorSpace.rawValue) videoHDR=\(device.isVideoHDREnabled) maxPhoto=\(best.dim.width)x\(best.dim.height)")
+        return best.dim
+    }
+
+    // MARK: Live / 深度最终配置重配
+
+    /// 支持深度的虚拟 device（Apple 文档：深度必须选虚拟 device，
+    /// 选普通广角不开启深度）。后置优先 LiDAR（广角视野不变、
+    /// 变焦语义不变、绝对深度），其次双摄（1×=广角），再三摄/
+    /// 双广角（1×=超广角，切换时按 switchOver 修正变焦）；
+    /// 前置 TrueDepth。iOS 17 部署目标下这些类型均可用
+    /// （LiDAR 类型 iOS 15.4+）。
+    private static func depthDevice(position: AVCaptureDevice.Position) -> AVCaptureDevice? {
+        let types: [AVCaptureDevice.DeviceType] = position == .back
+            ? [.builtInLiDARDepthCamera, .builtInDualCamera,
+               .builtInTripleCamera, .builtInDualWideCamera]
+            : [.builtInTrueDepthCamera]
+        for type in types {
+            if let device = device(type: type, position: position),
+               device.formats.contains(where: { !$0.supportedDepthDataFormats.isEmpty }) {
+                return device
+            }
+        }
+        return nil
+    }
+
+    private static func deviceHasDepthFormats(_ device: AVCaptureDevice) -> Bool {
+        device.formats.contains { !$0.supportedDepthDataFormats.isEmpty }
+    }
+
+    /// 虚拟 device 里广角（1× 显示倍率）对应的 videoZoomFactor：
+    /// 双广角/三摄的 1 是超广角，广角在首个 switchOver 处；
+    /// LiDAR/双摄/TrueDepth 的 1 即广角。
+    private static func wideZoomFactor(of device: AVCaptureDevice) -> CGFloat {
+        switch device.deviceType {
+        case .builtInDualWideCamera, .builtInTripleCamera:
+            return device.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue ?? 2
+        default:
+            return 1
+        }
+    }
+
+    /// 在已 beginConfiguration 的事务内替换视频输入（保留音频输入，
+    /// Live 声音不中断），并按显示倍率修正虚拟 device 变焦。
+    private func swapVideoInput(to newDevice: AVCaptureDevice,
+                                position newPosition: AVCaptureDevice.Position) -> Bool {
+        guard let newInput = try? AVCaptureDeviceInput(device: newDevice) else {
+            return false
+        }
+        let oldVideoInputs = session.inputs.filter {
+            $0.ports.contains { $0.mediaType == .video }
+        }
+        for input in oldVideoInputs { session.removeInput(input) }
+        guard session.canAddInput(newInput) else {
+            for input in oldVideoInputs where session.canAddInput(input) {
+                session.addInput(input)
+            }
+            BootLog.write("swapVideoInput failed, restored old input")
+            return false
+        }
+        session.addInput(newInput)
+        device = newDevice
+        currentPosition = newPosition
+        currentUltraWide = newDevice.deviceType == .builtInUltraWideCamera
+        usingDepthDevice = false
+        queueDisplayZoom = currentUltraWide ? 0.5 : 1.0
+        let wideFactor = Self.wideZoomFactor(of: newDevice)
+        let factor = min(max(queueDisplayZoom * wideFactor, 1),
+                         min(newDevice.activeFormat.videoMaxZoomFactor, 10 * wideFactor))
+        do {
+            try newDevice.lockForConfiguration()
+            newDevice.videoZoomFactor = factor
+            newDevice.unlockForConfiguration()
+        } catch {}
+        lastZoomApplied = factor
+        BootLog.write("swapVideoInput -> \(newDevice.deviceType.rawValue) wideFactor=\(wideFactor) zoomFactor=\(factor) displayZoom=\(queueDisplayZoom)")
+        return true
+    }
+
+    /// Live 含声音需音频输入（Apple 文档）；已授权才挂，未授权
+    /// 不在此弹窗（setLivePhotoEnabled 负责请求），Live 无声拍摄。
+    private func ensureAudioInputForLive() {
+        guard audioInput == nil else { return }
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+              let mic = AVCaptureDevice.default(for: .audio),
+              let input = try? AVCaptureDeviceInput(device: mic),
+              session.canAddInput(input) else {
+            BootLog.write("live audio input unavailable (auth=\(AVCaptureDevice.authorizationStatus(for: .audio).rawValue)), live will be silent")
+            return
+        }
+        session.addInput(input)
+        audioInput = input
+        BootLog.write("live audio input added")
+    }
+
+    /// 最终配置探针：连接方向/镜像、防抖（含照片连接封顶）、
+    /// 深度/Live 开关全部定版后再读 supported，并复核开启后
+    /// 是否被对方翻转。两者都要时两种开启顺序都试。
+    /// 会话队列、已 beginConfiguration 时调用。
+    private func probeFinalConfiguration(wantLive: Bool, wantDepth: Bool,
+                                         context: String) -> Bool {
+        applyConnectionSettings()
+        applyStabilization(effectiveStabilization, notify: false)
+        func enableAndVerify(depthFirst: Bool) -> Bool {
+            if depthFirst {
+                photoOutput.isDepthDataDeliveryEnabled =
+                    wantDepth && photoOutput.isDepthDataDeliverySupported
+                photoOutput.isLivePhotoCaptureEnabled =
+                    wantLive && photoOutput.isLivePhotoCaptureSupported
+            } else {
+                photoOutput.isLivePhotoCaptureEnabled =
+                    wantLive && photoOutput.isLivePhotoCaptureSupported
+                photoOutput.isDepthDataDeliveryEnabled =
+                    wantDepth && photoOutput.isDepthDataDeliverySupported
+            }
+            let liveOK = !wantLive
+                || (photoOutput.isLivePhotoCaptureSupported
+                    && photoOutput.isLivePhotoCaptureEnabled)
+            let depthOK = !wantDepth
+                || (photoOutput.isDepthDataDeliverySupported
+                    && photoOutput.isDepthDataDeliveryEnabled)
+            BootLog.write("probe \(context) depthFirst=\(depthFirst) maxPhoto=\(photoOutput.maxPhotoDimensions.width)x\(photoOutput.maxPhotoDimensions.height) liveSupported=\(photoOutput.isLivePhotoCaptureSupported) liveEnabled=\(photoOutput.isLivePhotoCaptureEnabled) depthSupported=\(photoOutput.isDepthDataDeliverySupported) depthEnabled=\(photoOutput.isDepthDataDeliveryEnabled) quality=\(photoOutput.maxPhotoQualityPrioritization.rawValue) photoStabCap=\(String(describing: photoStabilizationCap?.label)) movieInSession=\(session.outputs.contains(movieOutput)) proRAWEnabled=\(photoOutput.isAppleProRAWEnabled)")
+            return liveOK && depthOK
+        }
+        if enableAndVerify(depthFirst: true) { return true }
+        if wantLive && wantDepth {
+            photoOutput.isLivePhotoCaptureEnabled = false
+            photoOutput.isDepthDataDeliveryEnabled = false
+            if enableAndVerify(depthFirst: false) { return true }
+        }
+        return false
+    }
+
+    /// Live/深度统一重配（会话队列调用，自带 begin/commit，
+    /// 调用方不要再包事务）：在最终配置下探针，不支持则按
+    /// 像素档从高到低搜真支持的 format+maxPhotoDimensions，
+    /// 每档依次尝试原防抖/原质量、照片防抖封顶关闭、质量优先
+    /// 降 balanced、降 speed。深度与 Live 不能同开时保留深度
+    /// （光圈是用户刚拨的显式意图）并 toast 明示 Live 暂停；
+    /// 深度无解时保留 Live、虚化回退人像分割并 toast。
+    /// 绝不假装支持：结果发布到 livePhotoSupported/depthSupported。
+    @discardableResult
+    private func reconcilePhotoFeatures(reason: String, notify: Bool,
+                                        forceSearch: Bool) -> (live: Bool, depth: Bool) {
+        guard isConfigured, !queueVideoMode, !isReconciling,
+              let currentDevice = device else {
+            return (photoOutput.isLivePhotoCaptureSupported
+                        && photoOutput.isLivePhotoCaptureEnabled,
+                    photoOutput.isDepthDataDeliverySupported
+                        && photoOutput.isDepthDataDeliveryEnabled)
+        }
+        isReconciling = true
+        defer { isReconciling = false }
+        let wantLive = queueLiveEnabled && !queueRawEnabled
+        let wantDepth = queueAperture < 7.9 && !queueRawEnabled && !currentUltraWide
+        BootLog.write("reconcile begin reason=\(reason) wantLive=\(wantLive) wantDepth=\(wantDepth) aperture=\(queueAperture) resolution=\(queueResolution.label) actualTier=\(actualPhotoTier.label) raw=\(queueRawEnabled) ultraWide=\(currentUltraWide) device=\(currentDevice.deviceType.rawValue)")
+
+        session.beginConfiguration()
+        var swappedDevice = false
+        // Apple 文档硬约束：会话含 AVCaptureMovieFileOutput 时
+        // isLivePhotoCaptureSupported 恒 false。拍照模式下摘掉它
+        // （旧逻辑进过视频模式/配置时序都可能残留，是三档全灭
+        // 的可能根源之一）；videoDataOutput 与 Live 可共存，不动。
+        if wantLive, session.outputs.contains(movieOutput),
+           !movieOutput.isRecording {
+            session.removeOutput(movieOutput)
+            BootLog.write("reconcile removed movieOutput for live")
+        }
+        if wantLive {
+            ensureAudioInputForLive()
+        } else if let audioInput, !queueVideoMode {
+            // Live 关且非视频模式：摘麦克风，不亮橙点
+            session.removeInput(audioInput)
+            self.audioInput = nil
+        }
+        // ProRAW 与 Live/深度互斥（Apple 支持文档：ProRAW 不能
+        // 与 Live/人像同用）：RAW 关时确保 ProRAW 输出开关关，
+        // 免得残留开启翻转 supported；RAW 开时 Live/深度已让位。
+        if photoOutput.isAppleProRAWSupported {
+            photoOutput.isAppleProRAWEnabled = queueRawEnabled
+        }
+        // 深度 device 切换：光圈 <7.9 且当前 device 无深度格式
+        // 时切虚拟深度 device；光圈回到 >=7.9 切回普通镜头。
+        if wantDepth, !Self.deviceHasDepthFormats(currentDevice) {
+            if let depthDevice = Self.depthDevice(position: currentPosition),
+               swapVideoInput(to: depthDevice, position: currentPosition) {
+                usingDepthDevice = true
+                swappedDevice = true
+            } else {
+                BootLog.write("reconcile no depth device for position=\(currentPosition.rawValue)")
+            }
+        } else if !wantDepth, usingDepthDevice,
+                  let normal = currentUltraWide
+                    ? Self.device(type: .builtInUltraWideCamera, position: .back)
+                    : Self.bestDevice(position: currentPosition),
+                  swapVideoInput(to: normal, position: currentPosition) {
+            usingDepthDevice = false
+            swappedDevice = true
+        }
+
+        // 快速路径：当前最终配置已满足且档位已是偏好档（或非强制
+        // 搜索时已降档满足），只探针不重搜——拍照前兜底走这里，
+        // 不给快门加延迟。
+        let satisfiedNow = probeFinalConfiguration(
+            wantLive: wantLive, wantDepth: wantDepth,
+            context: "\(reason)/current")
+        if satisfiedNow, !swappedDevice,
+           !forceSearch || actualPhotoTier == queueResolution {
+            session.commitConfiguration()
+            publishPhotoFeatureState()
+            BootLog.write("reconcile fast-path satisfied tier=\(actualPhotoTier.label)")
+            return (wantLive, wantDepth)
+        }
+
+        // 降档搜索：档位从偏好往下，每档内逐级放宽防抖/质量。
+        func search(wantLive: Bool, wantDepth: Bool) -> PhotoResolution? {
+            guard let searchDevice = device else { return nil }
+            let tiers = PhotoResolution.allCases
+                .filter { $0.rawValue <= queueResolution.rawValue }
+                .sorted { $0.rawValue > $1.rawValue }
+            for tier in tiers {
+                let candidates = Self.formatCandidates(
+                    device: searchDevice, resolution: tier,
+                    preferDepth: wantDepth)
+                guard !candidates.isEmpty else {
+                    BootLog.write("reconcile search tier=\(tier.label) no candidates")
+                    continue
+                }
+                for stage in 0...3 {
+                    photoStabilizationCap = stage >= 1 ? .off : nil
+                    photoOutput.maxPhotoQualityPrioritization =
+                        stage >= 3 ? .speed : stage >= 2 ? .balanced : .quality
+                    let limit = stage == 0 ? 10 : 4
+                    for candidate in candidates.prefix(limit) {
+                        guard Self.applyCandidate(
+                            candidate, to: searchDevice,
+                            photoOutput: photoOutput,
+                            preferDepth: wantDepth) else { continue }
+                        if probeFinalConfiguration(
+                            wantLive: wantLive, wantDepth: wantDepth,
+                            context: "\(reason)/tier\(tier.label)/stage\(stage)") {
+                            BootLog.write("reconcile search success tier=\(tier.label) stage=\(stage) dim=\(candidate.dim.width)x\(candidate.dim.height)")
+                            return tier
+                        }
+                    }
+                }
+            }
             return nil
         }
-        photoOutput.maxPhotoDimensions = best.dim
-        return best.dim
+
+        var resultLive = false
+        var resultDepth = false
+        var message: String?
+        if let tier = search(wantLive: wantLive, wantDepth: wantDepth) {
+            actualPhotoTier = tier
+            resultLive = wantLive
+            resultDepth = wantDepth
+            if tier != queueResolution {
+                message = wantDepth
+                    ? "光圈深度已开启，像素自动降至 \(tier.label)（偏好 \(queueResolution.label)，光圈回 ƒ/8 恢复）"
+                    : "Live 已开启，像素自动降至 \(tier.label)（偏好 \(queueResolution.label)，关 Live 恢复）"
+            } else if notify, wantLive || wantDepth {
+                message = wantLive && wantDepth ? "Live + 系统深度已开启"
+                    : wantLive ? "Live 已开启" : "系统深度已开启"
+            }
+            if photoStabilizationCap != nil, wantLive {
+                message = (message ?? "Live 已开启") + "；照片防抖已降级关闭以启用 Live"
+            }
+        } else if wantLive && wantDepth {
+            // 两者不能同开：保留深度，Live 暂停并明示
+            if let tier = search(wantLive: false, wantDepth: true) {
+                actualPhotoTier = tier
+                resultDepth = true
+                photoOutput.isLivePhotoCaptureEnabled = false
+                message = "光圈深度与 Live 不能同开，已保留深度，Live 暂停（光圈回 ƒ/8 恢复）"
+            } else if let tier = search(wantLive: true, wantDepth: false) {
+                actualPhotoTier = tier
+                resultLive = true
+                photoOutput.isDepthDataDeliveryEnabled = false
+                message = "当前镜头不支持系统深度，已保留 Live，虚化用人像分割"
+            }
+        }
+        if !resultLive && !resultDepth && !wantLive && !wantDepth {
+            // 无 Live/深度需求但搜索无候选（极端）：恢复偏好档
+            if let searchDevice = device {
+                Self.applyFormat(to: searchDevice, photoOutput: photoOutput,
+                                 resolution: queueResolution,
+                                 preferLive: false, preferDepth: false)
+            }
+            actualPhotoTier = queueResolution
+            photoStabilizationCap = nil
+            photoOutput.maxPhotoQualityPrioritization = .quality
+            photoOutput.isLivePhotoCaptureEnabled = false
+            photoOutput.isDepthDataDeliveryEnabled = false
+            applyConnectionSettings()
+            applyStabilization(effectiveStabilization, notify: false)
+        }
+        if !resultLive && !resultDepth && (wantLive || wantDepth) {
+            // 全无解：停在偏好档最佳 format 静态拍摄，诚实提示
+            if let searchDevice = device {
+                Self.applyFormat(to: searchDevice, photoOutput: photoOutput,
+                                 resolution: queueResolution,
+                                 preferLive: false, preferDepth: false)
+            }
+            actualPhotoTier = queueResolution
+            photoStabilizationCap = nil
+            photoOutput.maxPhotoQualityPrioritization = .quality
+            photoOutput.isLivePhotoCaptureEnabled = false
+            photoOutput.isDepthDataDeliveryEnabled = false
+            applyConnectionSettings()
+            applyStabilization(effectiveStabilization, notify: false)
+            message = wantDepth && !wantLive
+                ? "当前镜头不支持系统深度，虚化用人像分割"
+                : "当前配置不支持 Live（已尝试降至 12MP），将拍静态图"
+        }
+        if queueAperture < 7.9, currentUltraWide, notify {
+            message = "超广角不支持系统深度，虚化用人像分割"
+        }
+        session.commitConfiguration()
+        if let device, !usingDepthDevice {
+            refreshCapabilities(device: device)
+        }
+        updateMaxPhotoText()
+        publishPhotoFeatureState()
+        BootLog.write("reconcile end reason=\(reason) live=\(resultLive) depth=\(resultDepth) tier=\(actualPhotoTier.label) liveSupported=\(photoOutput.isLivePhotoCaptureSupported) depthSupported=\(photoOutput.isDepthDataDeliverySupported)")
+        if notify, let message {
+            DispatchQueue.main.async { self.onVideoMessage?(message) }
+        }
+        return (resultLive, resultDepth)
+    }
+
+    private func publishPhotoFeatureState() {
+        let live = photoOutput.isLivePhotoCaptureSupported
+        let depth = photoOutput.isDepthDataDeliverySupported
+        DispatchQueue.main.async {
+            self.livePhotoSupported = live
+            self.depthSupported = depth
+        }
     }
 
     /// 设备最高可达像素 + RAW/ProRAW 支持情况（会话队列调用，结果发布到主线程）
@@ -775,48 +1257,31 @@ final class CameraManager: NSObject, ObservableObject {
         let previous = resolution
         BootLog.write("setResolution \(previous.label) -> \(target.label)")
         sessionQueue.async {
-            guard let device = self.device else {
+            guard self.device != nil else {
                 DispatchQueue.main.async { self.isSwitchingResolution = false }
                 return
             }
-            let oldFormat = device.activeFormat
-            let oldDim = self.photoOutput.maxPhotoDimensions
-            self.session.beginConfiguration()
-            let applied = Self.applyFormat(to: device, photoOutput: self.photoOutput,
-                                           resolution: target,
-                                           preferLive: self.queueLiveEnabled && !self.queueRawEnabled)
-            if applied == nil {
-                // 回退：恢复原 format 与尺寸
-                do {
-                    try device.lockForConfiguration()
-                    device.activeFormat = oldFormat
-                    device.unlockForConfiguration()
-                } catch {}
-                self.photoOutput.maxPhotoDimensions = oldDim
-            }
-            // format 变化后 RAW 可用性可能变，重新探测；ProRAW 开关保持一致
-            if self.photoOutput.isAppleProRAWSupported {
-                self.photoOutput.isAppleProRAWEnabled = self.queueRawEnabled
-            }
-            if self.photoOutput.isLivePhotoCaptureSupported {
-                self.photoOutput.isLivePhotoCaptureEnabled = self.queueLiveEnabled
-            }
-            // format 变化后防抖支持可能变，重新应用实际等级（不支持时降级提示）
-            self.applyStabilization(self.effectiveStabilization, notify: true)
-            if applied != nil { self.queueResolution = target }
-            self.session.commitConfiguration()
-            self.refreshCapabilities(device: device)
-            self.updateMaxPhotoText()
+            // 偏好档先更新，reconcile 在最终配置下探针 Live/深度，
+            // 该档不支持时自动降档搜索并以 actualPhotoTier 明示，
+            // 不再出现「切了 24/48MP 但 Live 假支持」。
+            self.queueResolution = target
+            let result = self.reconcilePhotoFeatures(
+                reason: "setResolution", notify: false, forceSearch: true)
+            let dim = self.photoOutput.maxPhotoDimensions
+            let actualTier = self.actualPhotoTier
+            let capped = self.photoStabilizationCap != nil
             DispatchQueue.main.async {
                 self.isSwitchingResolution = false
-                if let applied {
-                    self.resolution = target
-                    let mp = Double(applied.width) * Double(applied.height) / 1_000_000
-                    self.onResolutionMessage?(String(format: "已切换 \(target.label)（%d×%d · %.0fMP）",
-                                                     applied.width, applied.height, mp))
-                } else {
-                    self.onResolutionMessage?("当前摄像头不支持 \(target.label)，已保持 \(previous.label)")
-                }
+                self.resolution = target
+                let mp = Double(dim.width) * Double(dim.height) / 1_000_000
+                var text = actualTier == target
+                    ? String(format: "已切换 \(target.label)（%d×%d · %.0fMP）",
+                             dim.width, dim.height, mp)
+                    : "偏好 \(target.label)，当前实际 \(actualTier.label)（Live/深度约束，关 Live/光圈回 ƒ/8 恢复）"
+                if result.live { text += " · Live 开" }
+                if result.depth { text += " · 系统深度开" }
+                if capped { text += " · 照片防抖已降级保 Live" }
+                self.onResolutionMessage?(text)
             }
         }
     }
@@ -832,11 +1297,19 @@ final class CameraManager: NSObject, ObservableObject {
         BootLog.write("setRawEnabled \(enabled)")
         sessionQueue.async {
             self.queueRawEnabled = enabled
-            if self.photoOutput.isAppleProRAWSupported {
-                self.session.beginConfiguration()
-                self.photoOutput.isAppleProRAWEnabled = enabled
-                self.session.commitConfiguration()
+            guard self.isConfigured, !self.queueVideoMode else {
+                if self.photoOutput.isAppleProRAWSupported {
+                    self.session.beginConfiguration()
+                    self.photoOutput.isAppleProRAWEnabled = enabled
+                    self.session.commitConfiguration()
+                }
+                return
             }
+            // RAW 开：Live/深度让位并切回普通镜头恢复像素档；
+            // RAW 关：按 Live/光圈意图重新探针恢复（reconcile 内
+            // 同步 ProRAW 开关，不残留翻转 supported）
+            self.reconcilePhotoFeatures(reason: "setRawEnabled",
+                                         notify: true, forceSearch: true)
         }
     }
 
@@ -855,6 +1328,13 @@ final class CameraManager: NSObject, ObservableObject {
             if self.isConfigured {
                 self.applyStabilization(self.effectiveStabilization,
                                         notify: true, confirm: true)
+                // 强防抖可能翻转 Live 支持：最终配置下复核，
+                // 必要时封顶照片连接防抖保 Live（reconcile 内 toast）
+                if self.queueLiveEnabled, !self.queueRawEnabled,
+                   !self.queueVideoMode {
+                    self.reconcilePhotoFeatures(reason: "setStabilization",
+                                                 notify: true, forceSearch: true)
+                }
             }
         }
     }
@@ -880,7 +1360,15 @@ final class CameraManager: NSObject, ObservableObject {
             return
         }
         for item in existing where item.conn.isVideoStabilizationSupported {
-            item.conn.preferredVideoStabilizationMode = level.mode
+            // 照片/Live 连接可能被 reconcile 封顶（强防抖翻转
+            // Live 支持时降级关闭），预览/视频连接不受影响；
+            // 拍照前重申防抖也不会把封顶冲掉、Live 再次失效。
+            var connLevel = level
+            if item.name == "photoLive", let cap = photoStabilizationCap,
+               cap.rawValue < connLevel.rawValue {
+                connLevel = cap
+            }
+            item.conn.preferredVideoStabilizationMode = connLevel.mode
         }
         for item in existing {
             BootLog.write("stabilization conn=\(item.name) supported=\(item.conn.isVideoStabilizationSupported) preferred=\(LiveStabilizationLevel(mode: item.conn.preferredVideoStabilizationMode).label) active=\(LiveStabilizationLevel(mode: item.conn.activeVideoStabilizationMode).label) selected=\(queueStabilization.label) effective=\(level.label)")
@@ -949,7 +1437,10 @@ final class CameraManager: NSObject, ObservableObject {
     private func replaceInput(with newDevice: AVCaptureDevice,
                               position newPosition: AVCaptureDevice.Position) -> Bool {
         guard let newInput = try? AVCaptureDeviceInput(device: newDevice) else { return false }
-        let oldInputs = session.inputs
+        // 只换视频输入，保留音频输入（Live 声音/视频录音不中断）
+        let oldInputs = session.inputs.filter {
+            $0.ports.contains { $0.mediaType == .video }
+        }
         session.beginConfiguration()
         for input in oldInputs { session.removeInput(input) }
         guard session.canAddInput(newInput) else {
@@ -977,13 +1468,6 @@ final class CameraManager: NSObject, ObservableObject {
             }
         }
         refreshCapabilities(device: newDevice)
-        if photoOutput.isLivePhotoCaptureSupported {
-            photoOutput.isLivePhotoCaptureEnabled = queueLiveEnabled
-        }
-        BootLog.write("live supported=\(photoOutput.isLivePhotoCaptureSupported) enabled=\(photoOutput.isLivePhotoCaptureEnabled)")
-        if photoOutput.isAppleProRAWSupported {
-            photoOutput.isAppleProRAWEnabled = queueRawEnabled
-        }
         applyConnectionSettings()
         // 视频模式换镜头后恢复视频 format（applyFormat 刚按拍照档位设过）
         if queueVideoMode {
@@ -998,6 +1482,12 @@ final class CameraManager: NSObject, ObservableObject {
         // 新镜头重新应用防抖等级（不支持时降级提示实际档位）
         applyStabilization(effectiveStabilization, notify: true)
         session.commitConfiguration()
+        // 拍照模式：新镜头最终配置下复核 Live/深度（光圈 <7.9
+        // 时可能再切深度 device，超广角则深度让位并提示）
+        if !queueVideoMode {
+            reconcilePhotoFeatures(reason: "replaceInput",
+                                     notify: true, forceSearch: true)
+        }
         updateMaxPhotoText()
         return true
     }
@@ -1039,15 +1529,37 @@ final class CameraManager: NSObject, ObservableObject {
     func setZoom(_ value: CGFloat) {
         sessionQueue.async {
             guard let device = self.device else { return }
-            let clamped = min(max(value, 1.0), min(device.activeFormat.videoMaxZoomFactor, 10))
-            if abs(clamped - self.lastZoomApplied) < 0.01 { return }  // 捏合高频回调合并
-            self.lastZoomApplied = clamped
+            // 深度虚拟 device（三摄/双广角）1× 显示倍率对应
+            // switchOver 变焦系数，入参按显示倍率换算
+            let wideFactor = self.usingDepthDevice
+                ? Self.wideZoomFactor(of: device) : 1
+            let clamped = min(max(value * wideFactor, wideFactor),
+                              min(device.activeFormat.videoMaxZoomFactor,
+                                  10 * wideFactor))
+            // 深度开启时 zoom 只能落在深度支持范围内（离散范围
+            // 外设值抛异常），吸附到最近范围界
+            var target = clamped
+            if self.photoOutput.isDepthDataDeliveryEnabled {
+                let ranges = device.activeFormat
+                    .supportedVideoZoomRangesForDepthDataDelivery
+                if !ranges.isEmpty,
+                   !ranges.contains(where: { $0.contains(target) }) {
+                    let bounds = ranges.flatMap { [$0.lowerBound, $0.upperBound] }
+                    if let nearest = bounds.min(by: {
+                        abs($0 - target) < abs($1 - target)
+                    }) { target = nearest }
+                }
+            }
+            if abs(target - self.lastZoomApplied) < 0.01 { return }  // 捏合高频回调合并
+            self.lastZoomApplied = target
             do {
                 try device.lockForConfiguration()
-                device.videoZoomFactor = clamped
+                device.videoZoomFactor = target
                 device.unlockForConfiguration()
             } catch {}
-            let display = self.currentUltraWide ? clamped * 0.5 : clamped
+            let display = self.currentUltraWide
+                ? target * 0.5 : target / wideFactor
+            self.queueDisplayZoom = display
             DispatchQueue.main.async { self.zoom = display }
         }
     }
@@ -1076,16 +1588,26 @@ final class CameraManager: NSObject, ObservableObject {
             self.currentUltraWide = wantUltraWide
             self.lastZoomApplied = 0
             DispatchQueue.main.async { self.isUltraWideActive = wantUltraWide }
-            // replaceInput 后新镜头变焦系数为 1，再设目标系数
-            let factor = wantUltraWide ? clampedTarget / 0.5 : clampedTarget
+            // replaceInput 内 reconcile 可能已切到深度虚拟 device，
+            // 变焦必须设在当前 device 上并按 wideFactor 换算，
+            // 不能再写旧 newDevice（会把三摄打回超广角视野）
+            guard let activeDevice = self.device else { return }
+            let wideFactor = self.usingDepthDevice
+                ? Self.wideZoomFactor(of: activeDevice) : 1
+            let factor = wantUltraWide
+                ? clampedTarget / 0.5 : clampedTarget * wideFactor
             let clamped = min(max(factor, 1.0),
-                              min(newDevice.activeFormat.videoMaxZoomFactor, 10))
+                              min(activeDevice.activeFormat.videoMaxZoomFactor,
+                                  10 * wideFactor))
             do {
-                try newDevice.lockForConfiguration()
-                newDevice.videoZoomFactor = clamped
-                newDevice.unlockForConfiguration()
+                try activeDevice.lockForConfiguration()
+                activeDevice.videoZoomFactor = clamped
+                activeDevice.unlockForConfiguration()
             } catch {}
-            let display = wantUltraWide ? clamped * 0.5 : clamped
+            self.lastZoomApplied = clamped
+            let display = wantUltraWide
+                ? clamped * 0.5 : clamped / wideFactor
+            self.queueDisplayZoom = display
             DispatchQueue.main.async { self.zoom = display }
         }
     }
@@ -1134,6 +1656,7 @@ final class CameraManager: NSObject, ObservableObject {
         if shutterSound { AudioServicesPlaySystemSound(1108) }
         let wantRaw = rawEnabled && rawSupported
         let wantLive = livePhotoEnabled && !wantRaw
+        let wantDepth = aperture < 7.9 && !wantRaw
         let hdr = hdrEnabled, flash = flashMode
         let original = originalMode, sharpen = sharpeningEnabled
         // 拍摄瞬间方向/位置/画幅在主线程定格：横拍时画幅宽高互换
@@ -1147,7 +1670,7 @@ final class CameraManager: NSObject, ObservableObject {
         let aspect: CGFloat? = (frontLandscapeSim && position == .front)
             ? 4.0 / 3.0
             : captureAspect.map { isLandscape && $0 > 0 ? 1 / $0 : $0 }
-        BootLog.write("capturePhoto resolution=\(resolution.label) raw=\(wantRaw) live=\(wantLive) hdr=\(hdrEnabled) original=\(original) sharpen=\(sharpen) angle=\(String(describing: captureAngle)) zoom=\(zoom)")
+        BootLog.write("capturePhoto resolution=\(resolution.label) raw=\(wantRaw) live=\(wantLive) depth=\(wantDepth) aperture=\(aperture) hdr=\(hdrEnabled) original=\(original) sharpen=\(sharpen) angle=\(String(describing: captureAngle)) zoom=\(zoom)")
         sessionQueue.async {
             guard self.session.isRunning,
                   self.photoOutput.connection(with: .video)?.isActive == true else {
@@ -1159,8 +1682,13 @@ final class CameraManager: NSObject, ObservableObject {
             }
             if let captureAngle { self.queueCaptureRotationAngle = captureAngle }
             self.pendingFreshCaptureAngle = captureAngle
+            // 拍照前兜底重配一次：最终配置探针 Live/深度，已满足
+            // 走快速路径不加延迟；被其他路径（换镜头/视频模式/
+            // 防抖）冲掉时在此搜回真支持配置，不假装支持。
+            let features = self.reconcilePhotoFeatures(
+                reason: "capturePhoto", notify: false, forceSearch: false)
             self.applyConnectionSettings()   // 照片/Live 连接方向=拍摄瞬间设备方向
-            // 拍摄前重申防抖到三条连接，确保 Live 配对视频用所选等级
+            // 拍摄前重申防抖到三条连接（照片连接尊重 Live 封顶）
             self.applyStabilization(self.effectiveStabilization, notify: false)
             self.pendingLocation = captureLocation
             self.pendingCropAspect = aspect
@@ -1191,28 +1719,52 @@ final class CameraManager: NSObject, ObservableObject {
             // - 无锐化+HDR关 = .speed（单帧油润，绕开 Deep Fusion）。
             // 原片/模拟同一矩阵。注意 .speed 在部分档位可能限制实际像素/
             // 无 Live 高质量融合，真机验证。
-            settings.photoQualityPrioritization = (sharpen && hdr) ? .quality
+            let desiredQuality: AVCapturePhotoOutput.QualityPrioritization =
+                (sharpen && hdr) ? .quality
                 : (!sharpen && !hdr) ? .speed : .balanced
-            BootLog.write("photoQualityPrioritization=\(settings.photoQualityPrioritization.rawValue)")
+            // settings 质量不得超过 output 上限（reconcile 为保
+            // Live 可能已降上限），超过会抛异常，按上限钳制
+            let maxQuality = self.photoOutput.maxPhotoQualityPrioritization
+            settings.photoQualityPrioritization =
+                desiredQuality.rawValue <= maxQuality.rawValue
+                ? desiredQuality : maxQuality
+            BootLog.write("photoQualityPrioritization=\(settings.photoQualityPrioritization.rawValue) max=\(maxQuality.rawValue)")
             if let device = self.device, device.hasFlash,
                self.photoOutput.supportedFlashModes.contains(flash) {
                 settings.flashMode = flash
             }
             self.currentCaptureID = settings.uniqueID
             self.pendingStill = nil
+            self.pendingDepthImage = nil
             self.pendingRawData = nil
             self.pendingLiveURL = nil
             self.expectingRaw = rawFormat != nil
-            if wantLive, self.photoOutput.isLivePhotoCaptureSupported,
-               !self.photoOutput.isLivePhotoCaptureEnabled {
-                self.photoOutput.isLivePhotoCaptureEnabled = true
-            }
-            self.expectingLive = wantLive && self.photoOutput.isLivePhotoCaptureSupported
+            // 闪光灯与 Live 互斥（系统行为）：开闪时不期待 Live
+            // 配对视频，避免等满 10 秒超时
+            let flashBlocksLive = flash != .off
+            self.expectingLive = wantLive && features.live && !flashBlocksLive
+                && self.photoOutput.isLivePhotoCaptureSupported
                 && self.photoOutput.isLivePhotoCaptureEnabled
-            BootLog.write("capture live want=\(wantLive) supported=\(self.photoOutput.isLivePhotoCaptureSupported) enabled=\(self.photoOutput.isLivePhotoCaptureEnabled) expecting=\(self.expectingLive)")
+            BootLog.write("capture live want=\(wantLive) supported=\(self.photoOutput.isLivePhotoCaptureSupported) enabled=\(self.photoOutput.isLivePhotoCaptureEnabled) expecting=\(self.expectingLive) flashBlocksLive=\(flashBlocksLive)")
             if wantLive && !self.expectingLive {
                 DispatchQueue.main.async {
-                    self.onVideoMessage?("当前像素档不支持 Live，已拍静态图")
+                    self.onVideoMessage?(flashBlocksLive
+                        ? "闪光灯开启，Live 暂停，已拍静态图"
+                        : "当前配置不支持 Live，已拍静态图")
+                }
+            }
+            // 系统深度：output 与 settings 两级开关都要开
+            // （Apple 文档），filtered 填补空洞，深度随文件嵌入
+            let depthReady = wantDepth && features.depth
+                && self.photoOutput.isDepthDataDeliverySupported
+                && self.photoOutput.isDepthDataDeliveryEnabled
+            settings.isDepthDataDeliveryEnabled = depthReady
+            settings.isDepthDataFiltered = true
+            settings.embedsDepthDataInPhoto = depthReady
+            BootLog.write("capture depth want=\(wantDepth) supported=\(self.photoOutput.isDepthDataDeliverySupported) enabled=\(self.photoOutput.isDepthDataDeliveryEnabled) settingsEnabled=\(depthReady)")
+            if wantDepth && !depthReady {
+                DispatchQueue.main.async {
+                    self.onVideoMessage?("系统深度不可用，虚化用人像分割")
                 }
             }
             if self.expectingLive {
@@ -1233,6 +1785,7 @@ final class CameraManager: NSObject, ObservableObject {
                     // 无成片超时：作废本次拍摄，迟到回调凭 uniqueID 丢弃，
                     // 不让它在用户以为失败后突然弹出编辑页/串到下一张
                     self.currentCaptureID = nil
+                    self.pendingDepthImage = nil
                     self.pendingRawData = nil
                     self.pendingLiveURL = nil
                     self.pendingLocation = nil
@@ -1262,8 +1815,10 @@ final class CameraManager: NSObject, ObservableObject {
                                     size: still.size,
                                     isRAW: pendingRawData != nil,
                                     cropAspect: pendingCropAspect ?? captureAspect,
-                                    location: pendingLocation)
-        pendingStill = nil; pendingRawData = nil; pendingLiveURL = nil
+                                    location: pendingLocation,
+                                    depthImage: pendingDepthImage)
+        pendingStill = nil; pendingDepthImage = nil
+        pendingRawData = nil; pendingLiveURL = nil
         pendingLocation = nil; pendingCropAspect = nil
         pendingFreshCaptureAngle = nil
         expectingLive = false; expectingRaw = false
@@ -1336,7 +1891,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                 expectingRaw = false
                 captureTimeout?.cancel()
                 currentCaptureID = nil
-                pendingStill = nil; pendingRawData = nil; pendingLiveURL = nil
+                pendingStill = nil; pendingDepthImage = nil; pendingRawData = nil; pendingLiveURL = nil
                 DispatchQueue.main.async {
                     self.isCapturing = false
                     self.errorMessage = "拍照失败：\(error.localizedDescription)"
@@ -1398,10 +1953,51 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             BootLog.write("orientation fallback rotate freshAngle=\(fresh) exif=\(String(describing: exifOrientation))")
         }
         BootLog.write("photo oriented exif=\(String(describing: exifOrientation)) size=\(Int(oriented.extent.width))x\(Int(oriented.extent.height)) freshAngle=\(String(describing: pendingFreshCaptureAngle)) front=\(currentPosition == .front) mirroredByConnection=\(photoMirroredByConnection)")
-        if currentPosition == .front && queueMirrorFront && !photoMirroredByConnection {
+        let manualMirror = currentPosition == .front && queueMirrorFront
+            && !photoMirroredByConnection
+        if manualMirror {
             // 连接不支持镜像时的回退：手动翻成与预览一致的镜像自拍
             oriented = oriented.transformed(by: CGAffineTransform(scaleX: -1, y: 1)
                 .translatedBy(x: -oriented.extent.width, y: 0))
+        }
+        // 系统深度：photo.depthData 与成片同为传感器方向，
+        // 按成片实际应用的 EXIF 方向变换深度图，保证与
+        // orientedImage 对齐；统一转 disparity（1/米）供
+        // FilmProcessor 解读（LiDAR 绝对深度在此转换）。
+        // converting 只能转 availableDepthDataTypes 内的类型，
+        // 否则抛异常，先查再转；不可转则丢弃深度走回退。
+        pendingDepthImage = nil
+        if let depthData = photo.depthData {
+            var effectiveExif = exifOrientation ?? 1
+            if (exifOrientation == nil || exifOrientation == 1),
+               ci.extent.width > ci.extent.height,
+               let fresh = pendingFreshCaptureAngle, fresh == 90 || fresh == 270 {
+                effectiveExif = fresh == 90 ? 6 : 8
+            }
+            let disparityType = kCVPixelFormatType_DisparityFloat16
+            if depthData.depthDataType == disparityType
+                || depthData.availableDepthDataTypes.contains(
+                    NSNumber(value: disparityType)) {
+                let converted = depthData.depthDataType == disparityType
+                    ? depthData
+                    : depthData.converting(toDepthDataType: disparityType)
+                let orientation = CGImagePropertyOrientation(
+                    rawValue: UInt32(effectiveExif)) ?? .up
+                let orientedDepth = converted
+                    .applyingExifOrientation(orientation)
+                var depthImage = CIImage(cvPixelBuffer: orientedDepth.depthDataMap)
+                if manualMirror {
+                    depthImage = depthImage.transformed(
+                        by: CGAffineTransform(scaleX: -1, y: 1)
+                            .translatedBy(x: -depthImage.extent.width, y: 0))
+                }
+                pendingDepthImage = depthImage
+                BootLog.write("depth received type=\(depthData.depthDataType) accuracy=\(depthData.depthDataAccuracy.rawValue) size=\(Int(depthImage.extent.width))x\(Int(depthImage.extent.height)) exif=\(effectiveExif)")
+            } else {
+                BootLog.write("depth dropped: cannot convert type=\(depthData.depthDataType) to disparity, available=\(depthData.availableDepthDataTypes)")
+            }
+        } else if queueAperture < 7.9 {
+            BootLog.write("depth missing in photo (aperture=\(queueAperture)), fallback to person segmentation")
         }
         pendingStill = (data, oriented.extent.size, oriented)
         finishIfReady()
@@ -1471,6 +2067,15 @@ extension CameraManager {
             // 进 4K60 封顶/不支持时 toast 实际档位
             self.applyStabilization(self.effectiveStabilization, notify: true)
             self.session.commitConfiguration()
+            if enabled {
+                // movie 输出在会话内，Live supported 恒 false，如实发布
+                self.publishPhotoFeatureState()
+                BootLog.write("video mode liveSupported=\(self.photoOutput.isLivePhotoCaptureSupported) (movieOutput in session)")
+            } else {
+                // 退出视频 movie 已摘，最终配置下恢复 Live/深度
+                self.reconcilePhotoFeatures(reason: "exitVideoMode",
+                                             notify: true, forceSearch: true)
+            }
             self.updateMaxPhotoText()
         }
     }

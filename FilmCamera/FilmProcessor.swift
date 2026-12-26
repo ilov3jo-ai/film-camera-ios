@@ -1,4 +1,5 @@
 import CoreImage
+import ImageIO
 import UIKit
 import Vision
 
@@ -32,9 +33,14 @@ final class FilmProcessor {
     /// 强度混合 + 光圈虚化 + 斑马纹；跳过颗粒/halation/暗角/漏光/
     /// 质感光晕柔肤/机身柔化/锐化等重活与发雾项，取景更透、更省电。
     /// preview=false（成片/Live/编辑保存）：全套不变（各发雾项已收敛）。
+    /// depth：系统深度图（disparity，1/米，近大远小，与 input
+    /// 同方向，见 CapturedPhoto.depthImage）。光圈 <7.9 且有深度
+    /// 时用真深度虚化；无深度回退人像分割/径向。旧调用不传
+    /// depth 行为不变（预览无深度）。
     func process(_ input: CIImage, stock: FilmStock, adj: FilmAdjustments,
                  cubeLUT: CubeLUT? = nil, seed: CGFloat = 0,
-                 zebra: Bool = false, preview: Bool = false) -> CIImage {
+                 zebra: Bool = false, preview: Bool = false,
+                 depth: CIImage? = nil) -> CIImage {
         var img = input
         let extent = img.extent
         guard extent.width > 0, extent.height > 0,
@@ -51,7 +57,7 @@ final class FilmProcessor {
                     kCIInputRadiusKey: max(1.5, extent.width / 900.0),
                     kCIInputIntensityKey: 0.65])
             }
-            out = applyAperture(out, adj: adj, extent: extent, preview: preview)
+            out = applyAperture(out, adj: adj, extent: extent, preview: preview, depth: depth)
             if zebra { out = applyZebra(out, extent: extent) }
             return checkedSize(out, extent: extent, stage: "original")
         }
@@ -201,7 +207,7 @@ final class FilmProcessor {
 
         // 9.6) 模拟光圈（ƒ 按钮，仿原生景深控制）：f 值越小边缘虚化越强，
         // 中心保持清晰；f/8 及以上不处理（最自然全清晰）
-        img = applyAperture(img, adj: adj, extent: extent, preview: preview)
+        img = applyAperture(img, adj: adj, extent: extent, preview: preview, depth: depth)
 
         // 10) 颗粒（独立开关，可叠加任意质感；强度沿用参数面板数值）：随机噪声 → 单色 → 按亮度加权（中间调最明显，模拟卤化银统计）
         let grainAmount = (!preview && adj.grainEnabled && adj.texture == .grain)
@@ -375,45 +381,55 @@ final class FilmProcessor {
         return out
     }
 
-    /// 模拟光圈景深（系统级感）：Vision 人像分割出主体 mask，
-    /// CIMaskedVariableBlur 按 mask 变半径虚化背景（主体清晰、
-    /// 背景渐虚，边缘羽化），仿原生人像景深；无人物/分割失败
-    /// 回退径向渐变 mask。f/8+ 全清晰零开销，f 越小虚化越强。
-    /// 预览用快速分割、成片用均衡分割，观感一致不卡取景。
+    /// 模拟光圈景深：有系统深度图时用真深度虚化（近清晰远虚，
+    /// CIDepthBlurEffect 优先，失败回退 disparity mask 变半径
+    /// 虚化）；无深度（预览/深度采集失败）回退 Vision 人像分割，
+    /// 再无人物回退径向渐变。回退路径收敛半径/峰值并加大羽化，
+    /// 减抠图假感。f/8+ 全清晰零开销，f 越小虚化越强。
     private func applyAperture(_ img: CIImage, adj: FilmAdjustments,
-                               extent: CGRect, preview: Bool = false) -> CIImage {
+                               extent: CGRect, preview: Bool = false,
+                               depth: CIImage? = nil) -> CIImage {
         let f = min(max(adj.aperture, 1.4), 16)
         guard f < 7.9 else { return img }
         let amount = CGFloat((log2(8.0) - log2(f)) / (log2(8.0) - log2(1.4)))
         let maxSide = max(extent.width, extent.height)
         let minSide = min(extent.width, extent.height)
-        let radius = maxSide * (0.004 + 0.020 * pow(amount, 1.2))
+        // 真深度优先（成片路径；预览无深度自然走回退）
+        if let depth, let blurred = depthBlur(img, depth: depth,
+                                              aperture: f, amount: amount,
+                                              extent: extent) {
+            return blurred
+        }
+        // 回退半径收敛：旧 0.004+0.020*amount^1.2 边缘虚化过假
+        let radius = maxSide * (0.003 + 0.014 * pow(amount, 1.2))
         // 背景虚化 mask：白=虚化最强。有人像用分割反相 mask，
-        // 羽化边缘防抠图感；无人像用径向渐变（中心清、四角虚）
+        // 大羽化防抠图感、峰值封顶 0.85；无人像径向渐变
+        // （中心清、四角虚，清晰区放大、峰值收敛）
         let blurMask: CIImage
         if let person = personMask(for: img, extent: extent, fast: preview) {
-            let feather = max(2, minSide * 0.006)
+            let feather = max(2, minSide * 0.010)
             let soft = person.clampedToExtent()
                 .applyingFilter("CIGaussianBlur",
                                 parameters: [kCIInputRadiusKey: feather])
                 .cropped(to: extent)
-            // 反相：人物区 -> 0（不虚），背景 -> amount 峰值
+            let peak = amount * 0.85
             blurMask = soft.applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": CIVector(x: -amount, y: 0, z: 0, w: 0),
-                "inputGVector": CIVector(x: 0, y: -amount, z: 0, w: 0),
-                "inputBVector": CIVector(x: 0, y: 0, z: -amount, w: 0),
+                "inputRVector": CIVector(x: -peak, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: -peak, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: -peak, w: 0),
                 "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
-                "inputBiasVector": CIVector(x: amount, y: amount, z: amount, w: 1)])
+                "inputBiasVector": CIVector(x: peak, y: peak, z: peak, w: 1)])
                 .cropped(to: extent)
         } else {
             let cornerDistance = hypot(extent.width, extent.height) / 2
+            let peak = amount * 0.8
             guard let radial = CIFilter(name: "CIRadialGradient", parameters: [
                 "inputCenter": CIVector(x: extent.midX, y: extent.midY),
-                "inputRadius0": minSide * 0.27,
+                "inputRadius0": minSide * 0.34,
                 "inputRadius1": cornerDistance * 0.95,
                 "inputColor0": CIColor(red: 0, green: 0, blue: 0, alpha: 1),
-                "inputColor1": CIColor(red: amount, green: amount,
-                                       blue: amount, alpha: 1)])?.outputImage
+                "inputColor1": CIColor(red: peak, green: peak,
+                                       blue: peak, alpha: 1)])?.outputImage
             else { return img }
             blurMask = radial.cropped(to: extent)
         }
@@ -421,6 +437,105 @@ final class FilmProcessor {
             "CIMaskedVariableBlur", parameters: [
                 kCIInputRadiusKey: radius,
                 "inputMask": blurMask])
+        return blurred.cropped(to: extent)
+    }
+
+    /// 深度图对齐到成片 extent：先按 extent 宽高比中心裁深度
+    /// （成片被画幅中心裁切、深度未裁时，裁深度同区域即对齐），
+    /// 再缩放平移到 extent。深度为 disparity（1/米）。
+    private func alignedDepth(_ depth: CIImage, extent: CGRect) -> CIImage? {
+        var d = depth
+        let de = d.extent
+        guard de.width > 0, de.height > 0,
+              de.width.isFinite, de.height.isFinite else { return nil }
+        let targetAspect = extent.width / extent.height
+        let depthAspect = de.width / de.height
+        if abs(depthAspect - targetAspect) >= 0.01 {
+            let size = depthAspect > targetAspect
+                ? CGSize(width: de.height * targetAspect, height: de.height)
+                : CGSize(width: de.width, height: de.width / targetAspect)
+            d = d.cropped(to: CGRect(x: de.midX - size.width / 2,
+                                     y: de.midY - size.height / 2,
+                                     width: size.width, height: size.height))
+        }
+        let ce = d.extent
+        guard ce.width > 0, ce.height > 0 else { return nil }
+        d = d.transformed(by: CGAffineTransform(
+            scaleX: extent.width / ce.width,
+            y: extent.height / ce.height))
+        d = d.transformed(by: CGAffineTransform(
+            translationX: extent.minX - d.extent.minX,
+            y: extent.minY - d.extent.minY))
+        return d.cropped(to: extent)
+    }
+
+    /// 深度图仅按 extent 宽高比中心裁（保持原生分辨率）
+    private func aspectCroppedDepth(_ depth: CIImage,
+                                    extent: CGRect) -> CIImage? {
+        let de = depth.extent
+        guard de.width > 0, de.height > 0 else { return nil }
+        let targetAspect = extent.width / extent.height
+        let depthAspect = de.width / de.height
+        guard abs(depthAspect - targetAspect) >= 0.01 else { return depth }
+        let size = depthAspect > targetAspect
+            ? CGSize(width: de.height * targetAspect, height: de.height)
+            : CGSize(width: de.width, height: de.width / targetAspect)
+        return depth.cropped(to: CGRect(x: de.midX - size.width / 2,
+                                        y: de.midY - size.height / 2,
+                                        width: size.width, height: size.height))
+    }
+
+    /// 真深度虚化：优先 CIDepthBlurEffect（系统人像同款，
+    /// 经 CIContext.depthBlurEffectFilter 工厂创建，参数
+    /// inputAperture=f 值；disparity 已与成片同方向故
+    /// orientation=.up；inputFocusRect 留默认由系统按
+    /// disparity 定焦，不猜坐标系）。工厂/输出失败回退
+    /// disparity mask + CIMaskedVariableBlur：disparity 大
+    /// （近）清晰、小（远）虚化，焦点 disparity 取 0.55
+    /// （约 1.8m 主体），mask 羽化防深度边缘硬切。
+    private func depthBlur(_ img: CIImage, depth: CIImage,
+                           aperture f: Double, amount: CGFloat,
+                           extent: CGRect) -> CIImage? {
+        guard let aligned = alignedDepth(depth, extent: extent) else {
+            return nil
+        }
+        // CIDepthBlurEffect 喂原生分辨率 disparity（仅按画幅
+        // 中心裁，不放大到成片尺寸，系统人像管线即如此）；
+        // 放大到 12MP 只会拖慢且可能超出滤镜预期。
+        let nativeDepth = aspectCroppedDepth(depth, extent: extent) ?? aligned
+        if let filter = context.depthBlurEffectFilter(
+            for: img, disparityImage: nativeDepth,
+            portraitEffectsMatte: nil, orientation: .up, options: nil) {
+            if filter.inputKeys.contains("inputAperture") {
+                filter.setValue(CGFloat(f), forKey: "inputAperture")
+            }
+            if let output = filter.outputImage,
+               output.extent.width > 0, output.extent.height > 0 {
+                return output.cropped(to: extent)
+            }
+            NSLog("[LumenFilm] CIDepthBlurEffect no output, fallback to disparity mask")
+        }
+        // 回退：mask = amount * clamp((0.55 - disparity) / 0.55)
+        // CIColorMatrix 线性映射后由 masked blur 按 mask 比例虚化；
+        // 负值/超 1 由滤镜钳制，NaN 空洞已由采集端 filtered 填补。
+        let slope = -amount / 0.55
+        var mask = aligned.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: slope, y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: slope, z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: slope, w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+            "inputBiasVector": CIVector(x: amount, y: amount, z: amount, w: 1)])
+        let feather = max(2, min(extent.width, extent.height) * 0.006)
+        mask = mask.clampedToExtent()
+            .applyingFilter("CIGaussianBlur",
+                            parameters: [kCIInputRadiusKey: feather])
+            .cropped(to: extent)
+        let maxSide = max(extent.width, extent.height)
+        let radius = maxSide * (0.004 + 0.018 * pow(amount, 1.2))
+        let blurred = img.clampedToExtent().applyingFilter(
+            "CIMaskedVariableBlur", parameters: [
+                kCIInputRadiusKey: radius,
+                "inputMask": mask])
         return blurred.cropped(to: extent)
     }
 

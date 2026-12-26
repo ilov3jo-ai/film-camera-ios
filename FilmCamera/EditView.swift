@@ -317,7 +317,7 @@ struct EditView: View {
             RoundedRectangle(cornerRadius: 26, style: .continuous)
                 .strokeBorder(.white.opacity(0.18), lineWidth: 1))
         .overlay(alignment: .bottomLeading) {
-            Text(adj.originalMode ? "原片 · 无模拟" : "\(stock.cameraName) \(stock.name) · \(adj.texture.label)质感")
+            Text(adj.originalMode ? "原片 · 无模拟" : "\(stock.name) · \(adj.texture.label)质感")
                 .font(.caption2.bold()).foregroundStyle(.white)
                 .lineLimit(1).minimumScaleFactor(0.7)
                 .padding(.horizontal, 10).padding(.vertical, 5)
@@ -446,7 +446,8 @@ struct EditView: View {
                 image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             }
             let processed = FilmProcessor.shared.process(
-                image, stock: currentStock, adj: currentAdj, cubeLUT: lut, seed: 42)
+                image, stock: currentStock, adj: currentAdj, cubeLUT: lut, seed: 42,
+                depth: capture.depthImage)
             guard !Task.isCancelled,
                   let cg = FilmProcessor.shared.context.createCGImage(
                     processed, from: processed.extent) else { return }
@@ -471,7 +472,7 @@ struct EditView: View {
         Task.detached(priority: .userInitiated) {
             let processed = FilmProcessor.shared.process(
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
-                seed: CGFloat.random(in: 0...100))
+                seed: CGFloat.random(in: 0...100), depth: capture.depthImage)
             guard let jpeg = MarkExportRenderer.jpeg(processed: processed,
                                                      adj: currentAdj) else {
                 await MainActor.run {
@@ -533,6 +534,11 @@ struct AlbumView: View {
     /// 批量导出进度（已处理/总数），导出中显示在导出按钮与 toast
     @State private var exportDone = 0
     @State private var exportTotal = 0
+    /// 网格滚动偏移（顶端约 0，下滑内容时为负）与下拉返回跟随量：
+    /// 只在网格位于顶部时下拉才触发返回，网格内正常滚动不误触
+    @State private var albumScrollOffsetY: CGFloat = 0
+    @State private var albumPullStartOffsetY: CGFloat?
+    @State private var albumPullOffset: CGFloat = 0
 
     private let columns = [GridItem(.flexible(), spacing: 3),
                            GridItem(.flexible(), spacing: 3),
@@ -556,17 +562,23 @@ struct AlbumView: View {
                 }
             }
             .padding(.top, 10).padding(.bottom, 12)
+            .offset(y: albumPullOffset * 0.4)
         }
+        .contentShape(Rectangle())
+        .simultaneousGesture(albumPullDownGesture)
         .task { await load() }
         .fullScreenCover(item: $editingCapture) { capture in
             EditView(capture: capture, cubeCache: cubeCache, stock: stock, adj: adj)
         }
         .fullScreenCover(item: $viewing) { item in
-            PhotoViewerView(url: item.url) {
+            // 大图可左右滑切换全部照片，从点开的那张开始；
+            // 编辑作用于当前滑到的那张
+            PhotoViewerView(urls: items,
+                            initialIndex: items.firstIndex(of: item.url) ?? 0) { url in
                 // 先关看图页，再进编辑页，避免两个全屏呈现冲突
                 viewing = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    open(item.url)
+                    open(url)
                 }
             }
         }
@@ -793,8 +805,59 @@ struct AlbumView: View {
                     }
                 }
                 .padding(.horizontal, 3)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: AlbumScrollOffsetKey.self,
+                            value: geo.frame(in: .named("albumScroll")).minY)
+                    })
             }
+            .coordinateSpace(name: "albumScroll")
+            .onPreferenceChange(AlbumScrollOffsetKey.self) { value in
+                albumScrollOffsetY = value
+            }
+            // 网格下方空白区也属 ScrollView 区域，下拉手势可达
+            .background(Color.black)
+            .contentShape(Rectangle())
         }
+    }
+
+    /// 空白处/网格顶部下拉返回拍摄：与网格滚动同时识别
+    /// （simultaneousGesture），但只认「起手时网格已在顶部」
+    /// 的竖直下拉——网格中段往回滚起手偏移为负，不触发；
+    /// 多选/批量导出中禁用，避免误退出丢选中。下拉时内容
+    /// 跟随下移（albumPullOffset），松手过阈值返回、否则弹回。
+    private var albumPullDownGesture: some Gesture {
+        DragGesture(minimumDistance: 18)
+            .onChanged { value in
+                guard !isSelecting, !isExportingBatch else { return }
+                if albumPullStartOffsetY == nil {
+                    albumPullStartOffsetY = albumScrollOffsetY
+                }
+                guard let start = albumPullStartOffsetY, start >= -6,
+                      value.translation.height > 0,
+                      abs(value.translation.height)
+                        > abs(value.translation.width) else {
+                    albumPullOffset = 0
+                    return
+                }
+                albumPullOffset = min(value.translation.height, 160)
+            }
+            .onEnded { value in
+                let start = albumPullStartOffsetY
+                albumPullStartOffsetY = nil
+                withAnimation(.spring(response: 0.38, dampingFraction: 0.85)) {
+                    albumPullOffset = 0
+                }
+                guard !isSelecting, !isExportingBatch,
+                      let start, start >= -6,
+                      abs(value.translation.height)
+                        > abs(value.translation.width),
+                      value.translation.height > 100
+                        || value.predictedEndTranslation.height > 180
+                else { return }
+                dismiss()
+            }
     }
 
     private func load() async {
@@ -954,45 +1017,74 @@ private struct ViewingItem: Identifiable {
     var id: String { url.path }
 }
 
-/// 相册大图预览：捏合/双击放大，放大后拖动平移看其他区域（带边界），
-/// 未放大时下滑关闭返回；「保存到系统相册」才导出，「编辑」进编辑页。
+/// 相册网格滚动偏移上报（下拉返回判断是否位于顶部）
+private struct AlbumScrollOffsetKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+/// 相册大图预览：左右滑切换全部照片（TabView 分页，从点开的那张
+/// 开始，顶部显示张数）；捏合/双击放大，放大后拖动平移看其他
+/// 区域且锁定分页不误切页，缩回 1 倍恢复左右滑；未放大时下滑
+/// 关闭返回；「保存到系统相册」/「编辑」作用于当前滑到的那张。
 private struct PhotoViewerView: View {
-    let url: URL
-    var onEdit: () -> Void
+    let urls: [URL]
+    var onEdit: (URL) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var image: UIImage?
-    @State private var scale: CGFloat = 1
-    @State private var baseScale: CGFloat = 1
-    @State private var offset: CGSize = .zero
-    @State private var baseOffset: CGSize = .zero
-    /// 未放大下滑关闭的跟随位移
+    @State private var currentIndex: Int
+    /// 当前正放大（>1 倍）的页下标：非 nil 时锁定 TabView 分页，
+    /// 放大平移绝不误切到下一张
+    @State private var zoomedIndex: Int?
+    /// 未放大下滑关闭的跟随位移（当前页上报，驱动背景变淡/控件淡出）
     @State private var dismissOffset: CGFloat = 0
     @State private var isExporting = false
     @State private var toast: String?
 
+    init(urls: [URL], initialIndex: Int, onEdit: @escaping (URL) -> Void) {
+        self.urls = urls
+        self.onEdit = onEdit
+        _currentIndex = State(initialValue: urls.isEmpty ? 0
+                              : min(max(initialIndex, 0), urls.count - 1))
+    }
+
+    private var currentURL: URL? {
+        urls.indices.contains(currentIndex) ? urls[currentIndex] : urls.first
+    }
+
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                Color.black.opacity(1 - min(dismissOffset / 420, 0.45))
-                    .ignoresSafeArea()
-                if let image {
-                    Image(uiImage: image)
-                        .resizable().scaledToFit()
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .scaleEffect(scale)
-                        .offset(x: offset.width,
-                                y: offset.height + dismissOffset)
-                        .gesture(dragGesture(container: geo.size, image: image))
-                        .simultaneousGesture(magnificationGesture(
-                            container: geo.size, image: image))
-                        .onTapGesture(count: 2) { toggleZoom() }
-                } else {
-                    ProgressView().tint(.white)
+        ZStack {
+            Color.black.opacity(1 - min(dismissOffset / 420, 0.45))
+                .ignoresSafeArea()
+            TabView(selection: $currentIndex) {
+                ForEach(Array(urls.enumerated()), id: \.element.path) { index, url in
+                    PhotoViewerPage(
+                        url: url,
+                        isCurrent: index == currentIndex,
+                        onZoomChanged: { zoomed in
+                            if zoomed {
+                                zoomedIndex = index
+                            } else if zoomedIndex == index {
+                                zoomedIndex = nil
+                            }
+                        },
+                        onDismissOffsetChanged: { offset in
+                            if index == currentIndex { dismissOffset = offset }
+                        },
+                        onDismiss: { dismiss() })
+                        .tag(index)
                 }
-                chrome
             }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            // 放大时锁分页：平移只动图，不切页
+            .scrollDisabled(zoomedIndex != nil)
+            chrome
         }
-        .task { await loadImage() }
+        .onChange(of: currentIndex) { _, _ in
+            toast = nil
+            dismissOffset = 0
+        }
     }
 
     private var chrome: some View {
@@ -1007,12 +1099,13 @@ private struct PhotoViewerView: View {
                 }
                 .accessibilityLabel("返回相册")
                 Spacer()
-                if scale > 1.01 {
-                    Text(String(format: "%.1f×", scale))
+                if urls.count > 1 {
+                    Text("\(currentIndex + 1) / \(urls.count)")
                         .font(.caption.bold().monospacedDigit())
                         .foregroundStyle(.white)
                         .padding(.horizontal, 10).padding(.vertical, 5)
                         .liquidGlass(cornerRadius: 999)
+                        .accessibilityLabel("第 \(currentIndex + 1) 张，共 \(urls.count) 张")
                 }
             }
             Spacer()
@@ -1039,14 +1132,17 @@ private struct PhotoViewerView: View {
                     .padding(.horizontal, 22).padding(.vertical, 13)
                     .liquidGlass(cornerRadius: 999, interactive: true)
                 }
-                .disabled(isExporting)
+                .disabled(isExporting || currentURL == nil)
                 .accessibilityLabel("保存到系统相册")
-                Button { onEdit() } label: {
+                Button {
+                    if let currentURL { onEdit(currentURL) }
+                } label: {
                     Label("编辑", systemImage: "slider.horizontal.3")
                         .font(.headline).foregroundStyle(.black)
                         .padding(.horizontal, 30).padding(.vertical, 13)
                         .background(Color.sunset, in: Capsule())
                 }
+                .disabled(currentURL == nil)
                 .accessibilityLabel("编辑这张照片")
             }
             .opacity(dismissOffset > 8 ? 0.25 : 1)
@@ -1054,7 +1150,101 @@ private struct PhotoViewerView: View {
         .padding(.horizontal, 18).padding(.vertical, 14)
     }
 
-    // MARK: 手势（放大平移与下滑关闭不冲突）
+    /// 导出当前滑到的那张（同名 Live/RAW 配对由 exportToSystem 一并处理）
+    private func exportToSystem() {
+        guard !isExporting, let target = currentURL else { return }
+        isExporting = true
+        toast = nil
+        Task {
+            do {
+                try await PhotoSaver.AppAlbum.exportToSystem(url: target)
+                isExporting = false
+                Haptics.success()
+                toast = "已保存到系统相册"
+            } catch {
+                isExporting = false
+                toast = "导出失败：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+/// 大图单页：捏合/双击放大、放大平移（带边界）、未放大下滑关闭。
+/// 拖动手势与 TabView 分页同时识别（simultaneousGesture）：横滑
+/// 交给分页切图，本页只处理竖直下滑与放大后的平移；放大状态经
+/// onZoomChanged 上报父级锁定分页。滑走后自动复位缩放。
+private struct PhotoViewerPage: View {
+    let url: URL
+    var isCurrent: Bool
+    var onZoomChanged: (Bool) -> Void
+    var onDismissOffsetChanged: (CGFloat) -> Void
+    var onDismiss: () -> Void
+    @State private var image: UIImage?
+    @State private var scale: CGFloat = 1
+    @State private var baseScale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var baseOffset: CGSize = .zero
+    /// 未放大下滑关闭的跟随位移
+    @State private var dismissOffset: CGFloat = 0
+    @State private var loadFailed = false
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.clear
+                if let image {
+                    Image(uiImage: image)
+                        .resizable().scaledToFit()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .scaleEffect(scale)
+                        .offset(x: offset.width,
+                                y: offset.height + dismissOffset)
+                        .simultaneousGesture(dragGesture(
+                            container: geo.size, image: image))
+                        .simultaneousGesture(magnificationGesture(
+                            container: geo.size, image: image))
+                        .onTapGesture(count: 2) { toggleZoom() }
+                } else if loadFailed {
+                    Text("这张照片无法读取")
+                        .font(.footnote).foregroundStyle(.white.opacity(0.85))
+                } else {
+                    ProgressView().tint(.white)
+                }
+                if scale > 1.01 {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Text(String(format: "%.1f×", scale))
+                                .font(.caption.bold().monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .liquidGlass(cornerRadius: 999)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 18).padding(.top, 64)
+                    .allowsHitTesting(false)
+                }
+            }
+        }
+        .task(id: url.path) { await loadImage() }
+        .onChange(of: isCurrent) { _, current in
+            // 滑走即复位：回来是 1 倍全图，分页锁也随之释放
+            if !current { resetZoom() }
+        }
+    }
+
+    private func resetZoom() {
+        scale = 1
+        baseScale = 1
+        offset = .zero
+        baseOffset = .zero
+        dismissOffset = 0
+        onZoomChanged(false)
+        onDismissOffsetChanged(0)
+    }
+
+    // MARK: 手势（放大平移 / 下滑关闭 / 横滑切页互不冲突）
 
     private func magnificationGesture(container: CGSize,
                                       image: UIImage) -> some Gesture {
@@ -1063,6 +1253,7 @@ private struct PhotoViewerView: View {
                 scale = min(max(baseScale * value, 1), 5)
                 offset = clamped(offset, scale: scale,
                                  container: container, image: image)
+                onZoomChanged(scale > 1.01)
             }
             .onEnded { _ in
                 baseScale = scale
@@ -1073,8 +1264,10 @@ private struct PhotoViewerView: View {
                     }
                     baseScale = 1
                     baseOffset = .zero
+                    onZoomChanged(false)
                 } else {
                     baseOffset = offset
+                    onZoomChanged(true)
                 }
             }
     }
@@ -1083,7 +1276,8 @@ private struct PhotoViewerView: View {
         DragGesture(minimumDistance: 8)
             .onChanged { value in
                 if scale > 1.01 {
-                    // 放大时拖动 = 平移看其他区域，夹在边界内
+                    // 放大时拖动 = 平移看其他区域，夹在边界内；
+                    // 父级已锁分页，横拖到边缘也不切页
                     offset = clamped(
                         CGSize(width: baseOffset.width + value.translation.width,
                                height: baseOffset.height + value.translation.height),
@@ -1091,20 +1285,24 @@ private struct PhotoViewerView: View {
                 } else if value.translation.height > 0
                             && abs(value.translation.height)
                                 > abs(value.translation.width) {
-                    // 未放大下滑 = 跟随关闭
+                    // 未放大竖直下滑 = 跟随关闭；横滑不处理，交给分页
                     dismissOffset = value.translation.height
+                    onDismissOffsetChanged(dismissOffset)
                 }
             }
             .onEnded { value in
                 if scale > 1.01 {
                     baseOffset = offset
                 } else if dismissOffset > 110
-                            || value.predictedEndTranslation.height > 220 {
-                    dismiss()
+                            || (value.predictedEndTranslation.height > 220
+                                && abs(value.translation.height)
+                                    > abs(value.translation.width)) {
+                    onDismiss()
                 } else {
                     withAnimation(.spring(response: 0.38, dampingFraction: 0.85)) {
                         dismissOffset = 0
                     }
+                    onDismissOffsetChanged(0)
                 }
             }
     }
@@ -1120,6 +1318,7 @@ private struct PhotoViewerView: View {
         }
         baseScale = scale
         baseOffset = offset
+        onZoomChanged(scale > 1.01)
     }
 
     /// 平移边界：放大后图片超出容器的部分才可平移，边缘不露黑边外
@@ -1137,30 +1336,15 @@ private struct PhotoViewerView: View {
                       height: min(max(proposed.height, -maxY), maxY))
     }
 
-    private func exportToSystem() {
-        guard !isExporting else { return }
-        isExporting = true
-        toast = nil
-        let target = url
-        Task {
-            do {
-                try await PhotoSaver.AppAlbum.exportToSystem(url: target)
-                isExporting = false
-                Haptics.success()
-                toast = "已保存到系统相册"
-            } catch {
-                isExporting = false
-                toast = "导出失败：\(error.localizedDescription)"
-            }
-        }
-    }
-
     private func loadImage() async {
+        guard image == nil else { return }
         let target = url
-        image = await Task.detached(priority: .userInitiated) {
-            // 看图降采样到 2600px：放大看细节够用，不把 48MP 全图进内存
+        let loaded = await Task.detached(priority: .userInitiated) {
+            // 看图降采样到 2600px：放大看细节够用，不把 48MP 全图进内存；
+            // TabView 只预载相邻页，左右滑不卡也不爆内存
             ExportImageNormalizer.downsampledImage(url: target, maxPixelSize: 2600)
         }.value
-        if image == nil { toast = "这张照片无法读取" }
+        image = loaded
+        loadFailed = loaded == nil
     }
 }
