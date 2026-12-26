@@ -5,10 +5,11 @@ Swift + SwiftUI + AVFoundation + Metal/CoreImage，iOS 17+，为 iPhone 16 Pro �
 
 ## 功能
 
-- **胶片预设**：Portra 400 / Gold 200 / Ektar 100 / Velvia / Classic Chrome /
-  Tri-X 400 / CineStill 800T（钨丝灯夜景 + 红色 halation）。
-  预设是按各胶片已知特性做的特性曲线 + 色彩矩阵近似，**不是官方 LUT**，
-  也不隶属于 Kodak / Fujifilm / Ilford。可替换为开源 `.cube` LUT（见下）。
+- **相机模拟**：诺基亚 808（浓郁/自然）、哈苏 X2D（HNCS/人像）、
+  iPhone 5 古早（暖黄/清透）、理光 GR（正片/负片）、佳能（标准/人像/风光）。
+  六点菜单上拉展开三级详情；原片开关一键关模拟直拍。未找到可合法再分发的
+  官方/可靠开源相机 LUT，内置为精细曲线+矩阵近似（强度克制），
+  可替换为开源 `.cube` LUT（见下），名称仅作风格指代。
 - **质感调节**：颗粒（中间调最明显，模拟卤化银）、halation 高光红晕、暗角、
   漏光、日期戳、胶片总强度，全部实时预览。
 - **HDR**：`photoQualityPrioritization = .quality` 开启系统 Smart HDR / Deep Fusion。
@@ -58,12 +59,12 @@ SideStore 是 AltStore 的分支，可在手机上通过本地 VPN 自续签，�
 3. 连 iPhone，选真机运行。相机功能必须真机，模拟器没有摄像头。
 
 ## 添加开源 .cube LUT（色彩更准）
-把 LUT 文件命名为 `Portra400.cube`、`Gold200.cube`、`Ektar100.cube`、
-`Velvia.cube`、`ClassicChrome.cube`、`TriX400.cube`、`CineStill800T.cube`，二选一：
+把 LUT 文件按 `FilmCamera/LUTs/README.txt` 的命名（如 `Nokia808Vivid.cube`、
+`RicohGRPositive.cube`、`CanonStandard.cube`）准备好，二选一：
 - 放进工程 `FilmCamera/LUTs/` 后重新编译（Xcode 里需把 LUTs 文件夹拖入工程，
   选 Create folder references）；或
 - 装好 App 后用「文件」App 放进「我的 iPhone > Lumen Film > LUTs」，重启 App 生效。
-有 LUT 的胶片自动改用 LUT 定色，颗粒/halation 等质感层仍叠加。
+有 LUT 的风格自动改用 LUT 定色，颗粒/halation 等质感层仍叠加。
 
 推荐来源：
 - RawTherapee Film Simulation Collection（HaldCLUT，需转 .cube）：
