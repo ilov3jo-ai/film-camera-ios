@@ -44,6 +44,10 @@ struct ContentView: View {
     @State private var cubeCache: [String: CubeLUT] = [:]
     @State private var focusPoint: CGPoint?
     @State private var appeared = false
+    /// 胶片选项默认隐藏，点按钮/上滑呼出玻璃抽屉
+    @State private var showFilmDrawer = false
+    /// 拍后/导入后进入编辑页
+    @State private var editingCapture: CapturedPhoto?
 
     private var cubeLUT: CubeLUT? {
         guard let name = stock.cubeName else { return nil }
@@ -65,10 +69,15 @@ struct ContentView: View {
             VStack(spacing: 12) {
                 topBar
                 preview
-                stockBar
                 controls
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
+
+            if showFilmDrawer {
+                filmDrawer
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(5)
+            }
 
             if let toast {
                 VStack {
@@ -106,9 +115,11 @@ struct ContentView: View {
             guard !appeared else { return }
             appeared = true
             BootLog.write("ContentView onAppear, first frame rendered")
-            camera.onCapture = { _, liveURL, _ in
-                handleCapture(liveURL: liveURL)
+            camera.onCapture = { capture in
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                editingCapture = capture   // 拍后进编辑页，可重选影调再保存
             }
+            camera.onResolutionMessage = { message in showToast(message) }
             // 首帧只渲染 UI；相机/Metal/LUT 全部延迟异步初始化，失败走错误界面不崩
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 BootLog.write("deferred camera.start")
@@ -130,6 +141,9 @@ struct ContentView: View {
             Task { await importPhoto(item) }
         }
         .sheet(isPresented: $showAdjust) { adjustSheet }
+        .fullScreenCover(item: $editingCapture) { capture in
+            EditView(capture: capture, cubeCache: cubeCache, stock: stock, adj: adj)
+        }
     }
 
     // MARK: 顶栏（玻璃胶囊）
@@ -153,7 +167,7 @@ struct ContentView: View {
             Spacer()
             VStack(spacing: 1) {
                 Text(stock.name).font(.headline).foregroundStyle(.white)
-                Text("HDR · \(camera.maxPhotoSizeText)")
+                Text("HDR · \(camera.resolution.label)\(camera.rawEnabled ? " · RAW" : "") · \(camera.maxPhotoSizeText)")
                     .font(.caption2).foregroundStyle(.white.opacity(0.6))
             }
             Spacer()
@@ -199,6 +213,15 @@ struct ContentView: View {
                 .onChanged { value in
                     guard camera.state == .running else { return }
                     camera.setZoom(max(1, value))
+                })
+            .simultaneousGesture(DragGesture(minimumDistance: 40)
+                .onEnded { value in
+                    if value.translation.height < -60 && !showFilmDrawer {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                            showFilmDrawer = true
+                        }
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
                 })
         }
         .aspectRatio(3.0 / 4.0, contentMode: .fit)
@@ -259,38 +282,90 @@ struct ContentView: View {
         }
     }
 
-    // MARK: 胶片选择（玻璃条）
+    // MARK: 胶片选择（隐藏式玻璃抽屉：默认收起，按钮/上滑呼出，选完自动收起）
 
-    private var stockBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 12) {
-                ForEach(FilmStock.all) { item in
+    private var filmDrawer: some View {
+        VStack {
+            Spacer()
+            VStack(spacing: 14) {
+                Capsule().fill(.white.opacity(0.35)).frame(width: 44, height: 5)
+                HStack {
+                    Label("胶片影调", systemImage: "film")
+                        .font(.headline).foregroundStyle(.white)
+                    Spacer()
                     Button {
-                        stock = item
-                        showToast("\(item.name) · \(item.note)")
-                    } label: {
-                        VStack(spacing: 4) {
-                            Circle()
-                                .fill(LinearGradient(
-                                    colors: item.isMonochrome
-                                        ? [.white, .gray]
-                                        : [.orange, Color(red: 0.85, green: 0.25, blue: 0.15)],
-                                    startPoint: .topLeading, endPoint: .bottomTrailing))
-                                .frame(width: 36, height: 36)
-                                .overlay(Circle().strokeBorder(
-                                    stock.id == item.id ? Color.yellow : .white.opacity(0.35),
-                                    lineWidth: stock.id == item.id ? 2.5 : 1))
-                                .shadow(color: .black.opacity(0.4), radius: 5, y: 3)
-                            Text(item.name)
-                                .font(.caption2)
-                                .foregroundStyle(stock.id == item.id ? .yellow : .white.opacity(0.65))
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                            showFilmDrawer = false
                         }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title3).foregroundStyle(.white.opacity(0.55))
                     }
                 }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 14) {
+                        ForEach(FilmStock.all) { item in
+                            Button {
+                                stock = item
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                showToast("\(item.name) · \(item.note)")
+                                // 选完自动收起，露出取景实时影调预览
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                        showFilmDrawer = false
+                                    }
+                                }
+                            } label: {
+                                VStack(spacing: 5) {
+                                    Circle()
+                                        .fill(LinearGradient(
+                                            colors: item.isMonochrome
+                                                ? [.white, .gray]
+                                                : [.orange, Color(red: 0.85, green: 0.25, blue: 0.15)],
+                                            startPoint: .topLeading, endPoint: .bottomTrailing))
+                                        .frame(width: 46, height: 46)
+                                        .overlay(Circle().strokeBorder(
+                                            stock.id == item.id ? Color.yellow : .white.opacity(0.3),
+                                            lineWidth: stock.id == item.id ? 2.5 : 1))
+                                        .shadow(color: .black.opacity(0.4), radius: 5, y: 3)
+                                    Text(item.name)
+                                        .font(.caption2)
+                                        .foregroundStyle(stock.id == item.id ? .yellow : .white.opacity(0.65))
+                                        .lineLimit(1)
+                                }
+                                .frame(width: 78)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                // 影调强度：拖动时取景预览实时变化
+                HStack(spacing: 12) {
+                    Text("影调强度").font(.subheadline).foregroundStyle(.white)
+                        .frame(width: 76, alignment: .leading)
+                    Slider(value: $adj.strength, in: 0...1).tint(.orange)
+                    Text("\(Int((adj.strength * 100).rounded()))")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.75))
+                        .frame(width: 36, alignment: .trailing)
+                }
             }
-            .padding(.horizontal, 18).padding(.vertical, 12)
+            .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 22)
+            .liquidGlass(cornerRadius: 34)
+            .padding(.horizontal, 10).padding(.bottom, 8)
+            .gesture(DragGesture(minimumDistance: 30).onEnded { value in
+                if value.translation.height > 50 {
+                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                        showFilmDrawer = false
+                    }
+                }
+            })
         }
-        .liquidGlass(cornerRadius: 28)
+        .background(Color.black.opacity(0.25).ignoresSafeArea()
+            .onTapGesture {
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                    showFilmDrawer = false
+                }
+            })
     }
 
     // MARK: 底部控制（玻璃面板 + 玻璃快门）
@@ -304,6 +379,62 @@ struct ContentView: View {
                     set: { camera.setExposureBias(Float($0)) }), in: -2...2)
                     .tint(.yellow)
                 Image(systemName: "sun.max").foregroundStyle(.white.opacity(0.6))
+                Text(String(format: "%+.1f", camera.exposureBias))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.75))
+                    .frame(width: 36, alignment: .trailing)
+            }
+
+            HStack(spacing: 10) {
+                // 像素档位：12/24/48 平滑切换，切换中禁用并显示进度
+                HStack(spacing: 4) {
+                    ForEach(PhotoResolution.allCases) { option in
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            camera.setResolution(option)
+                        } label: {
+                            Text(option.label)
+                                .font(.caption.bold())
+                                .foregroundStyle(camera.resolution == option ? .black : .white.opacity(0.8))
+                                .padding(.horizontal, 11).padding(.vertical, 6)
+                                .background(camera.resolution == option ? Color.yellow : Color.white.opacity(0.10),
+                                            in: Capsule())
+                        }
+                        .disabled(camera.isSwitchingResolution || camera.state != .running
+                                  || Double(option.rawValue) > camera.availableMaxMP + 6)
+                        .opacity(Double(option.rawValue) > camera.availableMaxMP + 6 ? 0.35 : 1)
+                    }
+                    if camera.isSwitchingResolution {
+                        ProgressView().tint(.white).scaleEffect(0.8)
+                    }
+                }
+                Spacer()
+                // RAW/ProRAW 开关（不支持时置灰）
+                Button {
+                    camera.setRawEnabled(!camera.rawEnabled)
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showToast(camera.rawEnabled ? "RAW 开（拍后可重新影调）" : "RAW 关")
+                } label: {
+                    Text("RAW")
+                        .font(.caption.bold())
+                        .foregroundStyle(camera.rawEnabled ? .black : .white.opacity(0.8))
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(camera.rawEnabled ? Color.orange : Color.white.opacity(0.10),
+                                    in: Capsule())
+                }
+                .disabled(!camera.rawSupported)
+                .opacity(camera.rawSupported ? 1 : 0.35)
+                // 胶片抽屉呼出按钮
+                Button {
+                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                        showFilmDrawer = true
+                    }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                } label: {
+                    Label(stock.name, systemImage: "film")
+                        .font(.caption.bold()).foregroundStyle(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Color.white.opacity(0.10), in: Capsule())
+                }
             }
 
             HStack {
@@ -325,8 +456,9 @@ struct ContentView: View {
                             .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
                     }
                 }
-                .disabled(camera.state != .running)
-                .opacity(camera.state == .running ? 1 : 0.45)
+                .disabled(camera.state != .running || camera.isCapturing
+                          || camera.isSwitchingResolution)
+                .opacity(camera.state == .running && !camera.isCapturing ? 1 : 0.45)
                 Spacer()
                 Button { camera.switchCamera() } label: {
                     Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
@@ -346,11 +478,18 @@ struct ContentView: View {
     private var adjustSheet: some View {
         NavigationStack {
             Form {
-                Section("胶片强度") {
-                    sliderRow("总强度", value: $adj.strength)
+                Section("影调") {
+                    sliderRow("影调强度", value: $adj.strength)
+                    sliderRow("曝光", value: $adj.exposure, range: -2...2,
+                              format: { String(format: "%+.1f EV", $0) })
+                    sliderRow("对比", value: $adj.contrast, range: 0.7...1.3,
+                              format: { String(format: "%.2f", $0) })
+                    sliderRow("饱和", value: $adj.saturation, range: 0...2,
+                              format: { String(format: "%.2f", $0) })
                 }
                 Section("质感") {
-                    sliderRow("颗粒", value: $adj.grain)
+                    sliderRow("颗粒强度", value: $adj.grain)
+                    sliderRow("颗粒大小", value: $adj.grainSize)
                     sliderRow("Halation 高光红晕", value: $adj.halation)
                     sliderRow("暗角", value: $adj.vignette)
                     sliderRow("漏光", value: $adj.lightLeak)
@@ -372,55 +511,31 @@ struct ContentView: View {
         .presentationBackground(.ultraThinMaterial)
     }
 
-    private func sliderRow(_ title: String, value: Binding<Double>) -> some View {
+    private func sliderRow(_ title: String, value: Binding<Double>,
+                           range: ClosedRange<Double> = 0...1,
+                           format: @escaping (Double) -> String = { "\(Int(($0 * 100).rounded()))" })
+        -> some View {
         HStack {
             Text(title).frame(width: 130, alignment: .leading)
-            Slider(value: value, in: 0...1).tint(.orange)
-            Text("\(Int(value.wrappedValue * 100))").font(.caption).frame(width: 32)
+            Slider(value: value, in: range).tint(.orange)
+            Text(format(value.wrappedValue))
+                .font(.caption.monospacedDigit()).frame(width: 58, alignment: .trailing)
         }
     }
 
     // MARK: 业务
 
-    private func handleCapture(liveURL: URL?) {
-        guard let original = camera.pendingOrientedImage else { return }
-        let currentStock = stock, currentAdj = adj, lut = cubeLUT
-        showToast("冲洗中…")
-        Task.detached(priority: .userInitiated) {
-            _ = await PhotoSaver.requestAuthorization()
-            let processed = FilmProcessor.shared.process(
-                original, stock: currentStock, adj: currentAdj, cubeLUT: lut,
-                seed: CGFloat.random(in: 0...100))
-            guard let jpeg = FilmProcessor.shared.renderJPEG(
-                processed, dateStamp: currentAdj.dateStamp) else { return }
-            do {
-                try await PhotoSaver.save(stillJPEG: jpeg, liveMovieURL: liveURL,
-                                          stock: currentStock, adj: currentAdj, cubeLUT: lut)
-                await MainActor.run {
-                    showToast(liveURL == nil ? "已保存到相册" : "Live Photo 已保存到相册")
-                }
-            } catch {
-                await MainActor.run { showToast("保存失败：\(error.localizedDescription)") }
-            }
-        }
-    }
-
     private func importPhoto(_ item: PhotosPickerItem) async {
-        _ = await PhotoSaver.requestAuthorization()
         guard let data = try? await item.loadTransferable(type: Data.self),
               let ci = CIImage(data: data) else { return }
-        let oriented = ci.oriented(forExifOrientation: 1)
-        let processed = FilmProcessor.shared.process(
-            oriented, stock: stock, adj: adj, cubeLUT: cubeLUT,
-            seed: CGFloat.random(in: 0...100))
-        guard let jpeg = FilmProcessor.shared.renderJPEG(processed, dateStamp: adj.dateStamp)
-        else { return }
-        do {
-            try await PhotoSaver.saveStill(jpeg: jpeg)
-            showToast("已套用 \(stock.name) 并保存到相册")
-        } catch {
-            showToast("保存失败：\(error.localizedDescription)")
-        }
+        // 导入的照片也进编辑页，可重新选影调/调参数
+        let isRaw = data.count > 4 && (data[0] == 0x49 && data[1] == 0x49
+                                       || data[0] == 0x4D && data[1] == 0x4D)
+        editingCapture = CapturedPhoto(orientedImage: ci.oriented(forExifOrientation: 1),
+                                       rawData: isRaw ? data : nil,
+                                       liveURL: nil,
+                                       size: ci.extent.size,
+                                       isRAW: isRaw)
         pickerItem = nil
     }
 

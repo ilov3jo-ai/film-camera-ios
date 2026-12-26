@@ -14,7 +14,8 @@ enum PhotoSaver {
     /// 保存胶片处理后的静态图；如有 Live 视频，先把视频也套同一胶片管线再成对保存，
     /// 这样长按 Live Photo 时动态部分与静态图影调一致。
     static func save(stillJPEG: Data, liveMovieURL: URL?,
-                     stock: FilmStock, adj: FilmAdjustments, cubeLUT: CubeLUT?) async throws {
+                     stock: FilmStock, adj: FilmAdjustments, cubeLUT: CubeLUT?,
+                     rawData: Data? = nil) async throws {
         var processedMovie: URL? = nil
         if let liveMovieURL {
             processedMovie = try? await processMovie(url: liveMovieURL, stock: stock,
@@ -23,6 +24,12 @@ enum PhotoSaver {
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
             request.addResource(with: .photo, data: stillJPEG, options: nil)
+            if let rawData {
+                // RAW/ProRAW 原片作为 alternate 资源与成片成对保存（相册里可切换查看）
+                let rawOptions = PHAssetResourceCreationOptions()
+                rawOptions.originalFilename = "FilmCamera-RAW.dng"
+                request.addResource(with: .alternatePhoto, data: rawData, options: rawOptions)
+            }
             if let movie = processedMovie ?? liveMovieURL {
                 let options = PHAssetResourceCreationOptions()
                 options.shouldMoveFile = false

@@ -91,12 +91,16 @@ extension FilmStock {
     ]
 }
 
-/// 用户可调的后期强度（0...1，日期戳为开关）
+/// 用户可调的后期参数。拍摄预览与拍后编辑共用同一套，数值在 UI 上实时显示。
 struct FilmAdjustments: Equatable {
-    var grain: Double = 0.5
-    var halation: Double = 0.5
-    var vignette: Double = 0.35
-    var lightLeak: Double = 0.0
+    var grain: Double = 0.5        // 颗粒强度 0...1
+    var grainSize: Double = 0.5    // 颗粒大小 0...1（与强度分开调）
+    var halation: Double = 0.5     // 高光红晕 0...1
+    var vignette: Double = 0.35    // 暗角 0...1
+    var lightLeak: Double = 0.0    // 漏光 0...1
     var dateStamp: Bool = true
-    var strength: Double = 1.0   // 胶片效果总强度（与原图混合）
+    var strength: Double = 1.0     // 影调强度 0...1（与原图混合，实时预览）
+    var exposure: Double = 0       // 后期曝光 EV -2...2
+    var contrast: Double = 1.0     // 对比倍率 0.7...1.3
+    var saturation: Double = 1.0   // 饱和倍率 0...2
 }

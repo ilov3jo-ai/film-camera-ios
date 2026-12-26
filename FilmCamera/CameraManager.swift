@@ -3,7 +3,27 @@ import CoreImage
 import Photos
 import UIKit
 
-/// 相机核心：AVCaptureSession + 实时帧回调（胶片预览）+ 高像素/HDR/Live Photo 拍照。
+/// 像素档位：默认 24MP（清晰与速度平衡），可切 12MP（快）/ 48MP（满血）
+enum PhotoResolution: Int, CaseIterable, Identifiable {
+    case mp12 = 12, mp24 = 24, mp48 = 48
+    var id: Int { rawValue }
+    var label: String { "\(rawValue)MP" }
+    /// 目标像素数（用于在 format 的 supportedMaxPhotoDimensions 里匹配最接近的尺寸）
+    var targetPixels: Double { Double(rawValue) * 1_000_000 }
+}
+
+/// 一次拍摄的完整结果：方向校正后的原图 + 可选 RAW 原片 + Live 视频，
+/// 交给拍后编辑页重新选影调/调参数后再保存。
+struct CapturedPhoto: Identifiable {
+    let id = UUID()
+    var orientedImage: CIImage
+    var rawData: Data?
+    var liveURL: URL?
+    var size: CGSize
+    var isRAW: Bool
+}
+
+/// 相机核心：AVCaptureSession + 实时帧回调（胶片预览）+ 像素可切换/HDR/Live/RAW 拍照。
 final class CameraManager: NSObject, ObservableObject {
     @Published var isRunning = false
     @Published var position: AVCaptureDevice.Position = .back
@@ -11,6 +31,14 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var zoom: CGFloat = 1.0
     @Published var exposureBias: Float = 0
     @Published var livePhotoEnabled = true
+    /// 当前像素档位（默认 24MP，不默认满血 48MP 以免卡顿/占空间）
+    @Published var resolution: PhotoResolution = .mp24
+    @Published var isSwitchingResolution = false
+    /// 当前摄像头最高可达像素（前置通常 12MP，UI 据此置灰不可用档位）
+    @Published var availableMaxMP: Double = 48
+    @Published var rawEnabled = false
+    @Published var rawSupported = false
+    @Published var isCapturing = false
     @Published var maxPhotoSizeText = "—"
     @Published var lastCaptureInfo = ""
     @Published var errorMessage: String?
@@ -20,19 +48,22 @@ final class CameraManager: NSObject, ObservableObject {
 
     /// 实时帧回调（已做方向校正的 CIImage），由预览视图消费
     var onFrame: ((CIImage) -> Void)?
-    /// 拍完回调：胶片处理后的 JPEG + Live Photo 视频 URL（可空）
-    var onCapture: ((Data, URL?, CGSize) -> Void)?
+    /// 拍完回调：原图/RAW/Live 一并交给编辑页
+    var onCapture: ((CapturedPhoto) -> Void)?
+    /// 像素切换结果提示（成功/回退），UI 显示 toast
+    var onResolutionMessage: ((String) -> Void)?
 
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "film.camera.session")
     private let videoOutput = AVCaptureVideoDataOutput()
     private let photoOutput = AVCapturePhotoOutput()
     private var device: AVCaptureDevice?
-    private var pendingStill: (data: Data, size: CGSize)?
+    private var pendingStill: (data: Data, size: CGSize, image: CIImage)?
+    private var pendingRawData: Data?
     private var pendingLiveURL: URL?
     private var expectingLive = false
-    /// 最近一次拍照方向校正后的原图（上层胶片处理用）
-    private(set) var pendingOrientedImage: CIImage?
+    private var expectingRaw = false
+    private var captureTimeout: DispatchWorkItem?
 
     private var isConfigured = false
     /// 当前摄像头位置的会话队列副本（帧回调里读取，避免跨线程读 @Published）
@@ -125,7 +156,8 @@ final class CameraManager: NSObject, ObservableObject {
         if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
         BootLog.write("configure: outputs added")
         // 输出已挂上会话后再设 format / maxPhotoDimensions，避免未连接时设置抛异常
-        Self.applyBestFormat(to: device, photoOutput: photoOutput)
+        Self.applyFormat(to: device, photoOutput: photoOutput, resolution: resolution)
+        refreshCapabilities(device: device)
         BootLog.write("configure: format applied maxPhoto=\(photoOutput.maxPhotoDimensions.width)x\(photoOutput.maxPhotoDimensions.height)")
 
         // Live Photo 真支持（设备支持时）
@@ -153,31 +185,130 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 选支持最高拍照分辨率的 format（iPhone 16 Pro 主摄可达 4800 万像素 8064×6048）
-    private static func applyBestFormat(to device: AVCaptureDevice,
-                                        photoOutput: AVCapturePhotoOutput) {
-        // 只在带可用视频流（预览/Live Photo 需要）的 format 里选拍照像素最高的，
-        // 避免选到纯拍照 format 导致会话启动异常
+    /// 按像素档位选 format：在带可用视频流（预览/Live 需要 ≥1280×720）的 format 里，
+    /// 找 supportedMaxPhotoDimensions 与目标像素最接近的组合。
+    /// 48MP 档对应 8064×6048，24MP 对应 5712×4284 一类，12MP 对应 4032×3024。
+    /// 返回实际生效的尺寸，nil 表示该设备达不到（调用方负责回退）。
+    @discardableResult
+    private static func applyFormat(to device: AVCaptureDevice,
+                                    photoOutput: AVCapturePhotoOutput,
+                                    resolution: PhotoResolution) -> CMVideoDimensions? {
         let candidates = device.formats.filter { format in
             let video = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             return !format.videoSupportedFrameRateRanges.isEmpty
                 && video.width >= 1280 && video.height >= 720
                 && !format.supportedMaxPhotoDimensions.isEmpty
         }
-        let best = (candidates.isEmpty ? device.formats : candidates).max { a, b in
-            let da = a.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
-            let db = b.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
-            return da < db
+        let pool = candidates.isEmpty ? device.formats : candidates
+        // 每个 (format, 尺寸) 打分：与目标像素的相对偏差越小越好；
+        // 同等偏差时偏好视频流分辨率更高的 format（预览更清晰）
+        var best: (format: AVCaptureDevice.Format, dim: CMVideoDimensions, score: Double)?
+        for format in pool {
+            let video = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            let videoPixels = Double(video.width) * Double(video.height)
+            for dim in format.supportedMaxPhotoDimensions {
+                let pixels = Double(dim.width) * Double(dim.height)
+                guard pixels > 0 else { continue }
+                let deviation = abs(pixels - resolution.targetPixels) / resolution.targetPixels
+                // 偏差 >45% 视为达不到该档位（例如前置切 48MP），不硬凑
+                guard deviation <= 0.45 else { continue }
+                let score = deviation - min(videoPixels / 100_000_000, 0.05)
+                if best == nil || score < best!.score {
+                    best = (format, dim, score)
+                }
+            }
         }
-        guard let best else { return }
+        guard let best else { return nil }
         do {
             try device.lockForConfiguration()
-            device.activeFormat = best
+            if device.activeFormat != best.format { device.activeFormat = best.format }
             device.unlockForConfiguration()
-        } catch { return }
-        if let maxDim = best.supportedMaxPhotoDimensions.max(by: {
-            Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }) {
-            photoOutput.maxPhotoDimensions = maxDim
+        } catch {
+            BootLog.write("applyFormat lock failed: \(error)")
+            return nil
+        }
+        photoOutput.maxPhotoDimensions = best.dim
+        return best.dim
+    }
+
+    /// 设备最高可达像素 + RAW/ProRAW 支持情况（会话队列调用，结果发布到主线程）
+    private func refreshCapabilities(device: AVCaptureDevice) {
+        let maxPixels = device.formats
+            .flatMap { $0.supportedMaxPhotoDimensions }
+            .map { Double($0.width) * Double($0.height) }
+            .max() ?? 0
+        let rawOK = photoOutput.isAppleProRAWSupported
+            || !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
+        BootLog.write("capabilities maxMP=\(maxPixels / 1_000_000) rawSupported=\(rawOK) proRAW=\(photoOutput.isAppleProRAWSupported)")
+        DispatchQueue.main.async {
+            self.availableMaxMP = maxPixels / 1_000_000
+            self.rawSupported = rawOK
+            if !rawOK { self.rawEnabled = false }
+        }
+    }
+
+    /// 切换像素档位：会话队列里平滑 reconfig，预览流不中断；
+    /// 失败自动回退到原档位并提示，绝不让会话停在半配置状态。
+    func setResolution(_ target: PhotoResolution) {
+        guard target != resolution, !isSwitchingResolution, state == .running else { return }
+        isSwitchingResolution = true
+        let previous = resolution
+        BootLog.write("setResolution \(previous.label) -> \(target.label)")
+        sessionQueue.async {
+            guard let device = self.device else {
+                DispatchQueue.main.async { self.isSwitchingResolution = false }
+                return
+            }
+            let oldFormat = device.activeFormat
+            let oldDim = self.photoOutput.maxPhotoDimensions
+            self.session.beginConfiguration()
+            let applied = Self.applyFormat(to: device, photoOutput: self.photoOutput,
+                                           resolution: target)
+            if applied == nil {
+                // 回退：恢复原 format 与尺寸
+                do {
+                    try device.lockForConfiguration()
+                    device.activeFormat = oldFormat
+                    device.unlockForConfiguration()
+                } catch {}
+                self.photoOutput.maxPhotoDimensions = oldDim
+            }
+            // format 变化后 RAW 可用性可能变，重新探测；ProRAW 开关保持一致
+            if self.photoOutput.isAppleProRAWSupported {
+                self.photoOutput.isAppleProRAWEnabled = self.rawEnabled
+            }
+            self.session.commitConfiguration()
+            self.refreshCapabilities(device: device)
+            self.updateMaxPhotoText()
+            DispatchQueue.main.async {
+                self.isSwitchingResolution = false
+                if let applied {
+                    self.resolution = target
+                    let mp = Double(applied.width) * Double(applied.height) / 1_000_000
+                    self.onResolutionMessage?(String(format: "已切换 \(target.label)（%d×%d · %.0fMP）",
+                                                     applied.width, applied.height, mp))
+                } else {
+                    self.onResolutionMessage?("当前摄像头不支持 \(target.label)，已保持 \(previous.label)")
+                }
+            }
+        }
+    }
+
+    /// RAW/ProRAW 开关：设备支持才生效；开启时 Live Photo 自动让位（系统不支持同开）
+    func setRawEnabled(_ enabled: Bool) {
+        guard enabled != rawEnabled else { return }
+        if enabled && !rawSupported {
+            errorMessage = "当前摄像头/档位不支持 RAW"
+            return
+        }
+        rawEnabled = enabled
+        BootLog.write("setRawEnabled \(enabled)")
+        sessionQueue.async {
+            if self.photoOutput.isAppleProRAWSupported {
+                self.session.beginConfiguration()
+                self.photoOutput.isAppleProRAWEnabled = enabled
+                self.session.commitConfiguration()
+            }
         }
     }
 
@@ -213,7 +344,20 @@ final class CameraManager: NSObject, ObservableObject {
                 self.session.addInput(newInput)
                 self.device = newDevice
                 self.currentPosition = newPosition
-                Self.applyBestFormat(to: newDevice, photoOutput: self.photoOutput)
+                if Self.applyFormat(to: newDevice, photoOutput: self.photoOutput,
+                                           resolution: self.resolution) == nil {
+                    // 新摄像头达不到当前档位（如前置 48MP）：自动降到可达的最高档
+                    for fallback in [PhotoResolution.mp24, .mp12]
+                    where Self.applyFormat(to: newDevice, photoOutput: self.photoOutput,
+                                           resolution: fallback) != nil {
+                        DispatchQueue.main.async {
+                            self.resolution = fallback
+                            self.onResolutionMessage?("已自动切换到 \(fallback.label)")
+                        }
+                        break
+                    }
+                }
+                self.refreshCapabilities(device: newDevice)
                 if self.photoOutput.isLivePhotoCaptureSupported {
                     self.photoOutput.isLivePhotoCaptureEnabled = true
                 }
@@ -286,32 +430,67 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: 拍照
 
     func capturePhoto() {
+        guard !isCapturing, !isSwitchingResolution else { return }
+        isCapturing = true
+        let wantRaw = rawEnabled && rawSupported
+        let wantLive = livePhotoEnabled && !wantRaw
+        BootLog.write("capturePhoto resolution=\(resolution.label) raw=\(wantRaw) live=\(wantLive)")
         sessionQueue.async {
             guard self.session.isRunning,
                   self.photoOutput.connection(with: .video)?.isActive == true else {
-                DispatchQueue.main.async { self.errorMessage = "相机尚未就绪，请稍后再试" }
+                DispatchQueue.main.async {
+                    self.isCapturing = false
+                    self.errorMessage = "相机尚未就绪，请稍后再试"
+                }
                 return
             }
+            // RAW/ProRAW：raw 像素格式 + 处理后 HEVC 双路输出，编辑页用 RAW 重新影调。
+            // ProRAW 在 16 Pro 主摄可达 48MP；普通 Bayer RAW 系统会自行限尺寸，
+            // maxPhotoDimensions 仍按当前档位传，系统取可达值，不会因此报错。
             let settings: AVCapturePhotoSettings
-            if self.photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+            var rawFormat: OSType?
+            if wantRaw {
+                rawFormat = self.photoOutput.availableRawPhotoPixelFormatTypes.first
+            }
+            if let rawFormat {
+                let processed: [String: Any] = self.photoOutput.availablePhotoCodecTypes.contains(.hevc)
+                    ? [AVVideoCodecKey: AVVideoCodecType.hevc] : [:]
+                settings = AVCapturePhotoSettings(rawPixelFormatType: rawFormat,
+                                                  processedFormat: processed.isEmpty ? nil : processed)
+            } else if self.photoOutput.availablePhotoCodecTypes.contains(.hevc) {
                 settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
             } else {
                 settings = AVCapturePhotoSettings()
             }
-            settings.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions  // 最高像素
+            settings.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions
             settings.photoQualityPrioritization = .quality                      // HDR/Deep Fusion
             if let device = self.device, device.hasFlash,
                self.photoOutput.supportedFlashModes.contains(self.flashMode) {
                 settings.flashMode = self.flashMode
             }
             self.pendingStill = nil
+            self.pendingRawData = nil
             self.pendingLiveURL = nil
-            self.expectingLive = self.livePhotoEnabled && self.photoOutput.isLivePhotoCaptureSupported && self.photoOutput.isLivePhotoCaptureEnabled
+            self.expectingRaw = rawFormat != nil
+            self.expectingLive = wantLive && self.photoOutput.isLivePhotoCaptureSupported
+                && self.photoOutput.isLivePhotoCaptureEnabled
             if self.expectingLive {
                 let url = FileManager.default.temporaryDirectory
                     .appendingPathComponent("live-\(UUID().uuidString).mov")
                 settings.livePhotoMovieFileURL = url
             }
+            // 兜底超时：任一路回调丢失时，用已拿到的部分完成，不让快门永久锁死
+            self.captureTimeout?.cancel()
+            let timeout = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                BootLog.write("capture timeout, finishing with partial result")
+                self.expectingLive = false
+                self.expectingRaw = false
+                self.finishIfReady()
+                DispatchQueue.main.async { self.isCapturing = false }
+            }
+            self.captureTimeout = timeout
+            self.sessionQueue.asyncAfter(deadline: .now() + 10, execute: timeout)
             self.photoOutput.capturePhoto(with: settings, delegate: self)
         }
     }
@@ -319,12 +498,20 @@ final class CameraManager: NSObject, ObservableObject {
     private func finishIfReady() {
         guard let still = pendingStill else { return }
         if expectingLive && pendingLiveURL == nil { return }
-        let live = pendingLiveURL
-        pendingStill = nil; pendingLiveURL = nil; expectingLive = false
+        if expectingRaw && pendingRawData == nil { return }
+        captureTimeout?.cancel()
+        let capture = CapturedPhoto(orientedImage: still.image,
+                                    rawData: pendingRawData,
+                                    liveURL: pendingLiveURL,
+                                    size: still.size,
+                                    isRAW: pendingRawData != nil)
+        pendingStill = nil; pendingRawData = nil; pendingLiveURL = nil
+        expectingLive = false; expectingRaw = false
         DispatchQueue.main.async {
-            self.lastCaptureInfo = String(format: "成片 %d×%d",
+            self.isCapturing = false
+            self.lastCaptureInfo = String(format: "成片 %d×%d\(capture.isRAW ? " · RAW" : "")",
                                           Int(still.size.width), Int(still.size.height))
-            self.onCapture?(still.data, live, still.size)
+            self.onCapture?(capture)
         }
     }
 }
@@ -352,17 +539,34 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                      didFinishProcessingPhoto photo: AVCapturePhoto,
                      error: Error?) {
         if let error {
-            DispatchQueue.main.async { self.errorMessage = "拍照失败：\(error.localizedDescription)" }
-            expectingLive = false
+            BootLog.write("photo error raw=\(photo.isRawPhoto): \(error)")
+            if photo.isRawPhoto {
+                expectingRaw = false   // RAW 失败不拖垮整张，处理后图照常进编辑页
+            } else {
+                expectingLive = false
+                captureTimeout?.cancel()
+                DispatchQueue.main.async {
+                    self.isCapturing = false
+                    self.errorMessage = "拍照失败：\(error.localizedDescription)"
+                }
+                return
+            }
+            finishIfReady()
             return
         }
-        guard let data = photo.fileDataRepresentation(),
-              let ci = CIImage(data: data) else { return }
-        // 方向校正后交给上层做胶片处理（onCapture 里完成），这里先存原始数据与尺寸
+        guard let data = photo.fileDataRepresentation() else {
+            if photo.isRawPhoto { expectingRaw = false; finishIfReady() }
+            return
+        }
+        if photo.isRawPhoto {
+            pendingRawData = data
+            BootLog.write("raw photo received \(data.count) bytes")
+            finishIfReady()
+            return
+        }
+        guard let ci = CIImage(data: data) else { return }
         let oriented = ci.oriented(forExifOrientation: Int32(photo.metadata[kCGImagePropertyOrientation as String] as? Int ?? 1))
-        pendingStill = (data, oriented.extent.size)
-        // 把校正后的图暂存，供上层读取
-        pendingOrientedImage = oriented
+        pendingStill = (data, oriented.extent.size, oriented)
         finishIfReady()
     }
 
@@ -378,4 +582,3 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         finishIfReady()
     }
 }
-

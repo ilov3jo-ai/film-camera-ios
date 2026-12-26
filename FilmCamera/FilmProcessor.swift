@@ -25,6 +25,12 @@ final class FilmProcessor {
         guard extent.width > 0, extent.height > 0,
               extent.width.isFinite, extent.height.isFinite else { return input }
 
+        // 0) 后期曝光（EV），预览/编辑实时生效
+        if abs(adj.exposure) > 0.001 {
+            img = img.applyingFilter("CIExposureAdjust",
+                                     parameters: [kCIInputEVKey: adj.exposure])
+        }
+
         if let cubeLUT {
             // 有真实 .cube LUT 时优先用 LUT 定色（RawTherapee / t3mujinpack 等开源库）
             img = cubeLUT.apply(to: img) ?? img
@@ -60,6 +66,14 @@ final class FilmProcessor {
                 kCIInputSaturationKey: stock.isMonochrome ? 0 : stock.saturation,
                 kCIInputContrastKey: stock.contrast,
                 kCIInputBrightnessKey: stock.brightness])
+        }
+
+        // 4.5) 用户对比 / 饱和微调（倍率，1 = 不变）
+        if abs(adj.contrast - 1) > 0.001 || abs(adj.saturation - 1) > 0.001 {
+            img = img.applyingFilter("CIColorControls", parameters: [
+                kCIInputSaturationKey: adj.saturation,
+                kCIInputContrastKey: adj.contrast,
+                kCIInputBrightnessKey: 0])
         }
 
         // 5) Halation：提取高光 → 大半径模糊 → 染红 → 滤色叠加
@@ -103,8 +117,9 @@ final class FilmProcessor {
             guard var noise = CIFilter(name: "CIRandomGenerator")?.outputImage else {
                 return img.cropped(to: extent)
             }
-            // 缩放到与画面接近的颗粒尺度
-            let scale = max(1.0, extent.width / 1400.0)
+            // 颗粒大小独立可调：grainSize 0=细腻 1=粗颗粒
+            let baseScale = max(1.0, extent.width / 1400.0)
+            let scale = baseScale * CGFloat(0.35 + adj.grainSize * 1.9)
             noise = noise.transformed(by: CGAffineTransform(scaleX: scale, y: scale)
                 .translatedBy(x: seed * 137.0, y: seed * 89.0))
                 .cropped(to: extent)
