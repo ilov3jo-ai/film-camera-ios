@@ -1,21 +1,32 @@
 import SwiftUI
 import AVFoundation
+import CoreMotion
 import CoreImage
 import MetalKit
 import PhotosUI
 import UIKit
 
-// MARK: - 液态玻璃（iOS 26 glassEffect，旧系统 material 降级）
+// MARK: - 液态玻璃（全 App 统一：菜单/抽屉/面板/胶囊/弹窗）
+//
+// iOS 26 走原生 glassEffect（可交互玻璃带触摸形变），组合处用
+// GlassEffectContainer 让相邻玻璃融合/形变；呼出用 glassEffectID
+// 做按钮 -> 面板的液态形变动画。旧系统统一降级 ultraThinMaterial
+// + 高光描边 + 阴影，不混用普通毛玻璃/实色块。
 
 struct LiquidGlassModifier: ViewModifier {
     var cornerRadius: CGFloat = 24
+    /// 可交互玻璃（按钮/胶囊）：触摸时液态形变，iOS 26 原生手感
+    var interactive: Bool = false
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            content.glassEffect(in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            content.glassEffect(interactive ? .regular.interactive() : .regular,
+                                in: RoundedRectangle(cornerRadius: cornerRadius,
+                                                     style: .continuous))
         } else {
             content
                 .background(.ultraThinMaterial,
-                            in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                            in: RoundedRectangle(cornerRadius: cornerRadius,
+                                                 style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .strokeBorder(
@@ -28,9 +39,72 @@ struct LiquidGlassModifier: ViewModifier {
     }
 }
 
+/// 玻璃组合容器：相邻玻璃元素融合、形变动画连贯（iOS 26 GlassEffectContainer）
+struct LiquidGlassContainer<Content: View>: View {
+    var spacing: CGFloat = 24
+    @ViewBuilder var content: Content
+    var body: some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) { content }
+        } else {
+            content
+        }
+    }
+}
+
+/// 玻璃形变标识：同一 id 的按钮与面板之间呼出/收起时液态形变过渡。
+/// id 为 nil 时不参与形变（避免按钮与面板同屏时 id 重复）。
+struct GlassMorphModifier: ViewModifier {
+    var id: String?
+    var namespace: Namespace.ID
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *), let id {
+            content.glassEffectID(id, in: namespace)
+        } else {
+            content
+        }
+    }
+}
+
+/// 条件玻璃：选中态实色（原生选择样式）时关掉玻璃，未选中走液态玻璃
+struct GlassIfModifier: ViewModifier {
+    var enabled: Bool
+    var cornerRadius: CGFloat = 999
+    func body(content: Content) -> some View {
+        if enabled {
+            content.liquidGlass(cornerRadius: cornerRadius, interactive: true)
+        } else {
+            content
+        }
+    }
+}
+
 extension View {
-    func liquidGlass(cornerRadius: CGFloat = 24) -> some View {
-        modifier(LiquidGlassModifier(cornerRadius: cornerRadius))
+    func liquidGlass(cornerRadius: CGFloat = 24, interactive: Bool = false) -> some View {
+        modifier(LiquidGlassModifier(cornerRadius: cornerRadius, interactive: interactive))
+    }
+    func glassMorphID(_ id: String?, in namespace: Namespace.ID) -> some View {
+        modifier(GlassMorphModifier(id: id, namespace: namespace))
+    }
+    func liquidGlassIf(_ enabled: Bool, cornerRadius: CGFloat = 999) -> some View {
+        modifier(GlassIfModifier(enabled: enabled, cornerRadius: cornerRadius))
+    }
+}
+
+// MARK: - 水平仪（取景水平线，CoreMotion 重力方向）
+
+/// 设备倾斜角（度，竖屏正握为 0）。模拟器无传感器时恒为 0，不崩。
+final class LevelMonitor: ObservableObject {
+    @Published var rollDegrees: Double = 0
+    private let motion = CMMotionManager()
+
+    func start() {
+        guard motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive else { return }
+        motion.deviceMotionUpdateInterval = 0.1
+        motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
+            guard let gravity = data?.gravity else { return }
+            self?.rollDegrees = atan2(gravity.x, -gravity.y) * 180 / Double.pi
+        }
     }
 }
 
@@ -56,12 +130,9 @@ struct TextureControlsView: View {
                                 .font(.system(size: 20, weight: .medium))
                                 .frame(width: 52, height: 52)
                                 .foregroundStyle(adj.texture == style ? .black : .white)
-                                .background(adj.texture == style
-                                            ? Color.white : Color.white.opacity(0.12),
+                                .background(adj.texture == style ? Color.white : Color.clear,
                                             in: Circle())
-                                .overlay(Circle().strokeBorder(
-                                    .white.opacity(adj.texture == style ? 0 : 0.25),
-                                    lineWidth: 1))
+                                .liquidGlassIf(adj.texture != style)
                             Text(style.label)
                                 .font(.caption)
                                 .foregroundStyle(adj.texture == style
@@ -116,12 +187,9 @@ struct TextureControlsView: View {
                     VStack(spacing: 6) {
                         ZStack {
                             Circle()
-                                .fill(adj.grainEnabled ? Color.white
-                                                       : Color.white.opacity(0.12))
+                                .fill(adj.grainEnabled ? Color.white : Color.clear)
                                 .frame(width: 52, height: 52)
-                                .overlay(Circle().strokeBorder(
-                                    .white.opacity(adj.grainEnabled ? 0 : 0.25),
-                                    lineWidth: 1))
+                                .liquidGlassIf(!adj.grainEnabled)
                             // 六点颗粒纹理
                             VStack(spacing: 4) {
                                 ForEach(0..<3, id: \.self) { _ in
@@ -214,7 +282,7 @@ struct StyleThumbnailStrip: View {
                     Text("自定义")
                         .font(.subheadline.bold()).foregroundStyle(.white)
                         .padding(.horizontal, 22).padding(.vertical, 8)
-                        .background(Color.white.opacity(0.22), in: Capsule())
+                        .liquidGlass(cornerRadius: 999, interactive: true)
                 }
             }
         }
@@ -344,7 +412,7 @@ struct PalettePadView: View {
             }
             .font(.subheadline)
             .padding(.horizontal, 20).padding(.vertical, 10)
-            .liquidGlass(cornerRadius: 999)
+            .liquidGlass(cornerRadius: 999, interactive: true)
 
             pad
 
@@ -499,12 +567,56 @@ struct NativeEditTabBar: View {
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 4)
-        .liquidGlass(cornerRadius: 999)
+        .liquidGlass(cornerRadius: 999, interactive: true)
     }
 }
 
+/// 拍摄画幅（顶栏画幅图标点按循环，原生式）：4:3 / 1:1 / 16:9
+enum CaptureAspect: CaseIterable, Equatable {
+    case ratio43, square, ratio169
+    var label: String {
+        switch self {
+        case .ratio43: return "4:3"
+        case .square: return "1:1"
+        case .ratio169: return "16:9"
+        }
+    }
+    /// 宽/高（竖屏）
+    var value: CGFloat {
+        switch self {
+        case .ratio43: return 3.0 / 4.0
+        case .square: return 1
+        case .ratio169: return 9.0 / 16.0
+        }
+    }
+    var next: CaptureAspect {
+        switch self {
+        case .ratio43: return .square
+        case .square: return .ratio169
+        case .ratio169: return .ratio43
+        }
+    }
+}
+
+/// 六点面板页签：质感 / 防抖 / 调整
+enum ControlPanelTab: CaseIterable {
+    case texture, stabilization, adjust
+    var label: String {
+        switch self {
+        case .texture: return "质感"
+        case .stabilization: return "防抖"
+        case .adjust: return "调整"
+        }
+    }
+}
+
+/// 拍摄页：按原生相机排布——顶栏小图标、全屏取景（网格/水平仪/变焦胶囊）、
+/// ƒ 风格 / 大快门 / 六点面板、相册缩略图 / 模式胶囊 / 翻转。
+/// 像素/格式收进顶栏格式胶囊弹窗，防抖收进六点面板，无常驻设置行。
+/// 所有面板/胶囊/弹窗统一液态玻璃，呼出走玻璃形变动画。
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
+    @StateObject private var levelMonitor = LevelMonitor()
     @State private var stock: FilmStock = FilmStock.all[0]
     @State private var adj = FilmAdjustments()
     @State private var showAdjust = false
@@ -513,99 +625,133 @@ struct ContentView: View {
     @State private var cubeCache: [String: CubeLUT] = [:]
     @State private var focusPoint: CGPoint?
     @State private var appeared = false
-    /// 胶片选项默认隐藏，点按钮/上滑呼出玻璃抽屉
+    /// 胶片风格抽屉（ƒ 按钮/取景上滑呼出，默认隐藏）
     @State private var showFilmDrawer = false
-    /// 质感+颗粒面板（原生 Camera Controls 入口呼出）
-    @State private var showTexturePanel = false
+    /// 六点面板：质感/防抖/调整
+    @State private var showControlPanel = false
+    @State private var controlTab: ControlPanelTab = .texture
+    /// 顶栏格式胶囊弹窗：普通/RAW + 12/24/48MP
+    @State private var showFormatPanel = false
+    /// 画幅 / 网格 / 水平仪 / 曝光滑杆（点按对焦后短暂出现，原生式）
+    @State private var aspect: CaptureAspect = .ratio43
+    @State private var showGrid = true
+    @State private var showLevel = true
+    @State private var showExposure = false
+    @State private var exposureHideToken = 0
+    /// 捏合变焦基准倍率
+    @State private var pinchBaseZoom: CGFloat?
+    /// 左下相册圆钮缩略图（最近拍/导入的一张）
+    @State private var lastThumbnail: UIImage?
     /// 风格抽屉：取景帧快照（生成缩略图）与自定义调色板开关
     @State private var drawerSnapshot: CIImage?
     @State private var drawerSnapshotToken = 0
     @State private var drawerShowsPalette = false
     /// 拍后/导入后进入编辑页
     @State private var editingCapture: CapturedPhoto?
+    /// 玻璃形变命名空间（按钮 <-> 面板液态形变）
+    @Namespace private var glassNamespace
 
     private var cubeLUT: CubeLUT? {
         guard let name = stock.cubeName else { return nil }
         return cubeCache[name]
     }
 
+    /// 面板呼出统一液态弹簧（玻璃形变/融合感）
+    private var glassSpring: Animation {
+        .spring(response: 0.45, dampingFraction: 0.82)
+    }
+
     var body: some View {
-        ZStack {
-            // 深色渐变 + 彩色光晕，给玻璃提供折射底色
-            LinearGradient(colors: [Color(red: 0.05, green: 0.05, blue: 0.09),
-                                    Color(red: 0.02, green: 0.02, blue: 0.04)],
-                           startPoint: .top, endPoint: .bottom)
-                .ignoresSafeArea()
-            Circle().fill(Color.orange.opacity(0.20)).frame(width: 320, height: 320)
-                .blur(radius: 90).offset(x: -140, y: -320)
-            Circle().fill(Color(red: 0.25, green: 0.45, blue: 0.95).opacity(0.18))
-                .frame(width: 300, height: 300).blur(radius: 90).offset(x: 150, y: 340)
+        LiquidGlassContainer(spacing: 24) {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                // 极淡光晕给底部玻璃一点折射底色，不抢取景
+                Circle().fill(Color.orange.opacity(0.10)).frame(width: 320, height: 320)
+                    .blur(radius: 100).offset(x: -150, y: 380)
+                    .allowsHitTesting(false)
 
-            VStack(spacing: 12) {
-                topBar
-                preview
-                controls
-            }
-            .padding(.horizontal, 14).padding(.vertical, 8)
-
-            if showFilmDrawer {
-                filmDrawer
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .zIndex(5)
-            }
-
-            if showTexturePanel {
-                texturePanel
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .zIndex(6)
-            }
-
-            if let toast {
-                VStack {
-                    Spacer()
-                    Text(toast)
-                        .font(.footnote).foregroundStyle(.white)
-                        .padding(.horizontal, 16).padding(.vertical, 10)
-                        .liquidGlass(cornerRadius: 999)
-                        .padding(.bottom, 170)
-                }
-                .transition(.opacity)
-            }
-
-            if let message = camera.errorMessage {
-                VStack {
-                    HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.yellow)
-                        Text(message).font(.footnote).foregroundStyle(.white)
-                        Button {
-                            camera.errorMessage = nil
-                        } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.gray)
-                        }
+                GeometryReader { geo in
+                    VStack(spacing: 0) {
+                        topBar
+                        preview(width: geo.size.width,
+                                height: max(240, geo.size.height - 58 - 176))
+                        Spacer(minLength: 8)
+                        bottomControls
                     }
-                    .padding(.horizontal, 16).padding(.vertical, 12)
-                    .liquidGlass(cornerRadius: 20)
-                    .padding(.horizontal, 20).padding(.top, 64)
-                    Spacer()
                 }
-                .transition(.move(edge: .top).combined(with: .opacity))
+
+                if showFormatPanel {
+                    formatPanel
+                        .transition(.scale(scale: 0.85, anchor: .topTrailing)
+                            .combined(with: .opacity))
+                        .zIndex(7)
+                }
+
+                if showFilmDrawer {
+                    filmDrawer
+                        .transition(.scale(scale: 0.92, anchor: .bottom)
+                            .combined(with: .opacity))
+                        .zIndex(5)
+                }
+
+                if showControlPanel {
+                    controlPanel
+                        .transition(.scale(scale: 0.92, anchor: .bottom)
+                            .combined(with: .opacity))
+                        .zIndex(6)
+                }
+
+                if let toast {
+                    VStack {
+                        Spacer()
+                        Text(toast)
+                            .font(.footnote).foregroundStyle(.white)
+                            .padding(.horizontal, 16).padding(.vertical, 10)
+                            .liquidGlass(cornerRadius: 999)
+                            .padding(.bottom, 205)
+                    }
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                }
+
+                if let message = camera.errorMessage {
+                    VStack {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.yellow)
+                            Text(message).font(.footnote).foregroundStyle(.white)
+                            Button {
+                                camera.errorMessage = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.gray)
+                            }
+                        }
+                        .padding(.horizontal, 16).padding(.vertical, 12)
+                        .liquidGlass(cornerRadius: 20)
+                        .padding(.horizontal, 20).padding(.top, 70)
+                        Spacer()
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
             }
         }
         .onAppear {
             guard !appeared else { return }
             appeared = true
             BootLog.write("ContentView onAppear, first frame rendered")
+            camera.captureAspect = aspect.value
             camera.onCapture = { capture in
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                updateThumbnail(from: capture.orientedImage)
                 editingCapture = capture   // 拍后进编辑页，可重选影调再保存
             }
             camera.onResolutionMessage = { message in showToast(message) }
             camera.onStabilizationMessage = { message in showToast(message) }
-            // 首帧只渲染 UI；相机/Metal/LUT 全部延迟异步初始化，失败走错误界面不崩
+            // 首帧只渲染 UI；相机/水平仪/LUT 全部延迟异步初始化，失败走错误界面不崩
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 BootLog.write("deferred camera.start")
                 camera.start()
+                levelMonitor.start()
             }
             DispatchQueue.global(qos: .utility).async {
                 var loaded: [String: CubeLUT] = [:]
@@ -628,91 +774,485 @@ struct ContentView: View {
         }
     }
 
-    // MARK: 顶栏（玻璃胶囊）
+    /// 最近一张缩略图（后台降采样渲染，不卡 UI）
+    private func updateThumbnail(from image: CIImage) {
+        DispatchQueue.global(qos: .utility).async {
+            var thumb = image
+            let extent = thumb.extent
+            guard extent.width > 0, extent.height > 0,
+                  extent.width.isFinite, extent.height.isFinite else { return }
+            let side = min(extent.width, extent.height)
+            thumb = thumb.cropped(to: CGRect(x: extent.midX - side / 2,
+                                             y: extent.midY - side / 2,
+                                             width: side, height: side))
+            if side > 160 {
+                let scale = 160 / side
+                thumb = thumb.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            }
+            guard let cg = FilmProcessor.shared.context.createCGImage(
+                thumb, from: thumb.extent) else { return }
+            let ui = UIImage(cgImage: cg)
+            DispatchQueue.main.async { lastThumbnail = ui }
+        }
+    }
+
+    // MARK: 顶栏（原生小图标一排：闪光 / Live / 画幅 / 格式像素 / HDR）
 
     private var topBar: some View {
-        HStack(spacing: 20) {
+        HStack(spacing: 0) {
+            // 闪光：关 -> 开 -> 自动 循环，自动带 A 角标（原生式）
             Button {
                 camera.flashMode = camera.flashMode == .off ? .on
                     : (camera.flashMode == .on ? .auto : .off)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                showToast(camera.flashMode == .off ? "闪光灯关"
+                          : camera.flashMode == .on ? "闪光灯开" : "闪光灯自动")
             } label: {
-                Image(systemName: camera.flashMode == .off ? "bolt.slash.fill" : "bolt.fill")
-                    .foregroundStyle(camera.flashMode == .off ? .gray : .yellow)
+                ZStack(alignment: .bottomTrailing) {
+                    Image(systemName: camera.flashMode == .off ? "bolt.slash.fill" : "bolt.fill")
+                        .foregroundStyle(camera.flashMode == .off ? .gray : .yellow)
+                    if camera.flashMode == .auto {
+                        Text("A").font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.black)
+                            .frame(width: 14, height: 14)
+                            .background(Color.white, in: Circle())
+                            .offset(x: 6, y: 4)
+                    }
+                }
+                .frame(width: 48, height: 48)
+                .contentShape(Rectangle())
             }
+            .accessibilityLabel("闪光灯")
+
+            // Live Photo 开关
             Button {
                 camera.livePhotoEnabled.toggle()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 showToast(camera.livePhotoEnabled ? "Live Photo 开" : "Live Photo 关")
             } label: {
                 Image(systemName: camera.livePhotoEnabled ? "livephoto" : "livephoto.slash")
                     .foregroundStyle(camera.livePhotoEnabled ? .yellow : .gray)
+                    .frame(width: 48, height: 48)
+                    .contentShape(Rectangle())
             }
-            Spacer()
-            VStack(spacing: 1) {
-                Text(stock.name).font(.headline).foregroundStyle(.white)
-                Text("HDR · \(camera.resolution.label)\(camera.rawEnabled ? " · RAW" : "") · \(camera.maxPhotoSizeText)")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.6))
+            .accessibilityLabel("Live Photo")
+
+            // 画幅：点按循环 4:3 / 1:1 / 16:9，成片按画幅裁切
+            Button {
+                withAnimation(glassSpring) { aspect = aspect.next }
+                camera.captureAspect = aspect.value
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                showToast("画幅 \(aspect.label)")
+            } label: {
+                VStack(spacing: 1) {
+                    Image(systemName: "rectangle.dashed")
+                        .font(.system(size: 17, weight: .medium))
+                    Text(aspect.label).font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .frame(width: 48, height: 48)
+                .contentShape(Rectangle())
             }
-            Spacer()
-            PhotosPicker(selection: $pickerItem, matching: .images) {
-                Image(systemName: "photo.on.rectangle")
+            .accessibilityLabel("画幅 \(aspect.label)")
+
+            // 格式+像素胶囊（HEIF 24 样式）：点按展开玻璃弹窗选普通/RAW 与像素
+            Button {
+                withAnimation(glassSpring) {
+                    showFilmDrawer = false
+                    showControlPanel = false
+                    showFormatPanel.toggle()
+                }
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } label: {
+                VStack(spacing: 0) {
+                    Text(camera.rawEnabled ? "RAW" : "HEIF")
+                        .font(.system(size: 13, weight: .bold))
+                    Text("\(camera.resolution.rawValue)")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                .foregroundStyle(camera.rawEnabled ? .orange : .white)
+                .frame(width: 56, height: 44)
+                .liquidGlass(cornerRadius: 999, interactive: true)
+                .glassMorphID(showFormatPanel ? nil : "formatPanel", in: glassNamespace)
             }
-            Button { showAdjust = true } label: {
-                Image(systemName: "slider.horizontal.3")
+            .accessibilityLabel("格式与像素")
+
+            // 夜景/HDR：月亮图标，黄色 = HDR 开（质量优先）
+            Button {
+                camera.hdrEnabled.toggle()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                showToast(camera.hdrEnabled ? "HDR 开（夜景质量优先）" : "HDR 关（速度优先）")
+            } label: {
+                Image(systemName: camera.hdrEnabled ? "moon.fill" : "moon.slash.fill")
+                    .foregroundStyle(camera.hdrEnabled ? .yellow : .gray)
+                    .frame(width: 48, height: 48)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel("HDR")
         }
-        .font(.title3)
-        .foregroundStyle(.white)
-        .padding(.horizontal, 20).padding(.vertical, 12)
-        .liquidGlass(cornerRadius: 999)
+        .font(.system(size: 20, weight: .medium))
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 22).padding(.top, 6).padding(.bottom, 4)
     }
 
-    // MARK: 取景（未就绪时玻璃占位，绝不首帧建 Metal）
+    // MARK: 格式像素弹窗（液态玻璃，顶栏胶囊形变展开）
 
-    private var preview: some View {
-        GeometryReader { geo in
-            ZStack {
-                if camera.state == .running {
-                    FilmPreviewView(camera: camera, stock: stock, adj: adj, cubeLUT: cubeLUT)
-                } else {
-                    placeholder
+    private var formatPanel: some View {
+        ZStack(alignment: .top) {
+            Color.black.opacity(0.18).ignoresSafeArea()
+                .onTapGesture {
+                    withAnimation(glassSpring) { showFormatPanel = false }
                 }
-                if let focusPoint {
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.yellow, lineWidth: 1.5)
-                        .frame(width: 72, height: 72)
-                        .position(focusPoint)
-                }
-            }
-            .contentShape(Rectangle())
-            .onTapGesture { location in
-                guard camera.state == .running else { return }
-                focusPoint = location
-                camera.focus(at: CGPoint(x: location.x / geo.size.width,
-                                         y: location.y / geo.size.height))
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { focusPoint = nil }
-            }
-            .gesture(MagnificationGesture()
-                .onChanged { value in
-                    guard camera.state == .running else { return }
-                    camera.setZoom(max(1, value))
-                })
-            .simultaneousGesture(DragGesture(minimumDistance: 40)
-                .onEnded { value in
-                    if value.translation.height < -60 && !showFilmDrawer {
-                        openFilmDrawer()
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            VStack(alignment: .leading, spacing: 14) {
+                Text("格式").font(.caption.bold()).foregroundStyle(.white.opacity(0.65))
+                // 普通 / RAW：每拍可自由切换，RAW 存胶片成片 + 原始 RAW 两张
+                HStack(spacing: 4) {
+                    segmentButton("普通", selected: !camera.rawEnabled) {
+                        camera.setRawEnabled(false)
+                        showToast("普通格式（只存胶片成片）")
                     }
-                })
+                    segmentButton("RAW", selected: camera.rawEnabled, tint: .orange) {
+                        camera.setRawEnabled(true)
+                        showToast(camera.rawEnabled
+                                  ? "RAW（存胶片成片 + RAW 原片两张）" : "当前不支持 RAW")
+                    }
+                    .disabled(!camera.rawSupported)
+                    .opacity(camera.rawSupported ? 1 : 0.35)
+                }
+                .padding(4)
+                .liquidGlass(cornerRadius: 999, interactive: true)
+
+                Text("像素").font(.caption.bold()).foregroundStyle(.white.opacity(0.65))
+                HStack(spacing: 4) {
+                    ForEach(PhotoResolution.allCases) { option in
+                        segmentButton(option.label, selected: camera.resolution == option) {
+                            camera.setResolution(option)
+                        }
+                        .disabled(camera.isSwitchingResolution || camera.state != .running
+                                  || Double(option.rawValue) > camera.availableMaxMP + 6)
+                        .opacity(Double(option.rawValue) > camera.availableMaxMP + 6 ? 0.35 : 1)
+                    }
+                    if camera.isSwitchingResolution {
+                        ProgressView().tint(.white).scaleEffect(0.8)
+                            .padding(.horizontal, 4)
+                    }
+                }
+                .padding(4)
+                .liquidGlass(cornerRadius: 999, interactive: true)
+
+                Text("\(stock.name) · 当前 \(camera.maxPhotoSizeText)"
+                     + (camera.lastCaptureInfo.isEmpty ? "" : " · \(camera.lastCaptureInfo)"))
+                    .font(.caption2).foregroundStyle(.white.opacity(0.55))
+            }
+            .padding(18)
+            .frame(width: 292)
+            .liquidGlass(cornerRadius: 28)
+            .glassMorphID("formatPanel", in: glassNamespace)
+            .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .onTapGesture {}
+            .padding(.top, 66)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.trailing, 16)
         }
-        .aspectRatio(3.0 / 4.0, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 30, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(colors: [.white.opacity(0.4), .white.opacity(0.05)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing),
-                    lineWidth: 1))
-        .shadow(color: .black.opacity(0.5), radius: 20, y: 10)
+    }
+
+    /// 玻璃胶囊内的分段选项：选中黄色实色（原生选择态），未选中透明
+    private func segmentButton(_ title: String, selected: Bool,
+                               tint: Color = .yellow,
+                               action: @escaping () -> Void) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            Text(title)
+                .font(.subheadline.bold())
+                .foregroundStyle(selected ? .black : .white.opacity(0.85))
+                .padding(.horizontal, 16).padding(.vertical, 7)
+                .background(selected ? tint : Color.clear, in: Capsule())
+        }
+        .accessibilityLabel(title)
+    }
+
+    // MARK: 取景（全屏宽 + 九宫格 + 水平仪 + 变焦胶囊；未就绪玻璃占位）
+
+    private func preview(width: CGFloat, height: CGFloat) -> some View {
+        // 画幅决定取景高：4:3 全宽，16:9 更高但不挤掉底部控件
+        let aspectHeight = width / aspect.value
+        let previewHeight = min(aspectHeight, height)
+        return ZStack {
+            if camera.state == .running {
+                FilmPreviewView(camera: camera, stock: stock, adj: adj, cubeLUT: cubeLUT)
+            } else {
+                placeholder
+            }
+
+            if camera.state == .running && showGrid {
+                gridOverlay.allowsHitTesting(false)
+            }
+            if camera.state == .running && showLevel {
+                levelOverlay.allowsHitTesting(false)
+            }
+            if let focusPoint {
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color.yellow, lineWidth: 1.5)
+                    .frame(width: 72, height: 72)
+                    .position(focusPoint)
+                    .allowsHitTesting(false)
+            }
+            if showExposure && camera.state == .running {
+                exposureOverlay
+                    .transition(.opacity)
+            }
+        }
+        .frame(width: width, height: previewHeight)
+        .clipped()
+        .overlay(alignment: .bottom) {
+            zoomCapsule.padding(.bottom, 14)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { location in
+            guard camera.state == .running else { return }
+            focusPoint = location
+            camera.focus(at: CGPoint(x: location.x / max(width, 1),
+                                     y: location.y / max(previewHeight, 1)))
+            // 点按对焦后短暂出现曝光滑杆（原生式），3.5 秒自动收起
+            withAnimation(glassSpring) { showExposure = true }
+            exposureHideToken += 1
+            let token = exposureHideToken
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+                if exposureHideToken == token {
+                    withAnimation(glassSpring) { showExposure = false }
+                    focusPoint = nil
+                }
+            }
+        }
+        .gesture(MagnificationGesture()
+            .onChanged { value in
+                guard camera.state == .running else { return }
+                if pinchBaseZoom == nil { pinchBaseZoom = camera.zoom }
+                camera.setDisplayZoom((pinchBaseZoom ?? 1) * value)
+            }
+            .onEnded { _ in pinchBaseZoom = nil })
+        .simultaneousGesture(DragGesture(minimumDistance: 40)
+            .onEnded { value in
+                if value.translation.height < -60 && !showFilmDrawer {
+                    openFilmDrawer()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+            })
+        .animation(glassSpring, value: aspect)
+    }
+
+    /// 九宫格线（原生三分线）
+    private var gridOverlay: some View {
+        GeometryReader { geo in
+            Path { path in
+                for i in 1...2 {
+                    let x = geo.size.width * CGFloat(i) / 3
+                    path.move(to: CGPoint(x: x, y: 0))
+                    path.addLine(to: CGPoint(x: x, y: geo.size.height))
+                    let y = geo.size.height * CGFloat(i) / 3
+                    path.move(to: CGPoint(x: 0, y: y))
+                    path.addLine(to: CGPoint(x: geo.size.width, y: y))
+                }
+            }
+            .stroke(.white.opacity(0.35), lineWidth: 0.7)
+        }
+    }
+
+    /// 水平仪线：中央长线 + 两侧短线，水平时变黄（原生式）
+    private var levelOverlay: some View {
+        let isLevel = abs(levelMonitor.rollDegrees) < 1
+        return HStack(spacing: 14) {
+            Capsule().frame(width: 34, height: 1.5)
+            Capsule().frame(width: 150, height: 1.5)
+            Capsule().frame(width: 34, height: 1.5)
+        }
+        .foregroundStyle(isLevel ? .yellow : .white.opacity(0.85))
+        .rotationEffect(.degrees(-levelMonitor.rollDegrees))
+        .animation(.easeOut(duration: 0.12), value: levelMonitor.rollDegrees)
+    }
+
+    /// 曝光竖滑杆（玻璃胶囊，点按对焦后出现）
+    private var exposureOverlay: some View {
+        HStack {
+            Spacer()
+            VStack(spacing: 10) {
+                Image(systemName: "sun.max.fill")
+                    .font(.caption).foregroundStyle(.yellow)
+                Slider(value: Binding(
+                    get: { Double(camera.exposureBias) },
+                    set: { camera.setExposureBias(Float($0)) }), in: -2...2)
+                    .tint(.yellow)
+                    .frame(width: 150)
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: 44, height: 150)
+                Text(String(format: "%+.1f", camera.exposureBias))
+                    .font(.caption2.monospacedDigit()).foregroundStyle(.white)
+            }
+            .padding(.vertical, 14).padding(.horizontal, 6)
+            .liquidGlass(cornerRadius: 999, interactive: true)
+            .padding(.trailing, 14)
+        }
+    }
+
+    /// 变焦胶囊 .5 / 1× / 2 / 5（按设备镜头：无超广角不显示 .5，前置只有 1×）
+    private var zoomCapsule: some View {
+        let stops: [CGFloat] = camera.position == .front
+            ? [1]
+            : (camera.hasUltraWide ? [0.5, 1, 2, 5] : [1, 2, 5])
+        return HStack(spacing: 2) {
+            ForEach(stops, id: \.self) { stop in
+                let selected = abs(camera.zoom - stop) < 0.26
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    camera.setDisplayZoom(stop)
+                } label: {
+                    Text(stop == 0.5 ? ".5" : stop == 1 ? "1×" : "\(Int(stop))")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(selected ? .yellow : .white)
+                        .frame(width: 42, height: 42)
+                        .background(selected ? Color.white.opacity(0.18) : Color.clear,
+                                    in: Circle())
+                        .contentShape(Circle())
+                }
+                .accessibilityLabel("变焦 \(stop) 倍")
+            }
+        }
+        .padding(.horizontal, 6).padding(.vertical, 4)
+        .liquidGlass(cornerRadius: 999, interactive: true)
+        .disabled(camera.state != .running)
+        .opacity(camera.state == .running ? 1 : 0.45)
+    }
+
+    // MARK: 底部（ƒ 风格 / 大快门 / 六点面板 + 相册 / 模式胶囊 / 翻转）
+
+    private var bottomControls: some View {
+        VStack(spacing: 12) {
+            HStack {
+                // ƒ 风格按钮：开胶片抽屉（玻璃形变呼出）
+                Button {
+                    openFilmDrawer()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                } label: {
+                    Text("ƒ")
+                        .font(.system(size: 30, weight: .medium, design: .serif))
+                        .italic()
+                        .foregroundStyle(.white)
+                        .frame(width: 64, height: 64)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                        .glassMorphID(showFilmDrawer ? nil : "filmDrawer",
+                                      in: glassNamespace)
+                }
+                .accessibilityLabel("胶片风格 \(stock.name)")
+
+                Spacer()
+                // 大快门（原生白圆 + 玻璃外圈）
+                Button { camera.capturePhoto() } label: {
+                    ZStack {
+                        Color.clear.frame(width: 82, height: 82)
+                            .liquidGlass(cornerRadius: 999, interactive: true)
+                        Circle().fill(
+                            LinearGradient(colors: [.white, Color(white: 0.82)],
+                                           startPoint: .top, endPoint: .bottom))
+                            .frame(width: 66, height: 66)
+                            .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
+                    }
+                }
+                .disabled(camera.state != .running || camera.isCapturing
+                          || camera.isSwitchingResolution)
+                .opacity(camera.state == .running && !camera.isCapturing ? 1 : 0.45)
+                .accessibilityLabel("快门")
+
+                Spacer()
+                // 六点按钮：开质感/防抖/调整面板（玻璃形变呼出）
+                Button {
+                    withAnimation(glassSpring) {
+                        showFilmDrawer = false
+                        showFormatPanel = false
+                        showControlPanel.toggle()
+                    }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                } label: {
+                    VStack(spacing: 5) {
+                        ForEach(0..<3, id: \.self) { _ in
+                            HStack(spacing: 5) {
+                                Circle().frame(width: 6, height: 6)
+                                Circle().frame(width: 6, height: 6)
+                            }
+                        }
+                    }
+                    .foregroundStyle(showControlPanel || adj.texture != .standard
+                                     ? .yellow : .white)
+                    .frame(width: 64, height: 64)
+                    .liquidGlass(cornerRadius: 999, interactive: true)
+                    .glassMorphID(showControlPanel ? nil : "controlPanel",
+                                  in: glassNamespace)
+                }
+                .accessibilityLabel("质感防抖与调整")
+            }
+            .padding(.horizontal, 34)
+
+            HStack(spacing: 14) {
+                // 相册缩略图圆钮：点按导入照片进编辑页
+                PhotosPicker(selection: $pickerItem, matching: .images) {
+                    Group {
+                        if let lastThumbnail {
+                            Image(uiImage: lastThumbnail)
+                                .resizable().scaledToFill()
+                        } else {
+                            Image(systemName: "photo.on.rectangle")
+                                .font(.system(size: 20, weight: .medium))
+                                .foregroundStyle(.white)
+                                .frame(width: 52, height: 52)
+                                .liquidGlass(cornerRadius: 999, interactive: true)
+                        }
+                    }
+                    .frame(width: 52, height: 52)
+                    .clipShape(Circle())
+                    .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 1))
+                }
+                .accessibilityLabel("相册导入")
+
+                // 模式胶囊：照片选中黄色，视频/人像占位（原生样式）
+                HStack(spacing: 2) {
+                    ForEach(["视频", "照片", "人像"], id: \.self) { mode in
+                        Button {
+                            if mode != "照片" {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                showToast("\(mode)模式即将推出，先用照片拍胶片")
+                            }
+                        } label: {
+                            Text(mode)
+                                .font(.subheadline.bold())
+                                .foregroundStyle(mode == "照片" ? .yellow : .white.opacity(0.85))
+                                .padding(.horizontal, 20).padding(.vertical, 10)
+                                .background(mode == "照片"
+                                            ? Color.white.opacity(0.16) : Color.clear,
+                                            in: Capsule())
+                        }
+                    }
+                }
+                .padding(4)
+                .liquidGlass(cornerRadius: 999, interactive: true)
+
+                // 翻转摄像头圆钮
+                Button {
+                    camera.switchCamera()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 21, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 52, height: 52)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .accessibilityLabel("翻转摄像头")
+            }
+            .padding(.horizontal, 22)
+        }
+        .padding(.top, 14).padding(.bottom, 8)
     }
 
     private var placeholder: some View {
@@ -733,7 +1273,7 @@ struct ContentView: View {
                     }
                     .font(.subheadline.bold()).foregroundStyle(.white)
                     .padding(.horizontal, 20).padding(.vertical, 10)
-                    .liquidGlass(cornerRadius: 999)
+                    .liquidGlass(cornerRadius: 999, interactive: true)
                 } else if case .failed = camera.state {
                     Button("重试") {
                         camera.errorMessage = nil
@@ -741,7 +1281,7 @@ struct ContentView: View {
                     }
                     .font(.subheadline.bold()).foregroundStyle(.white)
                     .padding(.horizontal, 24).padding(.vertical, 10)
-                    .liquidGlass(cornerRadius: 999)
+                    .liquidGlass(cornerRadius: 999, interactive: true)
                 } else {
                     ProgressView().tint(.white)
                 }
@@ -769,14 +1309,15 @@ struct ContentView: View {
         drawerSnapshot = camera.snapshotFrame()
         drawerSnapshotToken += 1
         drawerShowsPalette = false
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-            showTexturePanel = false
+        withAnimation(glassSpring) {
+            showControlPanel = false
+            showFormatPanel = false
             showFilmDrawer = true
         }
     }
 
     private func closeFilmDrawer() {
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+        withAnimation(glassSpring) {
             showFilmDrawer = false
         }
     }
@@ -800,7 +1341,7 @@ struct ContentView: View {
                     } label: {
                         Text("取消").font(.subheadline.bold()).foregroundStyle(.white)
                             .padding(.horizontal, 18).padding(.vertical, 8)
-                            .liquidGlass(cornerRadius: 999)
+                            .liquidGlass(cornerRadius: 999, interactive: true)
                     }
                     Spacer()
                     Text(drawerShowsPalette ? "自定义" : "风格")
@@ -847,18 +1388,23 @@ struct ContentView: View {
                         switch tab {
                         case .style: break
                         case .texture:
-                            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                            withAnimation(glassSpring) {
+                                controlTab = .texture
                                 showFilmDrawer = false
-                                showTexturePanel = true
+                                showControlPanel = true
                             }
                         case .adjust:
-                            closeFilmDrawer()
-                            showAdjust = true
+                            withAnimation(glassSpring) {
+                                controlTab = .adjust
+                                showFilmDrawer = false
+                                showControlPanel = true
+                            }
                         }
                     }))
             }
             .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 18)
             .liquidGlass(cornerRadius: 34)
+            .glassMorphID("filmDrawer", in: glassNamespace)
             .padding(.horizontal, 10).padding(.bottom, 8)
             .gesture(DragGesture(minimumDistance: 30).onEnded { value in
                 if value.translation.height > 60 { closeFilmDrawer() }
@@ -869,90 +1415,91 @@ struct ContentView: View {
     }
 
 
-    // MARK: 质感+颗粒面板（液态玻璃，顶部页签，形式参考原生摄影风格）
+    // MARK: 六点面板（质感 / 防抖 / 调整，液态玻璃形变呼出）
 
-    private var texturePanel: some View {
+    private func closeControlPanel() {
+        withAnimation(glassSpring) { showControlPanel = false }
+    }
+
+    private var controlPanel: some View {
         VStack {
             Spacer()
             VStack(spacing: 16) {
                 Capsule().fill(.white.opacity(0.35)).frame(width: 44, height: 5)
-                // 顶部页签：影调 / 质感（质感选中）
-                HStack(spacing: 6) {
-                    Button {
-                        openFilmDrawer()
-                    } label: {
-                        Text("风格").font(.subheadline.bold())
-                            .foregroundStyle(.white.opacity(0.65))
-                            .padding(.horizontal, 18).padding(.vertical, 7)
-                    }
-                    Text("质感").font(.subheadline.bold()).foregroundStyle(.black)
-                        .padding(.horizontal, 18).padding(.vertical, 7)
-                        .background(Color.white, in: Capsule())
-                    Spacer()
-                    Button {
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                            showTexturePanel = false
+
+                // 页签胶囊：质感 / 防抖 / 调整 + 关闭
+                HStack(spacing: 10) {
+                    HStack(spacing: 4) {
+                        ForEach(ControlPanelTab.allCases, id: \.label) { tab in
+                            segmentButton(tab.label, selected: controlTab == tab) {
+                                withAnimation(glassSpring) { controlTab = tab }
+                            }
                         }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.title3).foregroundStyle(.white.opacity(0.55))
                     }
+                    .padding(4)
+                    .liquidGlass(cornerRadius: 999, interactive: true)
+                    Spacer()
+                    Button { closeControlPanel() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .liquidGlass(cornerRadius: 999, interactive: true)
+                    }
+                    .accessibilityLabel("关闭面板")
                 }
-                TextureControlsView(adj: $adj)
-                Text(adj.texture == .standard
-                     ? "标准质感无强度调节，颗粒可独立开启"
-                     : "拖动刻度调节强度，取景实时预览")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.5))
+
+                switch controlTab {
+                case .texture:
+                    TextureControlsView(adj: $adj)
+                    Text(adj.texture == .standard
+                         ? "标准质感无强度调节，颗粒可独立开启"
+                         : "拖动刻度调节强度，取景实时预览")
+                        .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                case .stabilization:
+                    stabilizationControls
+                case .adjust:
+                    adjustControls
+                }
             }
             .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 22)
             .liquidGlass(cornerRadius: 34)
+            .glassMorphID("controlPanel", in: glassNamespace)
             .padding(.horizontal, 10).padding(.bottom, 8)
             .gesture(DragGesture(minimumDistance: 30).onEnded { value in
-                if value.translation.height > 50 {
-                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                        showTexturePanel = false
-                    }
-                }
+                if value.translation.height > 50 { closeControlPanel() }
             })
         }
         .background(Color.black.opacity(0.25).ignoresSafeArea()
-            .onTapGesture {
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                    showTexturePanel = false
-                }
-            })
+            .onTapGesture { closeControlPanel() })
     }
 
-    /// 原生 Camera Controls 六点按钮
-    private var textureEntryButton: some View {
-        Button {
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                showFilmDrawer = false
-                showTexturePanel.toggle()
-            }
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        } label: {
-            VStack(spacing: 4) {
-                ForEach(0..<3, id: \.self) { _ in
-                    HStack(spacing: 4) {
-                        Circle().frame(width: 5, height: 5)
-                        Circle().frame(width: 5, height: 5)
-                    }
-                }
-            }
-            .foregroundStyle(showTexturePanel || adj.texture != .standard
-                             ? .yellow : .white)
-            .frame(width: 52, height: 52)
-            .liquidGlass(cornerRadius: 999)
-        }
-        .accessibilityLabel("质感与颗粒")
-    }
-
-    // MARK: 底部控制（玻璃面板 + 玻璃快门）
-
-    private var controls: some View {
+    /// Live 防抖：关闭/一级/二级/三级，默认一级，切换不中断预览
+    private var stabilizationControls: some View {
         VStack(spacing: 14) {
-            HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                ForEach(LiveStabilizationLevel.allCases) { level in
+                    segmentButton(level.label, selected: camera.stabilization == level) {
+                        camera.setStabilization(level)
+                    }
+                    .accessibilityLabel("Live 防抖\(level.label)")
+                }
+            }
+            .padding(4)
+            .liquidGlass(cornerRadius: 999, interactive: true)
+
+            Text(camera.livePhotoEnabled
+                 ? "Live 防抖\(camera.stabilization.label)：二级/三级为电影级防抖，当前镜头不支持时自动降级提示"
+                 : "Live Photo 已关，防抖将在开启 Live 后生效")
+                .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                .multilineTextAlignment(.center)
+        }
+    }
+
+    /// 调整：曝光 / 网格 / 水平仪 / 全部参数入口
+    private var adjustControls: some View {
+        VStack(spacing: 14) {
+            HStack(spacing: 12) {
                 Image(systemName: "sun.min").foregroundStyle(.white.opacity(0.6))
                 Slider(value: Binding(
                     get: { Double(camera.exposureBias) },
@@ -965,188 +1512,131 @@ struct ContentView: View {
             }
 
             HStack(spacing: 10) {
-                // 像素档位：12/24/48 平滑切换，切换中禁用并显示进度
-                HStack(spacing: 4) {
-                    ForEach(PhotoResolution.allCases) { option in
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            camera.setResolution(option)
-                        } label: {
-                            Text(option.label)
-                                .font(.caption.bold())
-                                .foregroundStyle(camera.resolution == option ? .black : .white.opacity(0.8))
-                                .padding(.horizontal, 11).padding(.vertical, 6)
-                                .background(camera.resolution == option ? Color.yellow : Color.white.opacity(0.10),
-                                            in: Capsule())
-                        }
-                        .disabled(camera.isSwitchingResolution || camera.state != .running
-                                  || Double(option.rawValue) > camera.availableMaxMP + 6)
-                        .opacity(Double(option.rawValue) > camera.availableMaxMP + 6 ? 0.35 : 1)
-                    }
-                    if camera.isSwitchingResolution {
-                        ProgressView().tint(.white).scaleEffect(0.8)
-                    }
+                toggleCapsule("网格", icon: "grid", isOn: showGrid) {
+                    withAnimation(glassSpring) { showGrid.toggle() }
                 }
-                Spacer()
-                // 格式选择：普通 / RAW，每拍可自由切换（RAW 不支持时置灰）
-                // RAW 保存两张：胶片成片 + 原始 RAW；普通只存胶片成片
-                HStack(spacing: 4) {
-                    Button {
-                        camera.setRawEnabled(false)
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        showToast("普通格式（只存胶片成片）")
-                    } label: {
-                        Text("普通")
-                            .font(.caption.bold())
-                            .foregroundStyle(!camera.rawEnabled ? .black : .white.opacity(0.8))
-                            .padding(.horizontal, 11).padding(.vertical, 6)
-                            .background(!camera.rawEnabled ? Color.yellow : Color.white.opacity(0.10),
-                                        in: Capsule())
-                    }
-                    Button {
-                        camera.setRawEnabled(true)
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        showToast(camera.rawEnabled ? "RAW（存胶片成片 + RAW 原片两张）" : "当前不支持 RAW")
-                    } label: {
-                        Text("RAW")
-                            .font(.caption.bold())
-                            .foregroundStyle(camera.rawEnabled ? .black : .white.opacity(0.8))
-                            .padding(.horizontal, 11).padding(.vertical, 6)
-                            .background(camera.rawEnabled ? Color.orange : Color.white.opacity(0.10),
-                                        in: Capsule())
-                    }
-                    .disabled(!camera.rawSupported)
-                    .opacity(camera.rawSupported ? 1 : 0.35)
+                toggleCapsule("水平仪", icon: "level", isOn: showLevel) {
+                    withAnimation(glassSpring) { showLevel.toggle() }
                 }
-                // 胶片抽屉呼出按钮
                 Button {
-                    openFilmDrawer()
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    closeControlPanel()
+                    showAdjust = true
                 } label: {
-                    Label(stock.name, systemImage: "film")
-                        .font(.caption.bold()).foregroundStyle(.white)
-                        .padding(.horizontal, 12).padding(.vertical, 6)
-                        .background(Color.white.opacity(0.10), in: Capsule())
+                    Label("全部参数", systemImage: "slider.horizontal.3")
+                        .font(.subheadline.bold()).foregroundStyle(.white)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
                 }
-            }
-
-            // Live 防抖：关闭/一级/二级/三级，默认一级，切换不中断预览
-            HStack(spacing: 10) {
-                Label("防抖", systemImage: "hand.raised.fill")
-                    .font(.caption.bold()).foregroundStyle(.white.opacity(0.8))
-                HStack(spacing: 4) {
-                    ForEach(LiveStabilizationLevel.allCases) { level in
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            camera.setStabilization(level)
-                        } label: {
-                            Text(level.label)
-                                .font(.caption.bold())
-                                .foregroundStyle(camera.stabilization == level ? .black : .white.opacity(0.8))
-                                .padding(.horizontal, 11).padding(.vertical, 6)
-                                .background(camera.stabilization == level ? Color.yellow : Color.white.opacity(0.10),
-                                            in: Capsule())
-                        }
-                        .accessibilityLabel("Live 防抖\(level.label)")
-                    }
-                }
-                Spacer()
-                if !camera.livePhotoEnabled {
-                    Text("Live 已关")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.45))
-                }
-            }
-
-            HStack {
-                Text(camera.lastCaptureInfo)
-                    .font(.caption).foregroundStyle(.white.opacity(0.65))
-                    .frame(width: 86, alignment: .leading)
-                Spacer()
-                Button { camera.capturePhoto() } label: {
-                    ZStack {
-                        Circle().fill(.white.opacity(0.14)).frame(width: 80, height: 80)
-                            .overlay(Circle().strokeBorder(
-                                LinearGradient(colors: [.white.opacity(0.8), .white.opacity(0.2)],
-                                               startPoint: .topLeading, endPoint: .bottomTrailing),
-                                lineWidth: 1.5))
-                        Circle().fill(
-                            LinearGradient(colors: [.white, Color(white: 0.82)],
-                                           startPoint: .top, endPoint: .bottom))
-                            .frame(width: 64, height: 64)
-                            .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
-                    }
-                }
-                .disabled(camera.state != .running || camera.isCapturing
-                          || camera.isSwitchingResolution)
-                .opacity(camera.state == .running && !camera.isCapturing ? 1 : 0.45)
-                Spacer()
-                textureEntryButton
-                Button { camera.switchCamera() } label: {
-                    Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
-                        .font(.title2).foregroundStyle(.white)
-                        .frame(width: 52, height: 52)
-                        .liquidGlass(cornerRadius: 999)
-                }
-                .frame(width: 52, alignment: .trailing)
             }
         }
-        .padding(.horizontal, 22).padding(.vertical, 16)
-        .liquidGlass(cornerRadius: 32)
     }
 
-    // MARK: 调节面板
+    /// 玻璃开关胶囊：开 = 黄色图标+白字，关 = 灰
+    private func toggleCapsule(_ title: String, icon: String, isOn: Bool,
+                               action: @escaping () -> Void) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            Label(title, systemImage: icon)
+                .font(.subheadline.bold())
+                .foregroundStyle(isOn ? .yellow : .white.opacity(0.55))
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .liquidGlass(cornerRadius: 999, interactive: true)
+        }
+        .accessibilityLabel(title)
+        .accessibilityValue(isOn ? "开" : "关")
+    }
+
+    // MARK: 调节面板（液态玻璃卡片，与全 App 玻璃统一）
 
     private var adjustSheet: some View {
-        NavigationStack {
-            Form {
-                Section("影调") {
-                    sliderRow("影调强度", value: $adj.strength)
-                    sliderRow("曝光", value: $adj.exposure, range: -2...2,
-                              format: { String(format: "%+.1f EV", $0) })
-                    sliderRow("对比", value: $adj.contrast, range: 0.7...1.3,
-                              format: { String(format: "%.2f", $0) })
-                    sliderRow("饱和", value: $adj.saturation, range: 0...2,
-                              format: { String(format: "%.2f", $0) })
-                }
-                Section("自定义调色板") {
-                    PalettePadView(adj: $adj)
-                        .listRowBackground(Color.clear)
-                }
-                Section("质感与颗粒") {
-                    TextureControlsView(adj: $adj)
-                        .listRowBackground(Color.clear)
-                    sliderRow("颗粒强度", value: $adj.grain)
-                    sliderRow("颗粒大小", value: $adj.grainSize)
-                    sliderRow("Halation 高光红晕", value: $adj.halation)
-                    sliderRow("暗角", value: $adj.vignette)
-                    sliderRow("漏光", value: $adj.lightLeak)
-                }
-                Section {
-                    Toggle("日期戳", isOn: $adj.dateStamp)
-                }
-                Section("关于") {
-                    Text("预设为按胶片特性做的曲线/矩阵近似，非官方 LUT。把开源 .cube 放进 LUTs 文件夹即可替换，见 README。")
-                        .font(.footnote).foregroundStyle(.secondary)
+        LiquidGlassContainer(spacing: 20) {
+            ZStack {
+                LinearGradient(colors: [Color(red: 0.05, green: 0.05, blue: 0.09),
+                                        Color.black],
+                               startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea()
+                Circle().fill(Color.orange.opacity(0.14)).frame(width: 300, height: 300)
+                    .blur(radius: 90).offset(x: -140, y: -320)
+                    .allowsHitTesting(false)
+
+                VStack(spacing: 14) {
+                    HStack {
+                        Text(stock.name).font(.headline).foregroundStyle(.white)
+                        Spacer()
+                        Button {
+                            showAdjust = false
+                        } label: {
+                            Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
+                                .padding(.horizontal, 18).padding(.vertical, 8)
+                                .background(Color.yellow, in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 20).padding(.top, 18)
+
+                    ScrollView {
+                        VStack(spacing: 16) {
+                            adjustCard("影调") {
+                                sliderRow("影调强度", value: $adj.strength)
+                                sliderRow("曝光", value: $adj.exposure, range: -2...2,
+                                          format: { String(format: "%+.1f EV", $0) })
+                                sliderRow("对比", value: $adj.contrast, range: 0.7...1.3,
+                                          format: { String(format: "%.2f", $0) })
+                                sliderRow("饱和", value: $adj.saturation, range: 0...2,
+                                          format: { String(format: "%.2f", $0) })
+                            }
+                            adjustCard("自定义调色板") {
+                                PalettePadView(adj: $adj)
+                            }
+                            adjustCard("质感与颗粒") {
+                                TextureControlsView(adj: $adj)
+                                sliderRow("颗粒强度", value: $adj.grain)
+                                sliderRow("颗粒大小", value: $adj.grainSize)
+                                sliderRow("Halation 高光红晕", value: $adj.halation)
+                                sliderRow("暗角", value: $adj.vignette)
+                                sliderRow("漏光", value: $adj.lightLeak)
+                                Toggle(isOn: $adj.dateStamp) {
+                                    Text("日期戳").foregroundStyle(.white)
+                                }
+                                .tint(.orange)
+                            }
+                            Text("预设为按胶片特性做的曲线/矩阵近似，非官方 LUT。把开源 .cube 放进 LUTs 文件夹即可替换，见 README。")
+                                .font(.footnote).foregroundStyle(.white.opacity(0.55))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 4)
+                        }
+                        .padding(.horizontal, 16).padding(.bottom, 24)
+                    }
                 }
             }
-            .scrollContentBackground(.hidden)
-            .background(.ultraThinMaterial)
-            .navigationTitle(stock.name)
-            .toolbar { Button("完成") { showAdjust = false } }
         }
         .presentationDetents([.medium, .large])
-        .presentationBackground(.ultraThinMaterial)
+        .presentationBackground(.black)
+    }
+
+    private func adjustCard<Content: View>(_ title: String,
+                                           @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.subheadline.bold()).foregroundStyle(.white.opacity(0.85))
+            content()
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .liquidGlass(cornerRadius: 28)
     }
 
     private func sliderRow(_ title: String, value: Binding<Double>,
                            range: ClosedRange<Double> = 0...1,
                            format: @escaping (Double) -> String = { "\(Int(($0 * 100).rounded()))" })
         -> some View {
-        HStack {
-            Text(title).frame(width: 130, alignment: .leading)
+        HStack(spacing: 12) {
+            Text(title).foregroundStyle(.white)
+                .frame(width: 130, alignment: .leading)
             Slider(value: value, in: range).tint(.orange)
             Text(format(value.wrappedValue))
-                .font(.caption.monospacedDigit()).frame(width: 58, alignment: .trailing)
+                .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.75))
+                .frame(width: 58, alignment: .trailing)
         }
     }
 
@@ -1158,6 +1648,7 @@ struct ContentView: View {
         // 导入的照片也进编辑页，可重新选影调/调参数
         let isRaw = data.count > 4 && (data[0] == 0x49 && data[1] == 0x49
                                        || data[0] == 0x4D && data[1] == 0x4D)
+        updateThumbnail(from: ci)
         editingCapture = CapturedPhoto(orientedImage: ci.oriented(forExifOrientation: 1),
                                        rawData: isRaw ? data : nil,
                                        liveURL: nil,

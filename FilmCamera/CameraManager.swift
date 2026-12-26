@@ -52,6 +52,9 @@ struct CapturedPhoto: Identifiable {
     var liveURL: URL?
     var size: CGSize
     var isRAW: Bool
+    /// 拍摄画幅（宽/高，竖屏如 3/4、1、9/16）；nil = 不裁切。
+    /// 编辑页按此中心裁切成片，RAW 原片数据本身不裁。
+    var cropAspect: CGFloat? = nil
 }
 
 /// 相机核心：AVCaptureSession + 实时帧回调（胶片预览）+ 像素可切换/HDR/Live/RAW 拍照。
@@ -59,6 +62,7 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var isRunning = false
     @Published var position: AVCaptureDevice.Position = .back
     @Published var flashMode: AVCaptureDevice.FlashMode = .off
+    /// 显示变焦倍率（.5 = 超广角，1/2/5 = 主摄变焦），UI 胶囊选中态据此
     @Published var zoom: CGFloat = 1.0
     @Published var exposureBias: Float = 0
     @Published var livePhotoEnabled = true
@@ -71,6 +75,14 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var availableMaxMP: Double = 48
     @Published var rawEnabled = false
     @Published var rawSupported = false
+    /// HDR（质量优先/Smart HDR）开关，默认开，顶栏月亮图标切换
+    @Published var hdrEnabled = true
+    /// 后置是否有超广角镜头（变焦胶囊据此显示 .5）
+    @Published var hasUltraWide = false
+    /// 当前是否在用超广角镜头（.5）
+    @Published var isUltraWideActive = false
+    /// 当前拍摄画幅（宽/高），UI 顶栏画幅图标设置，拍后编辑页据此裁切
+    var captureAspect: CGFloat? = 3.0 / 4.0
     @Published var isCapturing = false
     @Published var maxPhotoSizeText = "—"
     @Published var lastCaptureInfo = ""
@@ -101,8 +113,12 @@ final class CameraManager: NSObject, ObservableObject {
     private var captureTimeout: DispatchWorkItem?
 
     private var isConfigured = false
+    /// 镜头（超广角/主摄/前后置）切换进行中，防捏合手势反复触发重配
+    private var isSwitchingLens = false
     /// 当前摄像头位置的会话队列副本（帧回调里读取，避免跨线程读 @Published）
     private var currentPosition: AVCaptureDevice.Position = .back
+    /// 超广角激活状态的会话队列副本（帧/变焦回调里读取，避免跨线程读 @Published）
+    private var currentUltraWide = false
     /// 最近一帧（供风格抽屉生成实时缩略图），帧回调线程写、主线程读，加锁
     private let frameLock = NSLock()
     private var lastFrame: CIImage?
@@ -203,6 +219,8 @@ final class CameraManager: NSObject, ObservableObject {
         session.addInput(input)
         self.device = device
         BootLog.write("configure: input added \(device.localizedName)")
+        let ultraWide = Self.device(type: .builtInUltraWideCamera, position: .back) != nil
+        DispatchQueue.main.async { self.hasUltraWide = ultraWide }
 
         videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String:
                                      kCVPixelFormatType_32BGRA]
@@ -430,6 +448,12 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    private static func device(type: AVCaptureDevice.DeviceType,
+                               position: AVCaptureDevice.Position) -> AVCaptureDevice? {
+        AVCaptureDevice.DiscoverySession(deviceTypes: [type], mediaType: .video,
+                                         position: position).devices.first
+    }
+
     private static func bestDevice(position: AVCaptureDevice.Position) -> AVCaptureDevice? {
         let types: [AVCaptureDevice.DeviceType] = position == .back
             ? [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera]
@@ -450,56 +474,79 @@ final class CameraManager: NSObject, ObservableObject {
 
     // MARK: 控制
 
-    func switchCamera() {
-        sessionQueue.async {
-            let newPosition: AVCaptureDevice.Position = self.position == .back ? .front : .back
-            guard let newDevice = Self.bestDevice(position: newPosition),
-                  let newInput = try? AVCaptureDeviceInput(device: newDevice) else { return }
-            let oldInputs = self.session.inputs
-            self.session.beginConfiguration()
-            for input in oldInputs { self.session.removeInput(input) }
-            if self.session.canAddInput(newInput) {
-                self.session.addInput(newInput)
-                self.device = newDevice
-                self.currentPosition = newPosition
-                if Self.applyFormat(to: newDevice, photoOutput: self.photoOutput,
-                                           resolution: self.resolution) == nil {
-                    // 新摄像头达不到当前档位（如前置 48MP）：自动降到可达的最高档
-                    for fallback in [PhotoResolution.mp24, .mp12]
-                    where Self.applyFormat(to: newDevice, photoOutput: self.photoOutput,
-                                           resolution: fallback) != nil {
-                        DispatchQueue.main.async {
-                            self.resolution = fallback
-                            self.onResolutionMessage?("已自动切换到 \(fallback.label)")
-                        }
-                        break
-                    }
-                }
-                self.refreshCapabilities(device: newDevice)
-                if self.photoOutput.isLivePhotoCaptureSupported {
-                    self.photoOutput.isLivePhotoCaptureEnabled = true
-                }
-                if let conn = self.videoOutput.connection(with: .video),
-                   conn.isVideoRotationAngleSupported(90) { conn.videoRotationAngle = 90 }
-                if let conn = self.photoOutput.connection(with: .video),
-                   conn.isVideoRotationAngleSupported(90) { conn.videoRotationAngle = 90 }
-                // 新摄像头重新应用防抖等级（不支持时降级提示）
-                self.applyStabilization(self.stabilization, notify: false)
-            } else {
-                // 切换失败时恢复原输入，避免会话无输入源
-                for input in oldInputs where self.session.canAddInput(input) {
-                    self.session.addInput(input)
-                }
+    /// 替换会话输入镜头（前后置/超广角/主摄共用），会话队列调用。
+    /// 像素档位是用户偏好：新镜头达不到时自动用可达最高档拍摄，
+    /// 但不改偏好，切回主摄自动恢复（如 48MP -> 超广角 12MP -> 48MP）。
+    /// 失败恢复原输入，避免会话无输入源。返回是否成功。
+    @discardableResult
+    private func replaceInput(with newDevice: AVCaptureDevice,
+                              position newPosition: AVCaptureDevice.Position) -> Bool {
+        guard let newInput = try? AVCaptureDeviceInput(device: newDevice) else { return false }
+        let oldInputs = session.inputs
+        session.beginConfiguration()
+        for input in oldInputs { session.removeInput(input) }
+        guard session.canAddInput(newInput) else {
+            for input in oldInputs where session.canAddInput(input) {
+                session.addInput(input)
             }
-            self.session.commitConfiguration()
-            self.updateMaxPhotoText()
-            DispatchQueue.main.async {
-                self.position = newPosition
-                self.zoom = 1.0
+            session.commitConfiguration()
+            BootLog.write("replaceInput failed, restored old input")
+            return false
+        }
+        session.addInput(newInput)
+        device = newDevice
+        currentPosition = newPosition
+        if Self.applyFormat(to: newDevice, photoOutput: photoOutput,
+                            resolution: resolution) == nil {
+            for fallback in [PhotoResolution.mp24, .mp12]
+            where Self.applyFormat(to: newDevice, photoOutput: photoOutput,
+                                   resolution: fallback) != nil {
+                let actual = fallback
+                DispatchQueue.main.async {
+                    self.onResolutionMessage?("当前镜头最高 \(actual.label)，切回主摄恢复 \(self.resolution.label)")
+                }
+                break
+            }
+        }
+        refreshCapabilities(device: newDevice)
+        if photoOutput.isLivePhotoCaptureSupported {
+            photoOutput.isLivePhotoCaptureEnabled = true
+        }
+        if photoOutput.isAppleProRAWSupported {
+            photoOutput.isAppleProRAWEnabled = rawEnabled
+        }
+        for output in [videoOutput, photoOutput] as [AVCaptureOutput] {
+            if let conn = output.connection(with: .video),
+               conn.isVideoRotationAngleSupported(90) {
+                conn.videoRotationAngle = 90
+            }
+        }
+        // 新镜头重新应用防抖等级（不支持时降级提示）
+        applyStabilization(stabilization, notify: false)
+        session.commitConfiguration()
+        updateMaxPhotoText()
+        return true
+    }
+
+    func switchCamera() {
+        guard !isSwitchingLens else { return }
+        isSwitchingLens = true
+        sessionQueue.async {
+            defer { self.isSwitchingLens = false }
+            let newPosition: AVCaptureDevice.Position = self.currentPosition == .back ? .front : .back
+            guard let newDevice = Self.bestDevice(position: newPosition) else { return }
+            if self.replaceInput(with: newDevice, position: newPosition) {
+                self.currentUltraWide = false
+                DispatchQueue.main.async {
+                    self.position = newPosition
+                    self.isUltraWideActive = false
+                    self.zoom = 1.0
+                }
             }
         }
     }
 
+    /// 设置当前镜头的变焦系数（1 起），zoom 发布的是显示倍率（超广角时 ×0.5）
     func setZoom(_ value: CGFloat) {
         sessionQueue.async {
             guard let device = self.device else { return }
@@ -509,7 +556,45 @@ final class CameraManager: NSObject, ObservableObject {
                 device.videoZoomFactor = clamped
                 device.unlockForConfiguration()
             } catch {}
-            DispatchQueue.main.async { self.zoom = clamped }
+            let display = self.currentUltraWide ? clamped * 0.5 : clamped
+            DispatchQueue.main.async { self.zoom = display }
+        }
+    }
+
+    /// 按显示倍率变焦（变焦胶囊 .5/1×/2/5 与捏合共用，原生手感）：
+    /// <.8 切超广角镜头，>=.8 切回主摄再变焦；无超广角时最低 1×。
+    /// 镜头切换中丢弃重复请求，防捏合反复重配卡顿/闪退。
+    func setDisplayZoom(_ target: CGFloat) {
+        guard state == .running else { return }
+        let clampedTarget = min(max(target, hasUltraWide && position == .back ? 0.5 : 1.0), 10)
+        let wantUltraWide = clampedTarget < 0.8 && position == .back && hasUltraWide
+        if wantUltraWide == isUltraWideActive {
+            setZoom(isUltraWideActive ? clampedTarget / 0.5 : clampedTarget)
+            return
+        }
+        guard !isSwitchingLens else { return }
+        isSwitchingLens = true
+        BootLog.write("setDisplayZoom \(clampedTarget) ultraWide=\(wantUltraWide)")
+        sessionQueue.async {
+            defer { self.isSwitchingLens = false }
+            let newDevice = wantUltraWide
+                ? Self.device(type: .builtInUltraWideCamera, position: .back)
+                : Self.bestDevice(position: .back)
+            guard let newDevice,
+                  self.replaceInput(with: newDevice, position: .back) else { return }
+            self.currentUltraWide = wantUltraWide
+            DispatchQueue.main.async { self.isUltraWideActive = wantUltraWide }
+            // replaceInput 后新镜头变焦系数为 1，再设目标系数
+            let factor = wantUltraWide ? clampedTarget / 0.5 : clampedTarget
+            let clamped = min(max(factor, 1.0),
+                              min(newDevice.activeFormat.videoMaxZoomFactor, 10))
+            do {
+                try newDevice.lockForConfiguration()
+                newDevice.videoZoomFactor = clamped
+                newDevice.unlockForConfiguration()
+            } catch {}
+            let display = wantUltraWide ? clamped * 0.5 : clamped
+            DispatchQueue.main.async { self.zoom = display }
         }
     }
 
@@ -554,7 +639,7 @@ final class CameraManager: NSObject, ObservableObject {
         isCapturing = true
         let wantRaw = rawEnabled && rawSupported
         let wantLive = livePhotoEnabled && !wantRaw
-        BootLog.write("capturePhoto resolution=\(resolution.label) raw=\(wantRaw) live=\(wantLive)")
+        BootLog.write("capturePhoto resolution=\(resolution.label) raw=\(wantRaw) live=\(wantLive) hdr=\(hdrEnabled) zoom=\(zoom)")
         sessionQueue.async {
             guard self.session.isRunning,
                   self.photoOutput.connection(with: .video)?.isActive == true else {
@@ -583,7 +668,7 @@ final class CameraManager: NSObject, ObservableObject {
                 settings = AVCapturePhotoSettings()
             }
             settings.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions
-            settings.photoQualityPrioritization = .quality                      // HDR/Deep Fusion
+            settings.photoQualityPrioritization = hdrEnabled ? .quality : .balanced  // HDR 开=质量优先
             if let device = self.device, device.hasFlash,
                self.photoOutput.supportedFlashModes.contains(self.flashMode) {
                 settings.flashMode = self.flashMode
@@ -624,7 +709,8 @@ final class CameraManager: NSObject, ObservableObject {
                                     rawData: pendingRawData,
                                     liveURL: pendingLiveURL,
                                     size: still.size,
-                                    isRAW: pendingRawData != nil)
+                                    isRAW: pendingRawData != nil,
+                                    cropAspect: captureAspect)
         pendingStill = nil; pendingRawData = nil; pendingLiveURL = nil
         expectingLive = false; expectingRaw = false
         DispatchQueue.main.async {

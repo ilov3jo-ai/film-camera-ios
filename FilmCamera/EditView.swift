@@ -22,6 +22,8 @@ struct EditView: View {
     @State private var panelTab: EditPanelTab = .style
     /// 风格面板内是否显示「自定义」二维调色板
     @State private var showsPalette = false
+    /// 玻璃形变命名空间（面板切换液态形变）
+    @Namespace private var glassNamespace
 
     init(capture: CapturedPhoto, cubeCache: [String: CubeLUT],
          stock: FilmStock, adj: FilmAdjustments) {
@@ -29,13 +31,17 @@ struct EditView: View {
         self.cubeCache = cubeCache
         _stock = State(initialValue: stock)
         _adj = State(initialValue: adj)
+        let decoded: CIImage
         if let rawData = capture.rawData,
            let rawFilter = CIRAWFilter(imageData: rawData),
            let output = rawFilter.outputImage {
-            baseImage = output.oriented(forExifOrientation: 1)
+            decoded = output.oriented(forExifOrientation: 1)
         } else {
-            baseImage = capture.orientedImage
+            decoded = capture.orientedImage
         }
+        // 按拍摄画幅中心裁切成片（原生画幅行为）；RAW 原片数据本身不裁，
+        // 保存时仍原样写入，可后期重新构图
+        baseImage = Self.cropped(decoded, aspect: capture.cropAspect)
     }
 
     private var cubeLUT: CubeLUT? {
@@ -43,7 +49,28 @@ struct EditView: View {
         return cubeCache[name]
     }
 
+    /// 中心裁切到目标画幅（宽/高）；aspect 为 nil 或已匹配时原样返回，绝不崩
+    private static func cropped(_ image: CIImage, aspect: CGFloat?) -> CIImage {
+        guard let aspect, aspect > 0 else { return image }
+        let extent = image.extent
+        guard extent.width > 0, extent.height > 0,
+              extent.width.isFinite, extent.height.isFinite else { return image }
+        let current = extent.width / extent.height
+        if abs(current - aspect) < 0.01 { return image }
+        let size: CGSize
+        if current > aspect {
+            size = CGSize(width: extent.height * aspect, height: extent.height)
+        } else {
+            size = CGSize(width: extent.width, height: extent.width / aspect)
+        }
+        let rect = CGRect(x: extent.midX - size.width / 2,
+                          y: extent.midY - size.height / 2,
+                          width: size.width, height: size.height)
+        return image.cropped(to: rect)
+    }
+
     var body: some View {
+        LiquidGlassContainer(spacing: 20) {
         ZStack {
             LinearGradient(colors: [Color(red: 0.05, green: 0.05, blue: 0.09),
                                     Color(red: 0.02, green: 0.02, blue: 0.04)],
@@ -65,6 +92,7 @@ struct EditView: View {
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
         }
+        }
         .onAppear { scheduleRender() }
         .onChange(of: stock) { _, _ in scheduleRender() }
         .onChange(of: adj) { _, _ in scheduleRender() }
@@ -85,7 +113,7 @@ struct EditView: View {
             } label: {
                 Text("取消").font(.subheadline.bold()).foregroundStyle(.white)
                     .padding(.horizontal, 18).padding(.vertical, 8)
-                    .liquidGlass(cornerRadius: 999)
+                    .liquidGlass(cornerRadius: 999, interactive: true)
             }
             .disabled(isSaving)
             Spacer()
@@ -117,6 +145,7 @@ struct EditView: View {
                 PalettePadView(adj: $adj)
                     .padding(16)
                     .liquidGlass(cornerRadius: 30)
+                    .glassMorphID("editPanel", in: glassNamespace)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             } else {
                 VStack(spacing: 12) {
@@ -140,6 +169,7 @@ struct EditView: View {
                 }
                 .padding(16)
                 .liquidGlass(cornerRadius: 30)
+                .glassMorphID("editPanel", in: glassNamespace)
             }
         case .texture:
             texturePanel
@@ -198,6 +228,7 @@ struct EditView: View {
         }
         .padding(16)
         .liquidGlass(cornerRadius: 26)
+        .glassMorphID("editPanel", in: glassNamespace)
     }
 
     // MARK: 参数面板（数值实时显示）
@@ -235,6 +266,7 @@ struct EditView: View {
         .foregroundStyle(.white)
         .padding(16)
         .liquidGlass(cornerRadius: 26)
+        .glassMorphID("editPanel", in: glassNamespace)
     }
 
     private func percent(_ v: Double) -> String { "\(Int((v * 100).rounded()))" }
