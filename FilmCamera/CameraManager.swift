@@ -68,6 +68,27 @@ final class CameraManager: NSObject, ObservableObject {
     private var isConfigured = false
     /// 当前摄像头位置的会话队列副本（帧回调里读取，避免跨线程读 @Published）
     private var currentPosition: AVCaptureDevice.Position = .back
+    /// 最近一帧（供风格抽屉生成实时缩略图），帧回调线程写、主线程读，加锁
+    private let frameLock = NSLock()
+    private var lastFrame: CIImage?
+
+    /// 取景帧快照：渲染成小图拷贝，避免长期占着像素缓冲池。
+    /// 相机未运行时返回 nil，UI 走渐变占位，不崩。
+    func snapshotFrame() -> CIImage? {
+        frameLock.lock()
+        let frame = lastFrame
+        frameLock.unlock()
+        guard let frame, frame.extent.width > 0, frame.extent.height > 0 else { return nil }
+        var image = frame
+        let maxWidth: CGFloat = 480
+        if image.extent.width > maxWidth {
+            let scale = maxWidth / image.extent.width
+            image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        }
+        guard let cg = FilmProcessor.shared.context.createCGImage(
+            image, from: image.extent) else { return nil }
+        return CIImage(cgImage: cg)
+    }
 
     override init() {
         super.init()
@@ -528,6 +549,9 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             image = image.transformed(by: CGAffineTransform(scaleX: -1, y: 1)
                 .translatedBy(x: -image.extent.width, y: 0))
         }
+        frameLock.lock()
+        lastFrame = image
+        frameLock.unlock()
         onFrame?(image)
     }
 }

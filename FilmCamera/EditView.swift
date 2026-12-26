@@ -8,6 +8,8 @@ import UIKit
 struct EditView: View {
     let capture: CapturedPhoto
     let cubeCache: [String: CubeLUT]
+    /// 编辑底图只解码一次（RAW 用 CIRAWFilter 保留宽容度，失败回退处理后图）
+    private let baseImage: CIImage
     @State var stock: FilmStock
     @State var adj: FilmAdjustments
     @Environment(\.dismiss) private var dismiss
@@ -17,15 +19,24 @@ struct EditView: View {
     @State private var isSaving = false
     @State private var toast: String?
     @State private var renderTask: Task<Void, Never>?
+    /// 底部图标栏当前面板：风格/质感/调整（原生相册编辑式）
+    @State private var panelTab: EditPanelTab = .style
+    /// 风格面板内是否显示「自定义」二维调色板
+    @State private var showsPalette = false
 
-    /// 编辑底图：RAW 优先用 CIRAWFilter 解码（保留宽容度），失败回退处理后图
-    private var baseImage: CIImage {
+    init(capture: CapturedPhoto, cubeCache: [String: CubeLUT],
+         stock: FilmStock, adj: FilmAdjustments) {
+        self.capture = capture
+        self.cubeCache = cubeCache
+        _stock = State(initialValue: stock)
+        _adj = State(initialValue: adj)
         if let rawData = capture.rawData,
            let rawFilter = CIRAWFilter(imageData: rawData),
            let output = rawFilter.outputImage {
-            return output.oriented(forExifOrientation: 1)
+            baseImage = output.oriented(forExifOrientation: 1)
+        } else {
+            baseImage = capture.orientedImage
         }
-        return capture.orientedImage
     }
 
     private var cubeLUT: CubeLUT? {
@@ -34,53 +45,122 @@ struct EditView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ZStack {
-                LinearGradient(colors: [Color(red: 0.05, green: 0.05, blue: 0.09),
-                                        Color(red: 0.02, green: 0.02, blue: 0.04)],
-                               startPoint: .top, endPoint: .bottom)
-                    .ignoresSafeArea()
-                ScrollView {
-                    VStack(spacing: 16) {
-                        preview
-                        filmPicker
-                        texturePanel
-                        parameterPanel
-                        if capture.rawData != nil {
-                            Toggle(isOn: $saveRawOriginal) {
-                                Label("同时保存 RAW 原片", systemImage: "doc.badge.gearshape")
-                                    .font(.subheadline)
-                            }
-                            .tint(.orange)
-                            .padding(.horizontal, 18).padding(.vertical, 12)
-                            .liquidGlass(cornerRadius: 22)
-                        }
-                        if let toast {
-                            Text(toast).font(.footnote).foregroundStyle(.white.opacity(0.85))
-                        }
-                    }
-                    .padding(.horizontal, 14).padding(.vertical, 10)
+        ZStack {
+            LinearGradient(colors: [Color(red: 0.05, green: 0.05, blue: 0.09),
+                                    Color(red: 0.02, green: 0.02, blue: 0.04)],
+                           startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+            Circle().fill(Color.orange.opacity(0.16)).frame(width: 300, height: 300)
+                .blur(radius: 90).offset(x: -140, y: -330)
+            Circle().fill(Color(red: 0.25, green: 0.45, blue: 0.95).opacity(0.14))
+                .frame(width: 280, height: 280).blur(radius: 90).offset(x: 150, y: 360)
+
+            VStack(spacing: 14) {
+                topBar
+                preview
+                panel
+                if let toast {
+                    Text(toast).font(.footnote).foregroundStyle(.white.opacity(0.85))
                 }
+                NativeEditTabBar(selection: $panelTab)
             }
-            .navigationTitle(capture.isRAW ? "编辑 · RAW" : "编辑")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }.disabled(isSaving)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    if isSaving {
-                        ProgressView()
-                    } else {
-                        Button("保存") { save() }.bold()
-                    }
-                }
-            }
-            .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
+            .padding(.horizontal, 14).padding(.vertical, 10)
         }
         .onAppear { scheduleRender() }
         .onChange(of: stock) { _, _ in scheduleRender() }
         .onChange(of: adj) { _, _ in scheduleRender() }
+    }
+
+    // MARK: 顶栏（取消玻璃胶囊 / 面板名 / 完成黄色胶囊，原生式）
+
+    private var topBar: some View {
+        HStack {
+            Button {
+                if showsPalette && panelTab == .style {
+                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                        showsPalette = false
+                    }
+                } else {
+                    dismiss()
+                }
+            } label: {
+                Text("取消").font(.subheadline.bold()).foregroundStyle(.white)
+                    .padding(.horizontal, 18).padding(.vertical, 8)
+                    .liquidGlass(cornerRadius: 999)
+            }
+            .disabled(isSaving)
+            Spacer()
+            Text(showsPalette && panelTab == .style ? "自定义" : panelTab.label)
+                .font(.headline).foregroundStyle(.white.opacity(0.85))
+            Spacer()
+            Button { save() } label: {
+                if isSaving {
+                    ProgressView().tint(.black)
+                        .padding(.horizontal, 18).padding(.vertical, 8)
+                        .background(Color.yellow, in: Capsule())
+                } else {
+                    Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
+                        .padding(.horizontal, 18).padding(.vertical, 8)
+                        .background(Color.yellow, in: Capsule())
+                }
+            }
+            .disabled(isSaving)
+        }
+    }
+
+    // MARK: 面板切换（风格/质感/调整）
+
+    @ViewBuilder
+    private var panel: some View {
+        switch panelTab {
+        case .style:
+            if showsPalette {
+                PalettePadView(adj: $adj)
+                    .padding(16)
+                    .liquidGlass(cornerRadius: 30)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else {
+                VStack(spacing: 12) {
+                    StyleThumbnailStrip(
+                        stock: $stock, adj: adj, cubeCache: cubeCache,
+                        baseImage: baseImage,
+                        onCustomize: {
+                            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                showsPalette = true
+                            }
+                        })
+                    HStack(spacing: 12) {
+                        Text("影调强度").font(.subheadline).foregroundStyle(.white)
+                            .frame(width: 76, alignment: .leading)
+                        Slider(value: $adj.strength, in: 0...1).tint(.orange)
+                        Text("\(Int((adj.strength * 100).rounded()))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.75))
+                            .frame(width: 36, alignment: .trailing)
+                    }
+                }
+                .padding(16)
+                .liquidGlass(cornerRadius: 30)
+            }
+        case .texture:
+            texturePanel
+        case .adjust:
+            ScrollView {
+                VStack(spacing: 14) {
+                    parameterPanel
+                    if capture.rawData != nil {
+                        Toggle(isOn: $saveRawOriginal) {
+                            Label("同时保存 RAW 原片", systemImage: "doc.badge.gearshape")
+                                .font(.subheadline)
+                        }
+                        .tint(.orange)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 18).padding(.vertical, 12)
+                        .liquidGlass(cornerRadius: 22)
+                    }
+                }
+            }
+        }
     }
 
     // MARK: 预览（降采样渲染，保证滑动参数不卡）
@@ -95,6 +175,7 @@ struct EditView: View {
                 ProgressView().tint(.white).padding(60)
             }
         }
+        .frame(maxHeight: 430)
         .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
@@ -106,47 +187,6 @@ struct EditView: View {
                 .liquidGlass(cornerRadius: 999)
                 .padding(12)
         }
-    }
-
-    // MARK: 胶片影调选择（横滑，点选即实时预览）
-
-    private var filmPicker: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("胶片影调", systemImage: "film")
-                .font(.subheadline.bold()).foregroundStyle(.white)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
-                    ForEach(FilmStock.all) { item in
-                        Button {
-                            stock = item
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        } label: {
-                            VStack(spacing: 5) {
-                                Circle()
-                                    .fill(LinearGradient(
-                                        colors: item.isMonochrome
-                                            ? [.white, .gray]
-                                            : [.orange, Color(red: 0.85, green: 0.25, blue: 0.15)],
-                                        startPoint: .topLeading, endPoint: .bottomTrailing))
-                                    .frame(width: 42, height: 42)
-                                    .overlay(Circle().strokeBorder(
-                                        stock.id == item.id ? Color.yellow : .white.opacity(0.3),
-                                        lineWidth: stock.id == item.id ? 2.5 : 1))
-                                Text(item.name)
-                                    .font(.caption2)
-                                    .foregroundStyle(stock.id == item.id ? .yellow : .white.opacity(0.65))
-                                    .lineLimit(1)
-                            }
-                            .frame(width: 74)
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-            Text(stock.note).font(.caption).foregroundStyle(.white.opacity(0.55))
-        }
-        .padding(16)
-        .liquidGlass(cornerRadius: 26)
     }
 
     // MARK: 质感+颗粒（与拍摄页同一原生形式）

@@ -76,6 +76,10 @@ final class FilmProcessor {
                 kCIInputBrightnessKey: 0])
         }
 
+        // 4.6) 「自定义」二维调色板（原生摄影风格）：
+        // 色调 = 冷暖 + 对比曲线偏移，颜色 = 饱和/色偏，调色板 = 整体强度
+        img = applyPalette(img, adj: adj)
+
         // 5) Halation：提取高光 → 大半径模糊 → 染红 → 滤色叠加
         let halationAmount = stock.halation * adj.halation * 2
         if halationAmount > 0.01 {
@@ -126,6 +130,11 @@ final class FilmProcessor {
                                        parameters: [kCIInputBackgroundImageKey: input])
                 .cropped(to: extent)
         }
+        // 9.4) 默认轻微柔和（Fu 要求：不要锐化）——参考早期 iPhone 照片的
+        // 自然质感：不过度锐利、边缘柔和。小半径高斯低比例混合，
+        // 预览/成片/Live 同一管线，所见即所得；颗粒在其后叠加保持自然。
+        img = applySoftening(img, extent: extent, alpha: 0.22, radiusRatio: 0.0012)
+
         // 9.5) 质感（原生摄影风格）：在影调强度混合之后独立叠加，
         // 与胶片影调/参数面板共存不冲突
         img = applyTexture(img, adj: adj, extent: extent)
@@ -156,6 +165,39 @@ final class FilmProcessor {
         return img.cropped(to: extent)
     }
 
+
+    // MARK: - 自定义二维调色板（色调/颜色/调色板强度）
+
+    private func applyPalette(_ img: CIImage, adj: FilmAdjustments) -> CIImage {
+        let k = min(max(adj.paletteIntensity, 0), 100) / 100
+        let tone = min(max(adj.paletteTone, -100), 100) / 100 * k   // -1...1
+        let color = min(max(adj.paletteColor, -100), 100) / 100 * k // -1...1
+        guard k > 0.001, abs(tone) > 0.001 || abs(color) > 0.001 else { return img }
+        var out = img
+        // 色调：冷暖（正=暖）+ 轻微洋红/绿偏移
+        if abs(tone) > 0.001 {
+            out = out.applyingFilter("CITemperatureAndTint", parameters: [
+                "inputNeutral": CIVector(x: 6500, y: 0),
+                "inputTargetNeutral": CIVector(x: 6500 - tone * 1100, y: tone * 7)])
+            // 色调曲线偏移：正=抬阴影压高光（柔和），负=压暗部提反差
+            out = out.applyingFilter("CIToneCurve", parameters: [
+                "inputPoint0": CIVector(x: 0, y: max(0, tone * 0.05)),
+                "inputPoint1": CIVector(x: 0.25, y: 0.25 + tone * 0.035),
+                "inputPoint2": CIVector(x: 0.5, y: 0.5 + tone * 0.02),
+                "inputPoint3": CIVector(x: 0.75, y: 0.75 - tone * 0.02),
+                "inputPoint4": CIVector(x: 1, y: 1 - max(0, tone * 0.03))])
+        }
+        // 颜色：饱和增减 + 色相轻移（正=偏暖红，负=偏青蓝）
+        if abs(color) > 0.001 {
+            out = out.applyingFilter("CIColorControls", parameters: [
+                kCIInputSaturationKey: max(0, 1 + color * 0.65),
+                kCIInputContrastKey: 1 + color * 0.04,
+                kCIInputBrightnessKey: 0])
+            out = out.applyingFilter("CIHueAdjust", parameters: [
+                kCIInputAngleKey: color * 0.12])
+        }
+        return out
+    }
 
     // MARK: - 质感（标准/柔肤/光晕/胶片）
 
@@ -191,12 +233,12 @@ final class FilmProcessor {
             return highlights.applyingFilter("CIScreenBlendMode",
                 parameters: [kCIInputBackgroundImageKey: img]).cropped(to: extent)
         case .film:
-            // 降锐 + 高反差边缘轻微 halation
+            // 进一步降锐（叠加在默认柔和之上）+ 高反差边缘轻微 halation
             let blurred = img.clampedToExtent()
                 .applyingFilter("CIGaussianBlur",
-                                parameters: [kCIInputRadiusKey: maxSide * 0.0018 * (0.4 + t)])
+                                parameters: [kCIInputRadiusKey: maxSide * 0.0026 * (0.4 + t)])
                 .cropped(to: extent)
-            var out = blend(blurred, over: img, alpha: t * 0.35, extent: extent)
+            var out = blend(blurred, over: img, alpha: t * 0.55, extent: extent)
             var glow = img.applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: 1.6, y: 0, z: 0, w: 0),
                 "inputGVector": CIVector(x: 0, y: 0.55, z: 0, w: 0),
@@ -213,6 +255,17 @@ final class FilmProcessor {
                 parameters: [kCIInputBackgroundImageKey: out]).cropped(to: extent)
             return out
         }
+    }
+
+    /// 柔和化：小半径高斯模糊低比例混合，压掉数码锐边（无任何锐化）
+    private func applySoftening(_ img: CIImage, extent: CGRect,
+                                alpha: CGFloat, radiusRatio: CGFloat) -> CIImage {
+        let maxSide = max(extent.width, extent.height)
+        let blurred = img.clampedToExtent()
+            .applyingFilter("CIGaussianBlur",
+                            parameters: [kCIInputRadiusKey: maxSide * radiusRatio])
+            .cropped(to: extent)
+        return blend(blurred, over: img, alpha: alpha, extent: extent)
     }
 
     private func blend(_ top: CIImage, over base: CIImage,

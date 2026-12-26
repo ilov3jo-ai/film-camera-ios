@@ -145,6 +145,364 @@ struct TextureControlsView: View {
     }
 }
 
+// MARK: - 风格缩略图条（原生相册「风格」式：实时缩略图、居中选中、圆点指示）
+
+/// 每个胶片/风格用当前照片（编辑页）或取景帧（拍摄页）实时生成小缩略图，
+/// 名称在上方、底部圆点指示，滑动居中选择，液态玻璃底。
+struct StyleThumbnailStrip: View {
+    @Binding var stock: FilmStock
+    var adj: FilmAdjustments
+    var cubeCache: [String: CubeLUT]
+    /// 缩略图底图（编辑页=当前照片，拍摄页=取景帧快照）；nil 时渐变占位
+    var baseImage: CIImage?
+    /// 底图刷新令牌（拍摄页每次打开抽屉 +1，重新生成缩略图）
+    var refreshToken: Int = 0
+    /// 「自定义」按钮回调（打开二维调色板）；nil 时不显示
+    var onCustomize: (() -> Void)? = nil
+
+    @State private var thumbnails: [String: UIImage] = [:]
+    @State private var scrolledID: String?
+
+    private var generationKey: String {
+        "\(refreshToken)-\(Int(adj.paletteTone))-\(Int(adj.paletteColor))-\(Int(adj.paletteIntensity))"
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            // 名称在上方（原生式）
+            VStack(spacing: 2) {
+                Text(stock.name)
+                    .font(.headline).foregroundStyle(.white)
+                Text(stock.note)
+                    .font(.caption2).foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(1)
+            }
+
+            GeometryReader { geo in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 10) {
+                        ForEach(FilmStock.all) { item in
+                            thumbnail(for: item)
+                                .id(item.id)
+                        }
+                    }
+                    .scrollTargetLayout()
+                    .padding(.vertical, 6)
+                }
+                .scrollTargetBehavior(.viewAligned)
+                .scrollPosition(id: $scrolledID, anchor: .center)
+                .contentMargins(.horizontal, max(0, (geo.size.width - 64) / 2),
+                                for: .scrollContent)
+            }
+            .frame(height: 84)
+
+            // 底部圆点指示
+            HStack(spacing: 6) {
+                ForEach(FilmStock.all) { item in
+                    Circle()
+                        .fill(stock.id == item.id ? Color.white : Color.white.opacity(0.3))
+                        .frame(width: stock.id == item.id ? 7 : 5,
+                               height: stock.id == item.id ? 7 : 5)
+                }
+            }
+
+            if let onCustomize {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onCustomize()
+                } label: {
+                    Text("自定义")
+                        .font(.subheadline.bold()).foregroundStyle(.white)
+                        .padding(.horizontal, 22).padding(.vertical, 8)
+                        .background(Color.white.opacity(0.22), in: Capsule())
+                }
+            }
+        }
+        .onAppear { scrolledID = stock.id }
+        .onChange(of: scrolledID) { _, newID in
+            // 滑动居中即选中（原生手感）
+            guard let newID, newID != stock.id,
+                  let item = FilmStock.all.first(where: { $0.id == newID }) else { return }
+            stock = item
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+        .onChange(of: stock.id) { _, newID in
+            if scrolledID != newID {
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                    scrolledID = newID
+                }
+            }
+        }
+        .task(id: generationKey) { await generateThumbnails() }
+    }
+
+    private func thumbnail(for item: FilmStock) -> some View {
+        let selected = stock.id == item.id
+        return Button {
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                scrolledID = item.id
+            }
+            stock = item
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        } label: {
+            Group {
+                if let image = thumbnails[item.id] {
+                    Image(uiImage: image)
+                        .resizable().scaledToFill()
+                } else {
+                    LinearGradient(
+                        colors: item.isMonochrome
+                            ? [.white, .gray]
+                            : [.orange, Color(red: 0.85, green: 0.25, blue: 0.15)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing)
+                }
+            }
+            .frame(width: 64, height: 64)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(selected ? Color.yellow : .white.opacity(0.25),
+                                  lineWidth: selected ? 2.5 : 1))
+            .scaleEffect(selected ? 1.08 : 0.94)
+            .opacity(selected ? 1 : 0.75)
+            .shadow(color: .black.opacity(0.4), radius: 5, y: 3)
+        }
+        .accessibilityLabel(item.name)
+    }
+
+    /// 后台用底图逐个胶片渲染缩略图（降采样、去颗粒/暗角，干净可辨）
+    private func generateThumbnails() async {
+        guard let baseImage else { return }
+        let token = refreshToken
+        let currentAdj = adj
+        let cache = cubeCache
+        let rendered: [String: UIImage] = await Task.detached(priority: .userInitiated) {
+            var image = baseImage
+            let extent = image.extent
+            guard extent.width > 0, extent.height > 0,
+                  extent.width.isFinite, extent.height.isFinite else { return [:] }
+            // 中心裁方 + 降采样到 192px，生成快、不卡 UI
+            let side = min(extent.width, extent.height)
+            image = image.cropped(to: CGRect(
+                x: extent.midX - side / 2, y: extent.midY - side / 2,
+                width: side, height: side))
+            if side > 192 {
+                let scale = 192 / side
+                image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            }
+            var thumbAdj = currentAdj
+            thumbAdj.grainEnabled = false
+            thumbAdj.vignette = 0
+            thumbAdj.lightLeak = 0
+            thumbAdj.strength = 1
+            thumbAdj.texture = .standard
+            thumbAdj.dateStamp = false
+            var result: [String: UIImage] = [:]
+            for item in FilmStock.all {
+                let lut = item.cubeName.flatMap { cache[$0] }
+                let processed = FilmProcessor.shared.process(
+                    image, stock: item, adj: thumbAdj, cubeLUT: lut, seed: 7)
+                if let cg = FilmProcessor.shared.context.createCGImage(
+                    processed, from: processed.extent) {
+                    result[item.id] = UIImage(cgImage: cg)
+                }
+            }
+            return result
+        }.value
+        // 底图已刷新则丢弃旧结果，避免串图
+        guard token == refreshToken, !rendered.isEmpty else { return }
+        thumbnails = rendered
+    }
+}
+
+// MARK: - 「自定义」二维调色板（原生摄影风格）
+
+/// 方形点阵渐变板拖动圆点调色调（纵轴）/颜色（横轴），
+/// 顶部胶囊显示 色调/颜色/调色板 数值，底部 - 刻度 + 调强度。
+struct PalettePadView: View {
+    @Binding var adj: FilmAdjustments
+
+    var body: some View {
+        VStack(spacing: 16) {
+            // 顶部数值胶囊
+            HStack(spacing: 18) {
+                valueLabel("色调", adj.paletteTone)
+                valueLabel("颜色", adj.paletteColor)
+                valueLabel("调色板", adj.paletteIntensity)
+                Button {
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                        adj.paletteTone = 0
+                        adj.paletteColor = 0
+                        adj.paletteIntensity = 100
+                    }
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                        .foregroundStyle(.white.opacity(0.7))
+                }
+                .accessibilityLabel("重置调色板")
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 20).padding(.vertical, 10)
+            .liquidGlass(cornerRadius: 999)
+
+            pad
+
+            // 底部 - 刻度 + 调强度（黄色刻度，原生式）
+            HStack(spacing: 14) {
+                Button {
+                    adj.paletteIntensity = max(0, adj.paletteIntensity - 5)
+                } label: {
+                    Image(systemName: "minus").font(.headline).foregroundStyle(.white)
+                }
+                GeometryReader { geo in
+                    HStack(spacing: 0) {
+                        ForEach(0..<21, id: \.self) { i in
+                            Capsule()
+                                .fill(Double(i) * 5 <= adj.paletteIntensity
+                                      ? Color.yellow : Color.white.opacity(0.3))
+                                .frame(width: 2.5, height: i % 5 == 0 ? 16 : 11)
+                            if i < 20 { Spacer() }
+                        }
+                    }
+                    .frame(height: 24)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                        let ratio = min(max(value.location.x / max(geo.size.width, 1), 0), 1)
+                        adj.paletteIntensity = (ratio * 100).rounded()
+                    })
+                }
+                .frame(height: 24)
+                Button {
+                    adj.paletteIntensity = min(100, adj.paletteIntensity + 5)
+                } label: {
+                    Image(systemName: "plus").font(.headline).foregroundStyle(.white)
+                }
+            }
+            .padding(.horizontal, 8)
+        }
+    }
+
+    private func valueLabel(_ title: String, _ value: Double) -> some View {
+        HStack(spacing: 5) {
+            Text(title).foregroundStyle(.white.opacity(0.65))
+            Text("\(Int(value.rounded()))")
+                .fontWeight(.bold).monospacedDigit().foregroundStyle(.white)
+        }
+    }
+
+    /// 方形点阵渐变板：左上浅灰、右上暖橙、底部压黑（参考原生截图）
+    private var pad: some View {
+        GeometryReader { geo in
+            let size = min(geo.size.width, 280)
+            ZStack {
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                    .fill(LinearGradient(
+                        colors: [Color(white: 0.78),
+                                 Color(red: 0.98, green: 0.55, blue: 0.12)],
+                        startPoint: .leading, endPoint: .trailing))
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                    .fill(LinearGradient(
+                        colors: [.white.opacity(0.25), .clear, .black.opacity(0.88)],
+                        startPoint: .top, endPoint: .bottom))
+                // 点阵
+                Canvas { context, canvasSize in
+                    let inset: CGFloat = 26
+                    let step = (canvasSize.width - inset * 2) / 10
+                    for row in 0...10 {
+                        for col in 0...10 {
+                            let center = CGPoint(x: inset + CGFloat(col) * step,
+                                                 y: inset + CGFloat(row) * step)
+                            let rect = CGRect(x: center.x - 2, y: center.y - 2,
+                                              width: 4, height: 4)
+                            context.fill(Path(ellipseIn: rect),
+                                         with: .color(.white.opacity(0.75)))
+                        }
+                    }
+                }
+                // 拖动圆点：横轴=颜色，纵轴=色调（上正下负）
+                Circle()
+                    .fill(.white)
+                    .frame(width: 26, height: 26)
+                    .shadow(color: .black.opacity(0.45), radius: 6, y: 3)
+                    .position(x: (adj.paletteColor + 100) / 200 * size,
+                              y: (100 - adj.paletteTone) / 200 * size)
+            }
+            .frame(width: size, height: size)
+            .overlay(
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                    .strokeBorder(.white.opacity(0.35), lineWidth: 1))
+            .shadow(color: .black.opacity(0.45), radius: 16, y: 8)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                // 位置换算回板内坐标（板居中）
+                let originX = (geo.size.width - size) / 2
+                let x = min(max(value.location.x - originX, 0), size)
+                let y = min(max(value.location.y, 0), size)
+                adj.paletteColor = (x / size * 200 - 100).rounded()
+                adj.paletteTone = (100 - y / size * 200).rounded()
+            })
+        }
+        .frame(height: 280)
+    }
+}
+
+// MARK: - 底部玻璃图标栏（原生相册编辑式：风格/质感/调整）
+
+enum EditPanelTab: String, CaseIterable, Identifiable {
+    case style, texture, adjust
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .style: return "风格"
+        case .texture: return "质感"
+        case .adjust: return "调整"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .style: return "square.grid.3x3.fill"
+        case .texture: return "camera.aperture"
+        case .adjust: return "slider.horizontal.3"
+        }
+    }
+}
+
+/// 液态玻璃胶囊底栏，选中项上方黄色小三角 + 高亮（参考原生截图）
+struct NativeEditTabBar: View {
+    @Binding var selection: EditPanelTab
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(EditPanelTab.allCases) { tab in
+                Button {
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
+                        selection = tab
+                    }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: "arrowtriangle.down.fill")
+                            .font(.system(size: 7))
+                            .foregroundStyle(.yellow)
+                            .opacity(selection == tab ? 1 : 0)
+                        Image(systemName: tab.icon)
+                            .font(.system(size: 21, weight: .medium))
+                        Text(tab.label).font(.caption2)
+                    }
+                    .foregroundStyle(selection == tab ? .white : .white.opacity(0.55))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                }
+                .accessibilityLabel(tab.label)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 4)
+        .liquidGlass(cornerRadius: 999)
+    }
+}
+
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
     @State private var stock: FilmStock = FilmStock.all[0]
@@ -159,6 +517,10 @@ struct ContentView: View {
     @State private var showFilmDrawer = false
     /// 质感+颗粒面板（原生 Camera Controls 入口呼出）
     @State private var showTexturePanel = false
+    /// 风格抽屉：取景帧快照（生成缩略图）与自定义调色板开关
+    @State private var drawerSnapshot: CIImage?
+    @State private var drawerSnapshotToken = 0
+    @State private var drawerShowsPalette = false
     /// 拍后/导入后进入编辑页
     @State private var editingCapture: CapturedPhoto?
 
@@ -336,9 +698,7 @@ struct ContentView: View {
             .simultaneousGesture(DragGesture(minimumDistance: 40)
                 .onEnded { value in
                     if value.translation.height < -60 && !showFilmDrawer {
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                            showFilmDrawer = true
-                        }
+                        openFilmDrawer()
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     }
                 })
@@ -401,90 +761,110 @@ struct ContentView: View {
         }
     }
 
-    // MARK: 胶片选择（隐藏式玻璃抽屉：默认收起，按钮/上滑呼出，选完自动收起）
+    // MARK: 风格选择（原生式：取消/完成、缩略图条、自定义调色板、底部图标栏）
+
+    private func openFilmDrawer() {
+        // 打开时抓一帧取景画面生成各风格实时缩略图
+        drawerSnapshot = camera.snapshotFrame()
+        drawerSnapshotToken += 1
+        drawerShowsPalette = false
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+            showTexturePanel = false
+            showFilmDrawer = true
+        }
+    }
+
+    private func closeFilmDrawer() {
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+            showFilmDrawer = false
+        }
+    }
 
     private var filmDrawer: some View {
         VStack {
             Spacer()
             VStack(spacing: 14) {
                 Capsule().fill(.white.opacity(0.35)).frame(width: 44, height: 5)
+
+                // 顶栏：取消（玻璃胶囊）/ 风格 / 完成（黄色胶囊）
                 HStack {
-                    Label("胶片影调", systemImage: "film")
-                        .font(.headline).foregroundStyle(.white)
-                    Spacer()
                     Button {
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                            showFilmDrawer = false
+                        if drawerShowsPalette {
+                            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                drawerShowsPalette = false
+                            }
+                        } else {
+                            closeFilmDrawer()
                         }
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.title3).foregroundStyle(.white.opacity(0.55))
+                        Text("取消").font(.subheadline.bold()).foregroundStyle(.white)
+                            .padding(.horizontal, 18).padding(.vertical, 8)
+                            .liquidGlass(cornerRadius: 999)
+                    }
+                    Spacer()
+                    Text(drawerShowsPalette ? "自定义" : "风格")
+                        .font(.headline).foregroundStyle(.white.opacity(0.85))
+                    Spacer()
+                    Button {
+                        closeFilmDrawer()
+                        showToast("\(stock.name) · \(stock.note)")
+                    } label: {
+                        Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
+                            .padding(.horizontal, 18).padding(.vertical, 8)
+                            .background(Color.yellow, in: Capsule())
                     }
                 }
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 14) {
-                        ForEach(FilmStock.all) { item in
-                            Button {
-                                stock = item
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                showToast("\(item.name) · \(item.note)")
-                                // 选完自动收起，露出取景实时影调预览
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                                        showFilmDrawer = false
-                                    }
-                                }
-                            } label: {
-                                VStack(spacing: 5) {
-                                    Circle()
-                                        .fill(LinearGradient(
-                                            colors: item.isMonochrome
-                                                ? [.white, .gray]
-                                                : [.orange, Color(red: 0.85, green: 0.25, blue: 0.15)],
-                                            startPoint: .topLeading, endPoint: .bottomTrailing))
-                                        .frame(width: 46, height: 46)
-                                        .overlay(Circle().strokeBorder(
-                                            stock.id == item.id ? Color.yellow : .white.opacity(0.3),
-                                            lineWidth: stock.id == item.id ? 2.5 : 1))
-                                        .shadow(color: .black.opacity(0.4), radius: 5, y: 3)
-                                    Text(item.name)
-                                        .font(.caption2)
-                                        .foregroundStyle(stock.id == item.id ? .yellow : .white.opacity(0.65))
-                                        .lineLimit(1)
-                                }
-                                .frame(width: 78)
+
+                if drawerShowsPalette {
+                    // 自定义二维调色板，取景实时预览
+                    PalettePadView(adj: $adj)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                } else {
+                    StyleThumbnailStrip(
+                        stock: $stock, adj: adj, cubeCache: cubeCache,
+                        baseImage: drawerSnapshot, refreshToken: drawerSnapshotToken,
+                        onCustomize: {
+                            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                drawerShowsPalette = true
                             }
-                        }
+                        })
+                    // 影调强度：拖动时取景预览实时变化
+                    HStack(spacing: 12) {
+                        Text("影调强度").font(.subheadline).foregroundStyle(.white)
+                            .frame(width: 76, alignment: .leading)
+                        Slider(value: $adj.strength, in: 0...1).tint(.orange)
+                        Text("\(Int((adj.strength * 100).rounded()))")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.75))
+                            .frame(width: 36, alignment: .trailing)
                     }
-                    .padding(.vertical, 2)
                 }
-                // 影调强度：拖动时取景预览实时变化
-                HStack(spacing: 12) {
-                    Text("影调强度").font(.subheadline).foregroundStyle(.white)
-                        .frame(width: 76, alignment: .leading)
-                    Slider(value: $adj.strength, in: 0...1).tint(.orange)
-                    Text("\(Int((adj.strength * 100).rounded()))")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.75))
-                        .frame(width: 36, alignment: .trailing)
-                }
+
+                // 底部玻璃图标栏：风格/质感/调整
+                NativeEditTabBar(selection: Binding(
+                    get: { .style },
+                    set: { tab in
+                        switch tab {
+                        case .style: break
+                        case .texture:
+                            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                showFilmDrawer = false
+                                showTexturePanel = true
+                            }
+                        case .adjust:
+                            closeFilmDrawer()
+                            showAdjust = true
+                        }
+                    }))
             }
-            .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 22)
+            .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 18)
             .liquidGlass(cornerRadius: 34)
             .padding(.horizontal, 10).padding(.bottom, 8)
             .gesture(DragGesture(minimumDistance: 30).onEnded { value in
-                if value.translation.height > 50 {
-                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                        showFilmDrawer = false
-                    }
-                }
+                if value.translation.height > 60 { closeFilmDrawer() }
             })
         }
         .background(Color.black.opacity(0.25).ignoresSafeArea()
-            .onTapGesture {
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                    showFilmDrawer = false
-                }
-            })
+            .onTapGesture { closeFilmDrawer() })
     }
 
 
@@ -498,12 +878,9 @@ struct ContentView: View {
                 // 顶部页签：影调 / 质感（质感选中）
                 HStack(spacing: 6) {
                     Button {
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                            showTexturePanel = false
-                            showFilmDrawer = true
-                        }
+                        openFilmDrawer()
                     } label: {
-                        Text("影调").font(.subheadline.bold())
+                        Text("风格").font(.subheadline.bold())
                             .foregroundStyle(.white.opacity(0.65))
                             .padding(.horizontal, 18).padding(.vertical, 7)
                     }
@@ -627,9 +1004,7 @@ struct ContentView: View {
                 .opacity(camera.rawSupported ? 1 : 0.35)
                 // 胶片抽屉呼出按钮
                 Button {
-                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                        showFilmDrawer = true
-                    }
+                    openFilmDrawer()
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 } label: {
                     Label(stock.name, systemImage: "film")
@@ -689,6 +1064,10 @@ struct ContentView: View {
                               format: { String(format: "%.2f", $0) })
                     sliderRow("饱和", value: $adj.saturation, range: 0...2,
                               format: { String(format: "%.2f", $0) })
+                }
+                Section("自定义调色板") {
+                    PalettePadView(adj: $adj)
+                        .listRowBackground(Color.clear)
                 }
                 Section("质感与颗粒") {
                     TextureControlsView(adj: $adj)

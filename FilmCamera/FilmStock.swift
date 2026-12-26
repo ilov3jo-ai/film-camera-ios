@@ -138,4 +138,8 @@ struct FilmAdjustments: Equatable {
     var texture: TextureStyle = .standard  // 质感四档（原生摄影风格）
     var textureIntensity: Double = 0.5     // 质感强度 0...1（刻度滑杆）
     var grainEnabled: Bool = true          // 颗粒独立开关（强度用 grain 数值）
+    // 「自定义」二维调色板（原生摄影风格）：方形点阵板拖动圆点
+    var paletteTone: Double = 0            // 色调 -100...100（纵轴：冷暖/曲线偏移）
+    var paletteColor: Double = 0           // 颜色 -100...100（横轴：饱和/色偏）
+    var paletteIntensity: Double = 100     // 调色板强度 0...100（底部刻度）
 }
