@@ -3,11 +3,11 @@ import CoreImage
 import UIKit
 
 /// 拍后编辑页：RAW/JPEG/APP 相册选图统一入口，保存回 APP 内相册。
-/// 布局固定：顶栏贴安全区顶部（标准 44pt 导航栏高度，左取消、
+/// 布局固定：顶栏在安全区顶部下移 18pt 避开刘海（52pt 高，左取消、
 /// 右保存黄色胶囊），图片区紧贴其下占满到面板上方，下半为固定
 /// 高度面板、内容在面板内滚动，面板不会拉大盖图；顶栏固定不跳动。
 /// 可重新选择相机/风格（阵容来自 FilmStock.all，不硬编码），调节
-/// 颗粒（大小随强度联动）、曝光、对比、饱和、halation、暗角、
+/// 曝光、对比、饱和、halation、暗角、
 /// 漏光，实时预览后保存到 APP 相册。（水印/日期、原片/锐化不在
 /// 调整页出现，adj 字段与拍摄侧绘制逻辑原样保留。）
 struct EditView: View {
@@ -115,8 +115,10 @@ struct EditView: View {
                             // 面板/调色盘/滚动都不参与布局、永不移动，
                             // zIndex 保证不被面板遮挡
                             topBar
-                                .frame(height: 44)
+                                .frame(height: 52)
                                 .padding(.horizontal, 12)
+                                // 下移避开刘海边缘，热区够大好点
+                                .padding(.top, 18)
                         }
                         .zIndex(10)
                     panel(height: panelHeight)
@@ -141,7 +143,7 @@ struct EditView: View {
 
     // MARK: 顶栏（取消玻璃胶囊 / 面板名 / 完成黄色胶囊，原生式）
 
-    /// 取消/保存固定位置：左右按钮固定 68×36 胶囊贴边、44pt 栏高内居中，标题居中叠放
+    /// 取消/保存固定位置：左右按钮固定 76×44 胶囊贴边、52pt 栏高内居中，标题居中叠放
     /// （标题文字变化不推挤按钮），保存中转圈与「保存」同尺寸不跳动；
     /// 顶栏不参与面板切换动画，位置恒定、不被遮挡。
     private var topBar: some View {
@@ -162,7 +164,8 @@ struct EditView: View {
                 } label: {
                     Text("取消").font(.footnote.bold()).foregroundStyle(.white)
                         .lineLimit(1)
-                        .frame(width: 68, height: 36)
+                        .frame(width: 76, height: 44)
+                        .contentShape(Capsule())
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
                 .disabled(isSaving)
@@ -176,13 +179,14 @@ struct EditView: View {
                                 .lineLimit(1)
                         }
                     }
-                    .frame(width: 68, height: 36)
+                    .frame(width: 76, height: 44)
+                    .contentShape(Capsule())
                     .background(Color.sunset, in: Capsule())
                 }
                 .disabled(isSaving)
             }
         }
-        .frame(height: 44)
+        .frame(height: 52)
         .animation(nil, value: showsPalette)
         .animation(nil, value: panelTab)
         .animation(nil, value: isSaving)
@@ -304,7 +308,7 @@ struct EditView: View {
             RoundedRectangle(cornerRadius: 26, style: .continuous)
                 .strokeBorder(.white.opacity(0.18), lineWidth: 1))
         .overlay(alignment: .bottomLeading) {
-            Text(adj.originalMode ? "原片 · 无模拟" : "\(stock.cameraName) \(stock.name) · \(adj.texture.label)质感\(adj.grainEnabled && adj.texture != .grain ? " · 颗粒" : "")")
+            Text(adj.originalMode ? "原片 · 无模拟" : "\(stock.cameraName) \(stock.name) · \(adj.texture.label)质感")
                 .font(.caption2.bold()).foregroundStyle(.white)
                 .lineLimit(1).minimumScaleFactor(0.7)
                 .padding(.horizontal, 10).padding(.vertical, 5)
@@ -319,7 +323,7 @@ struct EditView: View {
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .liquidGlass(cornerRadius: 999)
                     // 提示语在固定顶栏下方，不遮挡取消/保存
-                .padding(.horizontal, 16).padding(.top, 52)
+                .padding(.horizontal, 16).padding(.top, 78)
             }
         }
     }
@@ -338,26 +342,12 @@ struct EditView: View {
 
     // MARK: 参数面板（数值实时显示，紧凑行高；玻璃底由面板容器提供）
     //
-    // 精简后只保留：曝光/对比/饱和/光圈、颗粒（一根滑杆）、
+    // 精简后只保留：曝光/对比/饱和/光圈、
     // Halation/暗角/漏光、重置。水印/时间（日期戳）、原片、
     // 无锐化相关行已按 Fu 1.01 反馈从调整页去掉——只删这里的
     // 入口行，adj 对应字段与拍摄侧水印绘制逻辑原样保留，
     // 拍摄时已选的水印/原片状态进编辑页仍按 adj 生效。
     // 模拟强度只在风格页调，不在此重复。
-
-    /// 颗粒合并为一根滑杆：0 = 关颗粒，>0 开颗粒；
-    /// 大小随强度联动写回（grainSize = 0.3 + 0.5 * grain），
-    /// 质感页颗粒档改强度时由 body 的 onChange 同步同一公式。
-    private var grainBinding: Binding<Double> {
-        Binding(
-            get: { adj.grainEnabled ? min(max(adj.grain, 0), 1) : 0 },
-            set: { newValue in
-                let v = min(max(newValue, 0), 1)
-                adj.grain = v
-                adj.grainSize = 0.3 + 0.5 * v
-                adj.grainEnabled = v > 0.01
-            })
-    }
 
     private var parameterPanel: some View {
         VStack(spacing: 2) {
@@ -370,7 +360,6 @@ struct EditView: View {
             paramRow("光圈", value: $adj.aperture, range: 1.4...16,
                      format: { String(format: "ƒ/%.1f", $0) })
             Divider().overlay(.white.opacity(0.15)).padding(.vertical, 3)
-            paramRow("颗粒", value: grainBinding, range: 0...1, format: percent)
             paramRow("Halation", value: $adj.halation, range: 0...1, format: percent)
             paramRow("暗角", value: $adj.vignette, range: 0...1, format: percent)
             paramRow("漏光", value: $adj.lightLeak, range: 0...1, format: percent)

@@ -37,7 +37,7 @@ struct SharpeningToggle: View {
             .foregroundStyle(isOn ? Color.sunset : Color.gray)
         }
         .tint(Color.sunset)
-        .accessibilityLabel(isOn ? "锐化开，原生亮堂" : "无锐化，油润自然")
+        .accessibilityLabel(isOn ? "锐化开，原生" : "无锐化，油润自然")
     }
 }
 
@@ -655,6 +655,37 @@ final class StyleThumbnailCache {
     }
 }
 
+/// 收藏风格的唯一状态源：风格条/相机条/三级色彩配置共用同一实例，
+/// 星标一改三处立即刷新排序（此前两处各持一份 @AppStorage 同 key，
+/// 跨视图不保证刷新，相机条看不到置顶）。持久化仍用同一 UserDefaults
+/// key「favoriteStockIDs」（逗号分隔 stock id），旧数据无缝延续。
+final class FavoriteStocksStore: ObservableObject {
+    static let shared = FavoriteStocksStore()
+    @Published private(set) var ids: Set<String>
+
+    private init() {
+        let raw = UserDefaults.standard.string(forKey: "favoriteStockIDs") ?? ""
+        ids = Set(raw.split(separator: ",").map(String.init))
+    }
+
+    func contains(_ id: String) -> Bool { ids.contains(id) }
+
+    /// 切换收藏并落盘；返回切换后是否已收藏
+    @discardableResult
+    func toggle(_ id: String) -> Bool {
+        if ids.contains(id) { ids.remove(id) } else { ids.insert(id) }
+        UserDefaults.standard.set(ids.sorted().joined(separator: ","),
+                                  forKey: "favoriteStockIDs")
+        return ids.contains(id)
+    }
+
+    /// 收藏置顶、其余保持原顺序（稳定分区，不用 sorted 比较器）
+    func ordered(_ stocks: [FilmStock]) -> [FilmStock] {
+        stocks.filter { ids.contains($0.id) }
+            + stocks.filter { !ids.contains($0.id) }
+    }
+}
+
 // MARK: - 风格缩略图条（原生相册「风格」式：实时缩略图、居中选中、圆点指示）
 
 /// 每个胶片/风格用当前照片（编辑页）或取景帧（拍摄页）实时生成小缩略图，
@@ -674,28 +705,32 @@ struct StyleThumbnailStrip: View {
     var precache: Bool = false
 
     @State private var thumbnails: [String: UIImage] = [:]
-    /// 收藏的 stock id（逗号分隔持久化，与 ContentView 相机条共用同一 key）
-    @AppStorage("favoriteStockIDs") private var favoriteIDsRaw = ""
-
-    private var favoriteIDs: Set<String> {
-        Set(favoriteIDsRaw.split(separator: ",").map(String.init))
-    }
+    /// 收藏状态源（与相机条/三级菜单共用同一实例，改动即时全界面刷新）
+    @ObservedObject private var favorites = FavoriteStocksStore.shared
 
     /// 收藏置顶，其余保持原顺序
     private var orderedStocks: [FilmStock] {
-        let favorites = favoriteIDs
-        return FilmStock.all.filter { favorites.contains($0.id) }
-            + FilmStock.all.filter { !favorites.contains($0.id) }
+        favorites.ordered(FilmStock.all)
     }
 
-    private func toggleFavorite(_ item: FilmStock) {
-        var favorites = favoriteIDs
-        if favorites.contains(item.id) { favorites.remove(item.id) }
-        else { favorites.insert(item.id) }
+    private func toggleFavorite(_ item: FilmStock, proxy: ScrollViewProxy) {
+        var nowFavorite = false
         withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
-            favoriteIDsRaw = favorites.sorted().joined(separator: ",")
+            nowFavorite = favorites.toggle(item.id)
         }
         Haptics.impact(.medium)
+        // 收藏后滚到最前让用户亲眼看到置顶（此前只重排不滚动，
+        // 视口停在原处，置顶发生在看不见的地方，像没生效）；
+        // 取消收藏则滚回该风格本身，避免它跳走后找不到。
+        DispatchQueue.main.async {
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                if nowFavorite, let first = orderedStocks.first {
+                    proxy.scrollTo(first.id, anchor: .leading)
+                } else {
+                    proxy.scrollTo(item.id, anchor: .center)
+                }
+            }
+        }
     }
 
     private var generationKey: String {
@@ -761,7 +796,7 @@ struct StyleThumbnailStrip: View {
 
     private func thumbnail(for item: FilmStock, proxy: ScrollViewProxy) -> some View {
         let selected = stock.id == item.id
-        let isFavorite = favoriteIDs.contains(item.id)
+        let isFavorite = favorites.contains(item.id)
         return ZStack(alignment: .topLeading) {
             Button {
                 // 点选即生效：直接写 stock，取景预览下一帧就换影调；
@@ -810,21 +845,22 @@ struct StyleThumbnailStrip: View {
             .accessibilityLabel(item.name)
             .accessibilityValue(selected ? "已选" : "")
             .onLongPressGesture(minimumDuration: 0.45) {
-                toggleFavorite(item)
+                toggleFavorite(item, proxy: proxy)
             }
 
-            // 星标：点按切换收藏（收藏置顶），实心落日橙=已收藏
+            // 星标：点按切换收藏（收藏置顶），实心落日橙=已收藏。
+            // 热区放大到 32pt（原 24pt 太小易点空/误触缩略图选中）
             Button {
-                toggleFavorite(item)
+                toggleFavorite(item, proxy: proxy)
             } label: {
                 Image(systemName: isFavorite ? "star.fill" : "star")
-                    .font(.system(size: 12, weight: .bold))
+                    .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(isFavorite ? Color.sunset : .white.opacity(0.55))
-                    .frame(width: 24, height: 24)
+                    .frame(width: 32, height: 32)
                     .background(.black.opacity(0.35), in: Circle())
                     .contentShape(Circle())
             }
-            .offset(x: -4, y: -4)
+            .offset(x: -6, y: -6)
             .accessibilityLabel(isFavorite ? "取消收藏 \(item.name)" : "收藏 \(item.name)")
         }
     }
@@ -865,15 +901,16 @@ struct StyleThumbnailStrip: View {
 
 // MARK: - 「自定义」二维调色板（原生摄影风格）
 
-/// 横向点阵渐变板拖动圆点调色调（纵轴）/颜色（横轴），
+/// 正方形点阵渐变板拖动圆点调色调（纵轴）/颜色（横轴），
 /// 顶部胶囊显示 色调/颜色/调色板 数值，底部 - 刻度 + 调强度。
-/// 整体紧凑（面板内约 155-170pt）：板面占满宽度，拖动映射到整个板面。
+/// 板面等比例缩小为正方形居中（不再横向拉长），拖动映射到整个板面。
 struct PalettePadView: View {
     @Binding var adj: FilmAdjustments
     /// 编辑页紧凑模式：与风格/质感/调整面板统一高度内
     var compact: Bool = false
 
-    private var padHeight: CGFloat { compact ? 92 : 104 }
+    /// 正方形板边长：等比例缩小，编辑页更紧凑
+    private var padSide: CGFloat { compact ? 104 : 118 }
 
     var body: some View {
         VStack(spacing: compact ? 6 : 8) {
@@ -955,12 +992,13 @@ struct PalettePadView: View {
         }
     }
 
-    /// 横向点阵渐变板：左浅灰、右暖橙、底部压黑（参考原生截图）。
-    /// 板面占满可用宽度，圆点小巧，拖动位置映射到整个板面（边缘即极值）。
+    /// 正方形点阵渐变板：左浅灰、右暖橙、底部压黑（参考原生截图）。
+    /// 板面正方形居中，圆点小巧，拖动位置映射到整个板面（边缘即极值）。
     private var pad: some View {
         GeometryReader { geo in
-            let width = max(geo.size.width, 1)
-            let height = padHeight
+            let side = min(padSide, max(min(geo.size.width, geo.size.height), 1))
+            let width = side
+            let height = side
             ZStack {
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .fill(LinearGradient(
@@ -971,11 +1009,11 @@ struct PalettePadView: View {
                     .fill(LinearGradient(
                         colors: [.white.opacity(0.25), .clear, .black.opacity(0.88)],
                         startPoint: .top, endPoint: .bottom))
-                // 点阵（横向铺满）
+                // 点阵（正方形铺满）
                 Canvas { context, canvasSize in
                     let insetX: CGFloat = 16
                     let insetY: CGFloat = 14
-                    let cols = 16, rows = 5
+                    let cols = 9, rows = 9
                     let stepX = (canvasSize.width - insetX * 2) / CGFloat(cols)
                     let stepY = (canvasSize.height - insetY * 2) / CGFloat(rows)
                     for row in 0...rows {
@@ -1009,8 +1047,9 @@ struct PalettePadView: View {
                 adj.paletteColor = (x / width * 200 - 100).rounded()
                 adj.paletteTone = (100 - y / height * 200).rounded()
             })
+            .position(x: geo.size.width / 2, y: geo.size.height / 2)
         }
-        .frame(height: padHeight)
+        .frame(height: padSide)
     }
 }
 
@@ -1169,7 +1208,8 @@ struct ContentView: View {
     @AppStorage("setStab") private var preferStab = 2
     @AppStorage("setHDR") private var preferHDR = true   // HDR 默认开（Fu 定版）
     @AppStorage("hdrDefaultOn101") private var hdrDefaultOn101 = false
-    @AppStorage("setMarkStyle") private var preferMarkStyle = 2   // 默认日期戳
+    @AppStorage("setMarkStyle") private var preferMarkStyle = 0   // 水印/时间戳默认关闭
+    @AppStorage("markDefaultOff103") private var markDefaultOff103 = false
     @AppStorage("setMarkPosition") private var preferMarkPosition = 0
     @AppStorage("setMarkText") private var preferMarkText = ""
     @AppStorage("setSound") private var shutterSound = true
@@ -1203,8 +1243,8 @@ struct ContentView: View {
     /// 倒计时剩余秒数（nil=未在倒计时）
     @State private var countdownRemaining: Int?
     @State private var countdownTask: Task<Void, Never>?
-    /// 收藏的 stock id（与风格条共用同一 key，相机条收藏置顶）
-    @AppStorage("favoriteStockIDs") private var favoriteIDsRaw = ""
+    /// 收藏状态源（与风格条共用同一实例，星标一改相机条立即置顶刷新）
+    @ObservedObject private var favorites = FavoriteStocksStore.shared
 
     /// 预览参数：锐化只作用成片，取景预览永不带锐化
     private var previewAdj: FilmAdjustments {
@@ -1239,11 +1279,7 @@ struct ContentView: View {
             .onAppear { handleAppear() }
             .onChange(of: stock.id) { _, _ in
                 adj.strength = stock.defaultStrength
-                if stock.id.hasPrefix("iphone5s") {
-                    adj.grainEnabled = true
-                    if adj.grain < 0.2 { adj.grain = 0.35 }
-                    adj.grainSize = 0.3 + 0.5 * adj.grain
-                }
+                // 颗粒只认质感「颗粒」按钮：切风格不自动开颗粒
                 showToast("\(stock.cameraName) · \(stock.name)")
             }
             .task(id: showHistogram) { await histogramLoop() }
@@ -1309,7 +1345,7 @@ struct ContentView: View {
             AlbumView(cubeCache: cubeCache, stock: stock, adj: adj)
         }
         .sheet(isPresented: $showSettings) {
-            SettingsView(onRewatchGuide: {
+            SettingsView(adj: $adj, onRewatchGuide: {
                 showSettings = false
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                     guidePage = 0
@@ -1557,9 +1593,15 @@ struct ContentView: View {
     /// 保留设置开：恢复上次格式/像素/Live/防抖/HDR/镜像/声音/水印日期；
     /// 关：每次启动回到默认（原生「保留设置」行为）
     private func applyPersistedSettings() {
+        // 1.0.3：水印/时间戳改默认关闭，老用户存的日期戳一次性清掉，
+        // 之后在设置里自己开的照常保留
+        if !markDefaultOff103 {
+            preferMarkStyle = 0
+            markDefaultOff103 = true
+        }
         if !retainSettings {
             preferRaw = false; preferResolution = 24; preferLive = true
-            preferStab = 2; preferHDR = true; preferMarkStyle = 2
+            preferStab = 2; preferHDR = true; preferMarkStyle = 0
             preferMarkPosition = 0; preferMarkText = ""
             showGrid = true; showLevel = true
             showHistogram = false; showZebra = false
@@ -2849,7 +2891,7 @@ struct ContentView: View {
                     })
                     .accessibilityLabel(controlExpanded ? "下拉收回" : "上拉展开相机详情")
 
-                // 一键预设（六点菜单顶部一行三等宽）：亮堂/油润/胶片
+                // 一键预设（六点菜单顶部一行三等宽）：原生/油润/胶片
                 presetRow
 
                 // 三级展开时二级页签淡化（层级淡化）
@@ -2902,17 +2944,17 @@ struct ContentView: View {
             .onTapGesture { closeControlPanel() })
     }
 
-    /// 一键预设当前态：亮堂=原片+锐化+HDR，油润=原片+无锐化+HDR，
+    /// 一键预设当前态：原生=原片+锐化+HDR，油润=原片+无锐化+HDR，
     /// 胶片=原片关（恢复上次模拟风格，stock 不动）
     private var activePreset: String? {
         if !adj.originalMode { return "胶片" }
         guard camera.hdrEnabled else { return nil }
-        return adj.sharpeningEnabled ? "亮堂" : "油润"
+        return adj.sharpeningEnabled ? "原生" : "油润"
     }
 
     private var presetRow: some View {
         HStack(spacing: 8) {
-            presetButton("亮堂", icon: "sun.max.fill")
+            presetButton("原生", icon: "sun.max.fill")
             presetButton("油润", icon: "drop.fill")
             presetButton("胶片", icon: "film")
         }
@@ -2944,7 +2986,7 @@ struct ContentView: View {
     private func applyPreset(_ title: String) {
         withAnimation(glassSpring) {
             switch title {
-            case "亮堂":
+            case "原生":
                 adj.sharpeningEnabled = true
                 adj.originalMode = true
                 camera.hdrEnabled = true
@@ -3017,28 +3059,7 @@ struct ContentView: View {
                 precache: true)
             strengthRow
             TextureControlsView(adj: $adj)
-            grainRow
-            MarkControlsView(adj: $adj)
             importedLUTSection
-        }
-    }
-
-    /// 颗粒单滑杆：强度与大小联动，拉到 0 即关
-    private var grainRow: some View {
-        HStack(spacing: 12) {
-            Text("颗粒").font(.subheadline).foregroundStyle(.white)
-                .frame(width: 76, alignment: .leading)
-            GuardedSlider(value: Binding(
-                get: { adj.grainEnabled ? adj.grain : 0 },
-                set: { v in
-                    adj.grain = v
-                    adj.grainEnabled = v > 0.02
-                    adj.grainSize = 0.3 + 0.5 * v
-                }), range: 0...1)
-            Text("\(Int(((adj.grainEnabled ? adj.grain : 0) * 100).rounded()))")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.white.opacity(0.75))
-                .frame(width: 36, alignment: .trailing)
         }
     }
 
@@ -3214,10 +3235,8 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("色彩配置").font(.headline).foregroundStyle(.white)
             HStack(spacing: 12) {
-                ForEach(FilmStock.stocks(forCamera: stock.cameraID).sorted {
-                    favoriteStockIDs.contains($0.id)
-                        && !favoriteStockIDs.contains($1.id)
-                }) { item in
+                ForEach(favorites.ordered(
+                    FilmStock.stocks(forCamera: stock.cameraID))) { item in
                     let selected = stock.id == item.id
                     Button {
                         stock = item
@@ -3268,8 +3287,6 @@ struct ContentView: View {
             Text("画质").font(.headline).foregroundStyle(.white)
             // 清晰与锐化合并：只有一个锐化开关（默认关=无锐化油润）
             SharpeningToggle(isOn: $adj.sharpeningEnabled)
-            grainRow
-            MarkControlsView(adj: $adj)
         }
         .disabled(adj.originalMode)
         .opacity(adj.originalMode ? 0.4 : 1)
@@ -3345,18 +3362,18 @@ struct ContentView: View {
         .accessibilityLabel("横屏前置")
     }
 
-    private var favoriteStockIDs: Set<String> {
-        Set(favoriteIDsRaw.split(separator: ",").map(String.init))
-    }
-
-    /// 相机条排序：含收藏风格的相机排前面，其余保持原顺序
+    /// 相机条排序：含收藏风格的相机排前面，其余保持原顺序。
+    /// favorites 是共享状态源，星标一改这里立即重排。
     private var orderedCameras: [FilmStock.CameraSimulation] {
-        let favorites = favoriteStockIDs
         func hasFavorite(_ cameraID: String) -> Bool {
             FilmStock.stocks(forCamera: cameraID).contains { favorites.contains($0.id) }
         }
         return FilmStock.cameras.filter { hasFavorite($0.id) }
             + FilmStock.cameras.filter { !hasFavorite($0.id) }
+    }
+
+    private func cameraHasFavorite(_ cameraID: String) -> Bool {
+        FilmStock.stocks(forCamera: cameraID).contains { favorites.contains($0.id) }
     }
 
     /// 模拟相机栏（最上，胶片/质感与原图下方）：横滑选相机，收藏置顶
@@ -3366,7 +3383,9 @@ struct ContentView: View {
                 ForEach(orderedCameras) { cameraItem in
                     let selected = stock.cameraID == cameraItem.id
                     Button {
-                        if let first = FilmStock.stocks(forCamera: cameraItem.id).first {
+                        // 点相机优先落到该相机收藏的风格（置顶的意义所在）
+                        if let first = favorites.ordered(
+                            FilmStock.stocks(forCamera: cameraItem.id)).first {
                             stock = first
                         }
                         Haptics.impact(.light)
@@ -3374,6 +3393,11 @@ struct ContentView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "camera.fill")
                                 .font(.system(size: 13, weight: .medium))
+                            if cameraHasFavorite(cameraItem.id) {
+                                Image(systemName: "star.fill")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(selected ? .black : Color.sunset)
+                            }
                             Text(cameraItem.name)
                                 .font(.subheadline.bold())
                                 .lineLimit(1)
@@ -3578,6 +3602,8 @@ struct FilmPreviewView: UIViewRepresentable {
 // MARK: - 设置页（参考原生相机设置，液态玻璃列表，全部持久化即时生效）
 
 struct SettingsView: View {
+    /// 水印/时间戳只在设置里调，直接绑拍摄 adj，所见即所得
+    @Binding var adj: FilmAdjustments
     var onRewatchGuide: () -> Void
     var onClearCache: () -> Void
     @Environment(\.dismiss) private var dismiss
@@ -3626,7 +3652,7 @@ struct SettingsView: View {
     }
 
     private var versionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.2"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.3"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return "版本 \(version)（\(build)）"
     }
@@ -3655,6 +3681,7 @@ struct SettingsView: View {
                     ScrollView {
                         VStack(spacing: 16) {
                             viewfinderSettingsCard
+                            markSettingsCard
                             permissionSettingsCard
                             shootingSettingsCard
                             soundSettingsCard
@@ -3754,6 +3781,16 @@ struct SettingsView: View {
         }
     }
 
+    /// 水印/时间戳唯一入口（默认关闭）：样式/位置/自定义文字
+    private var markSettingsCard: some View {
+        card("水印 / 时间戳") {
+            MarkControlsView(adj: $adj)
+            Text("默认关闭。开启后拍摄预览与成片同位置显示。")
+                .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     private var permissionSettingsCard: some View {
         card("权限") {
             toggleRow("相册权限", "photo.on.rectangle", photoBinding)
@@ -3836,7 +3873,7 @@ struct SettingsView: View {
             buttonRow("版本更新", "arrow.down.circle") {
                 showVersionNotes = true
             }
-            Text("Lumen Film 是一款胶片模拟相机：诺基亚 808、哈苏 X2D、iPhone 5s、理光 GR、富士经典四款，自然不锐化、油润直出，支持 RAW 双存与导入 LUT。")
+            Text("Lumen Film 是一款胶片模拟相机：诺基亚 808、哈苏 X2D、iPhone 5s、理光 GR、富士经典四款、华为 P9 徕卡，自然不锐化、油润直出，支持 RAW 双存与导入 LUT。")
                 .font(.caption2).foregroundStyle(.white.opacity(0.5))
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -3881,9 +3918,26 @@ struct SettingsView: View {
 /// 版本更新：每版一个可折叠 DisclosureGroup，最新版默认展开（与 VERSION.md 一致）
 struct VersionNotesView: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var expanded102 = true
+    @State private var expanded103 = true
+    @State private var expanded102 = false
     @State private var expanded101 = false
     @State private var expanded100 = false
+
+    private let sections103: [(String, [String])] = [
+        ("界面", [
+            "调色盘等比例缩小为正方形居中，不再横向拉长",
+            "编辑页取消/保存下移避开刘海，按钮加大好点",
+            "一键预设「亮堂」改名「原生」（原生 / 油润 / 胶片）",
+        ]),
+        ("设置", [
+            "水印/时间戳只在设置里出现，默认关闭",
+            "颗粒调节只在质感「颗粒」按钮点亮时出现，只留一个调节",
+        ]),
+        ("色彩", [
+            "新增模拟相机：华为 P9 徕卡（徕卡标准 / 徕卡鲜艳），照成品图分析烘焙，满格不过艳",
+            "收藏风格置顶修复：星标后风格条/相机条即时同步，自动滚到最前可见",
+        ]),
+    ]
 
     private let sections102: [(String, [String])] = [
         ("界面", [
@@ -3986,6 +4040,8 @@ struct VersionNotesView: View {
 
                 ScrollView {
                     VStack(spacing: 16) {
+                        versionGroup(title: "1.0.3 · 2026-12-27 界面收尾 + P9 徕卡",
+                                     sections: sections103, expanded: $expanded103)
                         versionGroup(title: "1.0.2 · 2026-12-27 全批优化",
                                      sections: sections102, expanded: $expanded102)
                         versionGroup(title: "1.0.1 · 2026-12-27 大批次",

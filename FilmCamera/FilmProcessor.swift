@@ -203,7 +203,7 @@ final class FilmProcessor {
         img = applyAperture(img, adj: adj, extent: extent)
 
         // 10) 颗粒（独立开关，可叠加任意质感；强度沿用参数面板数值）：随机噪声 → 单色 → 按亮度加权（中间调最明显，模拟卤化银统计）
-        let grainAmount = (!preview && adj.grainEnabled)
+        let grainAmount = (!preview && adj.grainEnabled && adj.texture == .grain)
             ? (adj.texture == .grain ? adj.grain * 0.9 : stock.grain * adj.grain * 1.4) : 0
         if grainAmount > 0.01 {
             guard var noise = CIFilter(name: "CIRandomGenerator")?.outputImage else {

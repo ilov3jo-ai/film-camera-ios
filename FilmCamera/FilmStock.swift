@@ -59,6 +59,7 @@ extension FilmStock {
         CameraSimulation(id: "iphone5s", name: "iPhone 5s"),
         CameraSimulation(id: "ricohgr", name: "理光 GR"),
         CameraSimulation(id: "fujifilm", name: "富士"),
+        CameraSimulation(id: "huaweip9", name: "华为 P9"),
     ]
     static func stocks(forCamera id: String) -> [FilmStock] {
         all.filter { $0.cameraID == id }
@@ -157,6 +158,21 @@ extension FilmStock {
             grain: 0.06, halation: 0.05, cameraID: "fujifilm", cameraName: "富士",
             cameraIntro: "富士经典四款：Provia 标准、CC 沉稳去饱和、CN 青绿负片、NN 暖旧柔。",
             cameraTags: ["胶片模拟", "经典", "四款"], cubeName: "FujifilmNN", defaultStrength: 0.48),
+        // 华为 P9 徕卡：中性微冷、红扎实、绿深沉、蓝青冷（refs/huawei-p9）
+        FilmStock(
+            id: "p9-leica-standard", name: "徕卡标准", note: "华为 P9 · 徕卡标准 · 中性德味",
+            temperatureShift: 0, tintShift: 0, saturation: 1, contrast: 1, brightness: 0,
+            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1, 1)],
+            grain: 0.03, halation: 0.02, cameraID: "huaweip9", cameraName: "华为 P9",
+            cameraIntro: "徕卡双摄的德味：中性偏冷、红扎实深沉、绿沉下去、蓝青冷静，暗部深、高光有滚降。",
+            cameraTags: ["徕卡", "德味", "街头"], cubeName: "HuaweiP9LeicaStandard", defaultStrength: 0.48),
+        FilmStock(
+            id: "p9-leica-vivid", name: "徕卡鲜艳", note: "华为 P9 · 徕卡鲜艳 · 浓郁对比",
+            temperatureShift: 0, tintShift: 0, saturation: 1, contrast: 1, brightness: 0,
+            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1, 1)],
+            grain: 0.04, halation: 0.03, cameraID: "huaweip9", cameraName: "华为 P9",
+            cameraIntro: "徕卡双摄的德味：中性偏冷、红扎实深沉、绿沉下去、蓝青冷静，暗部深、高光有滚降。",
+            cameraTags: ["徕卡", "德味", "街头"], cubeName: "HuaweiP9LeicaVivid", defaultStrength: 0.48),
     ]
 
     /// 用户导入的 .cube LUT 包装成一个风格（存 Documents/LUTs）
@@ -245,8 +261,8 @@ struct FilmAdjustments: Equatable {
     var halation: Double = 0.12     // 高光红晕 0...1
     var vignette: Double = 0.04    // 暗角 0...1
     var lightLeak: Double = 0.0    // 漏光 0...1
-    // 水印 / 时间戳（新模型）：默认仅日期，延续旧版 dateStamp=true 的行为
-    var markStyle: MarkStyle = .date
+    // 水印 / 时间戳：默认关闭，只在设置里开启
+    var markStyle: MarkStyle = .off
     var markPosition: MarkPosition = .bottomRight
     var customDateText: String = ""   // 自定义日期文字；空 = 自动日期（’yy MM dd）
 
