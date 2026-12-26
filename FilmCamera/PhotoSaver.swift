@@ -62,6 +62,9 @@ enum PhotoSaver {
                 seed: CGFloat(request.compositionTime.seconds * 24))
             request.finish(with: processed.cropped(to: request.sourceImage.extent), context: nil)
         }
+        guard renderSize.width != 0, renderSize.height != 0 else {
+            throw NSError(domain: "FilmCamera", code: 4)
+        }
         videoComposition.renderSize = CGSize(width: abs(renderSize.width),
                                              height: abs(renderSize.height))
         videoComposition.frameDuration = CMTime(value: 1, timescale: 30)

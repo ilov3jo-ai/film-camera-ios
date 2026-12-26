@@ -44,14 +44,15 @@ struct ContentView: View {
             camera.onCapture = { _, liveURL, _ in
                 handleCapture(liveURL: liveURL)
             }
-            Task { _ = await PhotoSaver.requestAuthorization() }
         }
         .onChange(of: pickerItem) { _, item in
             guard let item else { return }
             Task { await importPhoto(item) }
         }
         .sheet(isPresented: $showAdjust) { adjustSheet }
-        .alert("提示", isPresented: .constant(camera.errorMessage != nil)) {
+        .alert("提示", isPresented: Binding(
+            get: { camera.errorMessage != nil },
+            set: { if !$0 { camera.errorMessage = nil } })) {
             Button("好") { camera.errorMessage = nil }
         } message: { Text(camera.errorMessage ?? "") }
     }
@@ -233,6 +234,7 @@ struct ContentView: View {
         let currentStock = stock, currentAdj = adj, lut = cubeLUT
         showToast("冲洗中…")
         Task.detached(priority: .userInitiated) {
+            _ = await PhotoSaver.requestAuthorization()
             let processed = FilmProcessor.shared.process(
                 original, stock: currentStock, adj: currentAdj, cubeLUT: lut,
                 seed: CGFloat.random(in: 0...100))
@@ -251,6 +253,7 @@ struct ContentView: View {
     }
 
     private func importPhoto(_ item: PhotosPickerItem) async {
+        _ = await PhotoSaver.requestAuthorization()
         guard let data = try? await item.loadTransferable(type: Data.self),
               let ci = CIImage(data: data) else { return }
         let oriented = ci.oriented(forExifOrientation: 1)
@@ -286,8 +289,13 @@ struct FilmPreviewView: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> MTKView {
-        let view = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
+    func makeUIView(context: Context) -> UIView {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            let fallback = UIView()
+            fallback.backgroundColor = .black
+            return fallback
+        }
+        let view = MTKView(frame: .zero, device: device)
         view.delegate = context.coordinator
         view.framebufferOnly = false
         view.isPaused = false
@@ -302,26 +310,56 @@ struct FilmPreviewView: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ view: MTKView, context: Context) {
+    func updateUIView(_ view: UIView, context: Context) {
         context.coordinator.stock = stock
         context.coordinator.adj = adj
         context.coordinator.cubeLUT = cubeLUT
     }
 
     final class Coordinator: NSObject, MTKViewDelegate {
-        var latestImage: CIImage?
-        var stock: FilmStock = FilmStock.all[0]
-        var adj = FilmAdjustments()
-        var cubeLUT: CubeLUT?
+        private let lock = NSLock()
+        private var _latestImage: CIImage?
+        private var _stock: FilmStock = FilmStock.all[0]
+        private var _adj = FilmAdjustments()
+        private var _cubeLUT: CubeLUT?
         private var frameSeed: CGFloat = 0
+        private var commandQueue: MTLCommandQueue?
+
+        var latestImage: CIImage? {
+            get { lock.lock(); defer { lock.unlock() }; return _latestImage }
+            set { lock.lock(); _latestImage = newValue; lock.unlock() }
+        }
+        var stock: FilmStock {
+            get { lock.lock(); defer { lock.unlock() }; return _stock }
+            set { lock.lock(); _stock = newValue; lock.unlock() }
+        }
+        var adj: FilmAdjustments {
+            get { lock.lock(); defer { lock.unlock() }; return _adj }
+            set { lock.lock(); _adj = newValue; lock.unlock() }
+        }
+        var cubeLUT: CubeLUT? {
+            get { lock.lock(); defer { lock.unlock() }; return _cubeLUT }
+            set { lock.lock(); _cubeLUT = newValue; lock.unlock() }
+        }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
         func draw(in view: MTKView) {
-            guard let image = latestImage,
-                  let drawable = view.currentDrawable,
-                  let commandBuffer = view.device?.makeCommandQueue()?.makeCommandBuffer()
+            guard var image = latestImage,
+                  image.extent.width > 0, image.extent.height > 0,
+                  image.extent.width.isFinite, image.extent.height.isFinite,
+                  view.drawableSize.width > 0, view.drawableSize.height > 0,
+                  let drawable = view.currentDrawable
             else { return }
+            if commandQueue == nil { commandQueue = view.device?.makeCommandQueue() }
+            guard let commandBuffer = commandQueue?.makeCommandBuffer() else { return }
+            // 预览降采样：全分辨率逐帧跑胶片管线会爆内存被系统杀掉，
+            // 预览只需约 1280px 宽，成片仍走原图全分辨率
+            let maxPreviewWidth: CGFloat = 1280
+            if image.extent.width > maxPreviewWidth {
+                let scale = maxPreviewWidth / image.extent.width
+                image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            }
             frameSeed += 1
             let processed = FilmProcessor.shared.process(
                 image, stock: stock, adj: adj, cubeLUT: cubeLUT, seed: frameSeed)

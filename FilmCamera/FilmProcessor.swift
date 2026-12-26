@@ -22,6 +22,8 @@ final class FilmProcessor {
                  cubeLUT: CubeLUT? = nil, seed: CGFloat = 0) -> CIImage {
         var img = input
         let extent = img.extent
+        guard extent.width > 0, extent.height > 0,
+              extent.width.isFinite, extent.height.isFinite else { return input }
 
         if let cubeLUT {
             // 有真实 .cube LUT 时优先用 LUT 定色（RawTherapee / t3mujinpack 等开源库）
@@ -82,12 +84,14 @@ final class FilmProcessor {
 
         // 6) 漏光：右上角暖色径向渐变，滤色叠加
         if adj.lightLeak > 0.01 {
-            let leak = CIFilter(name: "CIRadialGradient", parameters: [
+            guard let leak = CIFilter(name: "CIRadialGradient", parameters: [
                 "inputCenter": CIVector(x: extent.maxX, y: extent.maxY),
                 "inputRadius0": 0,
                 "inputRadius1": max(extent.width, extent.height) * 0.9,
                 "inputColor0": CIColor(red: 1.0, green: 0.45, blue: 0.15, alpha: adj.lightLeak * 0.85),
-                "inputColor1": CIColor(red: 1.0, green: 0.2, blue: 0.05, alpha: 0)])!.outputImage!
+                "inputColor1": CIColor(red: 1.0, green: 0.2, blue: 0.05, alpha: 0)])?.outputImage else {
+                return img.cropped(to: extent)
+            }
             img = leak.applyingFilter("CIScreenBlendMode",
                                       parameters: [kCIInputBackgroundImageKey: img])
                 .cropped(to: extent)
@@ -96,7 +100,9 @@ final class FilmProcessor {
         // 7) 颗粒：随机噪声 → 单色 → 按亮度加权（中间调最明显，模拟卤化银统计）
         let grainAmount = stock.grain * adj.grain * 2
         if grainAmount > 0.01 {
-            var noise = CIFilter(name: "CIRandomGenerator")!.outputImage!
+            guard var noise = CIFilter(name: "CIRandomGenerator")?.outputImage else {
+                return img.cropped(to: extent)
+            }
             // 缩放到与画面接近的颗粒尺度
             let scale = max(1.0, extent.width / 1400.0)
             noise = noise.transformed(by: CGAffineTransform(scaleX: scale, y: scale)
@@ -136,7 +142,9 @@ final class FilmProcessor {
     /// 渲染为 JPEG Data（可带日期戳）
     func renderJPEG(_ image: CIImage, quality: CGFloat = 0.92,
                     dateStamp: Bool = false) -> Data? {
-        guard let cg = context.createCGImage(image, from: image.extent) else { return nil }
+        guard image.extent.width > 0, image.extent.height > 0,
+              image.extent.width.isFinite, image.extent.height.isFinite,
+              let cg = context.createCGImage(image, from: image.extent) else { return nil }
         var ui = UIImage(cgImage: cg)
         if dateStamp { ui = Self.drawDateStamp(on: ui) }
         return ui.jpegData(compressionQuality: quality)
@@ -218,7 +226,7 @@ struct CubeLUT {
             let parts = line.split(separator: " ").compactMap { Float($0) }
             if parts.count == 3 { values.append(contentsOf: parts) }
         }
-        guard size > 1, values.count == size * size * size * 3 else { return nil }
+        guard size > 1, size <= 64, values.count == size * size * size * 3 else { return nil }
         var rgba: [Float] = []
         rgba.reserveCapacity(size * size * size * 4)
         for i in stride(from: 0, to: values.count, by: 3) {

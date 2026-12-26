@@ -31,14 +31,39 @@ final class CameraManager: NSObject, ObservableObject {
     /// 最近一次拍照方向校正后的原图（上层胶片处理用）
     private(set) var pendingOrientedImage: CIImage?
 
+    private var isConfigured = false
+    /// 当前摄像头位置的会话队列副本（帧回调里读取，避免跨线程读 @Published）
+    private var currentPosition: AVCaptureDevice.Position = .back
+
     override init() {
         super.init()
-        sessionQueue.async { self.configure() }
+        // 先拿到相机权限再配置会话：未授权时直接 startRunning 会黑屏甚至异常
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            sessionQueue.async { self.configure() }
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                guard let self else { return }
+                if granted {
+                    self.sessionQueue.async { self.configure() }
+                } else {
+                    DispatchQueue.main.async {
+                        self.errorMessage = "需要相机权限才能拍摄，请在系统设置里允许「胶片相机」使用相机"
+                    }
+                }
+            }
+        default:
+            DispatchQueue.main.async { [weak self] in
+                self?.errorMessage = "相机权限未开启，请在系统设置里允许「胶片相机」使用相机"
+            }
+        }
     }
 
     // MARK: 配置
 
     private func configure() {
+        guard !isConfigured else { return }
+        isConfigured = true
         session.beginConfiguration()
         session.sessionPreset = .inputPriority
         guard let device = Self.bestDevice(position: .back),
@@ -82,7 +107,15 @@ final class CameraManager: NSObject, ObservableObject {
     /// 选支持最高拍照分辨率的 format（iPhone 16 Pro 主摄可达 4800 万像素 8064×6048）
     private static func applyBestFormat(to device: AVCaptureDevice,
                                         photoOutput: AVCapturePhotoOutput) {
-        let best = device.formats.max { a, b in
+        // 只在带可用视频流（预览/Live Photo 需要）的 format 里选拍照像素最高的，
+        // 避免选到纯拍照 format 导致会话启动异常
+        let candidates = device.formats.filter { format in
+            let video = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            return !format.videoSupportedFrameRateRanges.isEmpty
+                && video.width >= 1280 && video.height >= 720
+                && !format.supportedMaxPhotoDimensions.isEmpty
+        }
+        let best = (candidates.isEmpty ? device.formats : candidates).max { a, b in
             let da = a.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
             let db = b.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
             return da < db
@@ -124,16 +157,26 @@ final class CameraManager: NSObject, ObservableObject {
             let newPosition: AVCaptureDevice.Position = self.position == .back ? .front : .back
             guard let newDevice = Self.bestDevice(position: newPosition),
                   let newInput = try? AVCaptureDeviceInput(device: newDevice) else { return }
+            let oldInputs = self.session.inputs
             self.session.beginConfiguration()
-            for input in self.session.inputs { self.session.removeInput(input) }
+            for input in oldInputs { self.session.removeInput(input) }
             if self.session.canAddInput(newInput) {
                 self.session.addInput(newInput)
                 self.device = newDevice
+                self.currentPosition = newPosition
                 Self.applyBestFormat(to: newDevice, photoOutput: self.photoOutput)
+                if self.photoOutput.isLivePhotoCaptureSupported {
+                    self.photoOutput.isLivePhotoCaptureEnabled = true
+                }
                 if let conn = self.videoOutput.connection(with: .video),
                    conn.isVideoRotationAngleSupported(90) { conn.videoRotationAngle = 90 }
                 if let conn = self.photoOutput.connection(with: .video),
                    conn.isVideoRotationAngleSupported(90) { conn.videoRotationAngle = 90 }
+            } else {
+                // 切换失败时恢复原输入，避免会话无输入源
+                for input in oldInputs where self.session.canAddInput(input) {
+                    self.session.addInput(input)
+                }
             }
             self.session.commitConfiguration()
             self.updateMaxPhotoText()
@@ -145,37 +188,37 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     func setZoom(_ value: CGFloat) {
-        guard let device else { return }
-        let clamped = min(max(value, 1.0), min(device.activeFormat.videoMaxZoomFactor, 10))
         sessionQueue.async {
+            guard let device = self.device else { return }
+            let clamped = min(max(value, 1.0), min(device.activeFormat.videoMaxZoomFactor, 10))
             do {
                 try device.lockForConfiguration()
                 device.videoZoomFactor = clamped
                 device.unlockForConfiguration()
             } catch {}
+            DispatchQueue.main.async { self.zoom = clamped }
         }
-        zoom = clamped
     }
 
     func setExposureBias(_ value: Float) {
-        guard let device else { return }
-        let clamped = min(max(value, device.minExposureTargetBias), device.maxExposureTargetBias)
         sessionQueue.async {
+            guard let device = self.device else { return }
+            let clamped = min(max(value, device.minExposureTargetBias), device.maxExposureTargetBias)
             do {
                 try device.lockForConfiguration()
                 device.setExposureTargetBias(clamped, completionHandler: nil)
                 device.unlockForConfiguration()
             } catch {}
+            DispatchQueue.main.async { self.exposureBias = clamped }
         }
-        exposureBias = clamped
     }
 
     /// 点击对焦/测光（point 为预览视图内 0...1 归一化坐标，竖屏）
     func focus(at point: CGPoint) {
-        guard let device else { return }
         // 设备坐标系为横屏传感器方向，竖屏需旋转映射
         let devicePoint = CGPoint(x: point.y, y: 1 - point.x)
         sessionQueue.async {
+            guard let device = self.device else { return }
             do {
                 try device.lockForConfiguration()
                 if device.isFocusPointOfInterestSupported {
@@ -195,6 +238,11 @@ final class CameraManager: NSObject, ObservableObject {
 
     func capturePhoto() {
         sessionQueue.async {
+            guard self.session.isRunning,
+                  self.photoOutput.connection(with: .video)?.isActive == true else {
+                DispatchQueue.main.async { self.errorMessage = "相机尚未就绪，请稍后再试" }
+                return
+            }
             let settings: AVCapturePhotoSettings
             if self.photoOutput.availablePhotoCodecTypes.contains(.hevc) {
                 settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
@@ -203,12 +251,13 @@ final class CameraManager: NSObject, ObservableObject {
             }
             settings.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions  // 最高像素
             settings.photoQualityPrioritization = .quality                      // HDR/Deep Fusion
-            if let device = self.device, device.hasFlash {
+            if let device = self.device, device.hasFlash,
+               self.photoOutput.supportedFlashModes.contains(self.flashMode) {
                 settings.flashMode = self.flashMode
             }
             self.pendingStill = nil
             self.pendingLiveURL = nil
-            self.expectingLive = self.livePhotoEnabled && self.photoOutput.isLivePhotoCaptureEnabled
+            self.expectingLive = self.livePhotoEnabled && self.photoOutput.isLivePhotoCaptureSupported && self.photoOutput.isLivePhotoCaptureEnabled
             if self.expectingLive {
                 let url = FileManager.default.temporaryDirectory
                     .appendingPathComponent("live-\(UUID().uuidString).mov")
@@ -239,7 +288,7 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                        from connection: AVCaptureConnection) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         var image = CIImage(cvPixelBuffer: pixelBuffer)
-        if position == .front {
+        if currentPosition == .front {
             image = image.transformed(by: CGAffineTransform(scaleX: -1, y: 1)
                 .translatedBy(x: -image.extent.width, y: 0))
         }
