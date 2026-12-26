@@ -21,6 +21,67 @@ enum PhotoSaver {
         return String(format: "IMG_%04d", next)
     }
 
+    /// Live 配对标识：成片重编码/视频转码后原 content identifier 丢失，
+    /// 系统相册认不出 Live。导出时生成同一 UUID 写进静态图
+    /// MakerApple 17 与配对视频 quicktime content.identifier，
+    /// 并给视频写 still-image-time，系统才认 Live Photo。
+    static func embeddingLiveIdentifier(_ id: String, into data: Data) -> Data {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let type = CGImageSourceGetType(source) else { return data }
+        let count = CGImageSourceGetCount(source)
+        guard count > 0 else { return data }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+                out as CFMutableData, type, count, nil) else { return data }
+        for index in 0..<count {
+            var props = (CGImageSourceCopyPropertiesAtIndex(source, index, nil)
+                            as? [CFString: Any]) ?? [:]
+            props[kCGImagePropertyOrientation] = 1
+            var maker = (props[kCGImagePropertyMakerAppleDictionary]
+                            as? [String: Any]) ?? [:]
+            maker["17"] = id
+            props[kCGImagePropertyMakerAppleDictionary] = maker
+            props[kCGImageDestinationLossyCompressionQuality] = 0.92
+            CGImageDestinationAddImageFromSource(dest, source, index,
+                                                 props as CFDictionary)
+        }
+        guard CGImageDestinationFinalize(dest), out.length > 0 else { return data }
+        return out as Data
+    }
+
+    /// 给配对视频写 content identifier（透传导出不重编码画面）；
+    /// 失败返回原 URL，绝不因写标识丢视频。
+    static func movieWithLiveIdentifier(_ url: URL, id: String) async -> URL {
+        let asset = AVURLAsset(url: url)
+        guard let exporter = AVAssetExportSession(
+                asset: asset, presetName: AVAssetExportPresetPassthrough)
+        else { return url }
+        let outURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("live-id-\(UUID().uuidString).mov")
+        exporter.outputURL = outURL
+        exporter.outputFileType = .mov
+        let idItem = AVMutableMetadataItem()
+        idItem.keySpace = .quickTimeMetadata
+        idItem.key = "com.apple.quicktime.content.identifier" as NSString
+        idItem.value = id as NSString
+        idItem.dataType = kCMMetadataBaseDataType_UTF8 as String
+        let timeItem = AVMutableMetadataItem()
+        timeItem.keySpace = .quickTimeMetadata
+        timeItem.key = "com.apple.quicktime.still-image-time" as NSString
+        timeItem.value = NSNumber(value: 0)
+        timeItem.dataType = kCMMetadataBaseDataType_SInt8 as String
+        exporter.metadata = [idItem, timeItem]
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            exporter.exportAsynchronously { cont.resume() }
+        }
+        if exporter.status == .completed,
+           FileManager.default.fileExists(atPath: outURL.path) {
+            return outURL
+        }
+        try? FileManager.default.removeItem(at: outURL)
+        return url
+    }
+
     static func options(filename: String) -> PHAssetResourceCreationOptions {
         let options = PHAssetResourceCreationOptions()
         options.originalFilename = filename
@@ -217,7 +278,16 @@ enum PhotoSaver {
         // 原生文件名：成片 IMG_XXXX.HEIC（回退 JPG），Live 配对 IMG_XXXX.MOV，
         // RAW 原片 IMG_XXXX.DNG（同基名配对，一眼对应）
         let base = nextBaseFilename()
+        let liveID = UUID().uuidString
+        var pairedMovie: URL? = nil
+        if let movie = processedMovie ?? liveMovieURL {
+            pairedMovie = await movieWithLiveIdentifier(movie, id: liveID)
+        }
         defer {
+            if let pairedMovie, pairedMovie != processedMovie,
+               pairedMovie != liveMovieURL {
+                try? FileManager.default.removeItem(at: pairedMovie)
+            }
             // 清理临时 Live 文件，避免 tmp 堆积占空间
             if let processedMovie { try? FileManager.default.removeItem(at: processedMovie) }
             if let liveMovieURL { try? FileManager.default.removeItem(at: liveMovieURL) }
@@ -227,9 +297,11 @@ enum PhotoSaver {
             let request = PHAssetCreationRequest.forAsset()
             request.creationDate = Date()
             request.location = saveLocation   // GPS 进相册资产（地图/地点可见）
-            request.addResource(with: .photo, data: still.data,
+            request.addResource(with: .photo,
+                                data: pairedMovie == nil ? still.data
+                                    : embeddingLiveIdentifier(liveID, into: still.data),
                                 options: options(filename: "\(base).\(still.fileExtension)"))
-            if let movie = processedMovie ?? liveMovieURL {
+            if let movie = pairedMovie {
                 let movieOptions = options(filename: "\(base).MOV")
                 movieOptions.shouldMoveFile = false
                 request.addResource(with: .pairedVideo, fileURL: movie, options: movieOptions)
@@ -480,8 +552,21 @@ private enum AppAlbumCore {
         // 地点以主图 EXIF 为准，主图无 GPS 时退而读 RAW 的
         let exportLocation = PhotoSaver.gpsLocation(from: originalData)
             ?? rawData.flatMap { PhotoSaver.gpsLocation(from: $0) }
-        // 归一化重编码会剥 EXIF，把 GPS 重新嵌入导出文件本身
-        let exportData = PhotoSaver.embeddingGPS(exportLocation, into: still.data)
+        // 归一化重编码会剥 EXIF，把 GPS 重新嵌入导出文件本身；
+        // 有配对视频时再写同一 Live content identifier，系统才认 Live
+        let liveID = UUID().uuidString
+        let pairedMovieURL = hasMovie
+            ? await PhotoSaver.movieWithLiveIdentifier(movieURL, id: liveID)
+            : nil
+        defer {
+            if let pairedMovieURL, pairedMovieURL != movieURL {
+                try? FileManager.default.removeItem(at: pairedMovieURL)
+            }
+        }
+        var exportData = PhotoSaver.embeddingGPS(exportLocation, into: still.data)
+        if pairedMovieURL != nil {
+            exportData = PhotoSaver.embeddingLiveIdentifier(liveID, into: exportData)
+        }
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
             request.creationDate = Date()
@@ -489,10 +574,10 @@ private enum AppAlbumCore {
             request.addResource(with: .photo, data: exportData,
                                 options: PhotoSaver.options(
                                     filename: "\(base).\(still.fileExtension)"))
-            if hasMovie {
+            if let pairedMovieURL {
                 let opts = PhotoSaver.options(filename: "\(base).MOV")
                 opts.shouldMoveFile = false
-                request.addResource(with: .pairedVideo, fileURL: movieURL, options: opts)
+                request.addResource(with: .pairedVideo, fileURL: pairedMovieURL, options: opts)
             }
             if let rawData {
                 let rawRequest = PHAssetCreationRequest.forAsset()

@@ -221,6 +221,9 @@ final class CameraManager: NSObject, ObservableObject {
     /// 竖握取景/成片中心裁 4:3 横构图（内容保持正向，靠裁切不用旋转造假）；
     /// 关闭恢复 captureAspect 画幅。UI 只需调 setFrontLandscapeSim。
     @Published var frontLandscapeSim = false
+    /// 前置视野：true=扩大（广角全幅，约 12MP），false=收窄
+    /// （中心裁切放大，约 7MP，仿原生双箭头）。默认扩大。
+    @Published var frontWide = true
     /// 镜像前置（设置页）：开=预览与成片都镜像（自拍所见即所得），关=真实方向
     var mirrorFront = true
     /// 快门声音（设置页）
@@ -443,6 +446,15 @@ final class CameraManager: NSObject, ObservableObject {
         sessionQueue.async { self.queueFrontLandscapeSim = enabled }
     }
 
+    /// 前置扩/收视野：扩大=1× 全幅；收窄=1.31× 中心裁切
+    /// （像素约 12MP -> 7MP，与原生收窄档一致）。后置不调用。
+    func setFrontWide(_ wide: Bool) {
+        guard wide != frontWide else { return }
+        frontWide = wide
+        BootLog.write("setFrontWide \(wide)")
+        if position == .front { setZoom(wide ? 1.0 : 1.31) }
+    }
+
     /// 中心裁到目标宽高比（w/h），extent 原点归一化到裁切矩形
     private static func centerCropped(_ image: CIImage, aspect: CGFloat) -> CIImage {
         let e = image.extent
@@ -544,25 +556,37 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 实际生效防抖（会话队列读）：所选等级直接生效，预览/照片 Live/视频
-    /// 三条连接统一应用；不再随 Live 开关关闭（旧逻辑 Live 关=全关、
-    /// 视频无条件封顶一级，正是用户感觉防抖无效的原因）。
-    /// 唯一封顶：视频 4K60 时最高一级（电影级防抖限帧率+发热），
-    /// 封顶时 applyStabilization 会 toast 实际档位。
+    /// 实际生效防抖（会话队列读，Fu 定版联动）：
+    /// - 照片模式：Live 开防抖才生效，Live 关防抖关闭；
+    /// - 视频模式：防抖恒生效（与 Live 无关），4K60 封顶一级。
     private var effectiveStabilization: LiveStabilizationLevel {
-        if queueVideoMode, queueVideoFormat == .uhd60,
-           queueStabilization.rawValue > LiveStabilizationLevel.level1.rawValue {
-            return .level1
+        if queueVideoMode {
+            if queueVideoFormat == .uhd60,
+               queueStabilization.rawValue > LiveStabilizationLevel.level1.rawValue {
+                return .level1
+            }
+            return queueStabilization
         }
-        return queueStabilization
+        return queueLiveEnabled ? queueStabilization : .off
     }
 
-    /// Live 开关统一入口：只管 Live 本身，防抖独立生效不受影响
+    /// Live 开关统一入口：同步 photoOutput 的 Live 捕获开关，
+    /// 并按联动规则重申防抖（照片 Live 开才生效/关则关闭）。
     func setLivePhotoEnabled(_ enabled: Bool) {
         guard enabled != livePhotoEnabled else { return }
         livePhotoEnabled = enabled
         BootLog.write("setLivePhotoEnabled \(enabled)")
-        sessionQueue.async { self.queueLiveEnabled = enabled }
+        sessionQueue.async {
+            self.queueLiveEnabled = enabled
+            guard self.isConfigured else { return }
+            self.session.beginConfiguration()
+            if self.photoOutput.isLivePhotoCaptureSupported {
+                self.photoOutput.isLivePhotoCaptureEnabled = enabled
+            }
+            self.applyStabilization(self.effectiveStabilization, notify: false)
+            self.session.commitConfiguration()
+            BootLog.write("live output supported=\(self.photoOutput.isLivePhotoCaptureSupported) enabled=\(self.photoOutput.isLivePhotoCaptureEnabled)")
+        }
     }
 
     // MARK: 配置
@@ -599,14 +623,15 @@ final class CameraManager: NSObject, ObservableObject {
         if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
         BootLog.write("configure: outputs added")
         // 输出已挂上会话后再设 format / maxPhotoDimensions，避免未连接时设置抛异常
-        Self.applyFormat(to: device, photoOutput: photoOutput, resolution: queueResolution)
+        Self.applyFormat(to: device, photoOutput: photoOutput, resolution: queueResolution, preferLive: queueLiveEnabled && !queueRawEnabled)
         refreshCapabilities(device: device)
         BootLog.write("configure: format applied maxPhoto=\(photoOutput.maxPhotoDimensions.width)x\(photoOutput.maxPhotoDimensions.height)")
 
         // Live Photo 真支持（设备支持时）
         if photoOutput.isLivePhotoCaptureSupported {
-            photoOutput.isLivePhotoCaptureEnabled = true
+            photoOutput.isLivePhotoCaptureEnabled = queueLiveEnabled
         }
+        BootLog.write("live supported=\(photoOutput.isLivePhotoCaptureSupported) enabled=\(photoOutput.isLivePhotoCaptureEnabled)")
         // HDR：iOS 17 上照片 HDR 由系统 Smart HDR + 质量优先共同决定，
         // 拍照时 photoQualityPrioritization = .quality 即开启最强 HDR/Deep Fusion。
         photoOutput.maxPhotoQualityPrioritization = .quality
@@ -643,12 +668,21 @@ final class CameraManager: NSObject, ObservableObject {
     @discardableResult
     private static func applyFormat(to device: AVCaptureDevice,
                                     photoOutput: AVCapturePhotoOutput,
-                                    resolution: PhotoResolution) -> CMVideoDimensions? {
-        let candidates = device.formats.filter { format in
+                                    resolution: PhotoResolution,
+                                    preferLive: Bool = true) -> CMVideoDimensions? {
+        var candidates = device.formats.filter { format in
             let video = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             return !format.videoSupportedFrameRateRanges.isEmpty
                 && video.width >= 1280 && video.height >= 720
                 && !format.supportedMaxPhotoDimensions.isEmpty
+        }
+        // Live 不生效根源之一：高像素 format 常不支持 Live Photo，
+        // 旧评分不看此项，选中的 format 让 isLivePhotoCaptureSupported
+        // 为 false，Live 静默失效。Live 开时优先只在支持 Live 的
+        // format 里选（无一支持才退回全池，拍照不中断）。
+        if preferLive {
+            let livePool = candidates.filter { $0.isLivePhotoCaptureSupported }
+            if !livePool.isEmpty { candidates = livePool }
         }
         let pool = candidates.isEmpty ? device.formats : candidates
         // 每个 (format, 尺寸) 打分：与目标像素的相对偏差越小越好；
@@ -732,7 +766,8 @@ final class CameraManager: NSObject, ObservableObject {
             let oldDim = self.photoOutput.maxPhotoDimensions
             self.session.beginConfiguration()
             let applied = Self.applyFormat(to: device, photoOutput: self.photoOutput,
-                                           resolution: target)
+                                           resolution: target,
+                                           preferLive: self.queueLiveEnabled && !self.queueRawEnabled)
             if applied == nil {
                 // 回退：恢复原 format 与尺寸
                 do {
@@ -745,6 +780,9 @@ final class CameraManager: NSObject, ObservableObject {
             // format 变化后 RAW 可用性可能变，重新探测；ProRAW 开关保持一致
             if self.photoOutput.isAppleProRAWSupported {
                 self.photoOutput.isAppleProRAWEnabled = self.queueRawEnabled
+            }
+            if self.photoOutput.isLivePhotoCaptureSupported {
+                self.photoOutput.isLivePhotoCaptureEnabled = self.queueLiveEnabled
             }
             // format 变化后防抖支持可能变，重新应用实际等级（不支持时降级提示）
             self.applyStabilization(self.effectiveStabilization, notify: true)
@@ -909,7 +947,8 @@ final class CameraManager: NSObject, ObservableObject {
         device = newDevice
         currentPosition = newPosition
         if Self.applyFormat(to: newDevice, photoOutput: photoOutput,
-                            resolution: queueResolution) == nil {
+                            resolution: queueResolution,
+                            preferLive: queueLiveEnabled && !queueRawEnabled) == nil {
             for fallback in [PhotoResolution.mp24, .mp12]
             where Self.applyFormat(to: newDevice, photoOutput: photoOutput,
                                    resolution: fallback) != nil {
@@ -922,8 +961,9 @@ final class CameraManager: NSObject, ObservableObject {
         }
         refreshCapabilities(device: newDevice)
         if photoOutput.isLivePhotoCaptureSupported {
-            photoOutput.isLivePhotoCaptureEnabled = true
+            photoOutput.isLivePhotoCaptureEnabled = queueLiveEnabled
         }
+        BootLog.write("live supported=\(photoOutput.isLivePhotoCaptureSupported) enabled=\(photoOutput.isLivePhotoCaptureEnabled)")
         if photoOutput.isAppleProRAWSupported {
             photoOutput.isAppleProRAWEnabled = queueRawEnabled
         }
@@ -970,6 +1010,9 @@ final class CameraManager: NSObject, ObservableObject {
                     self.position = newPosition
                     self.isUltraWideActive = false
                     self.zoom = 1.0
+                }
+                if newPosition == .front {
+                    self.setZoom(self.frontWide ? 1.0 : 1.31)
                 }
             }
         }
@@ -1143,8 +1186,18 @@ final class CameraManager: NSObject, ObservableObject {
             self.pendingRawData = nil
             self.pendingLiveURL = nil
             self.expectingRaw = rawFormat != nil
+            if wantLive, self.photoOutput.isLivePhotoCaptureSupported,
+               !self.photoOutput.isLivePhotoCaptureEnabled {
+                self.photoOutput.isLivePhotoCaptureEnabled = true
+            }
             self.expectingLive = wantLive && self.photoOutput.isLivePhotoCaptureSupported
                 && self.photoOutput.isLivePhotoCaptureEnabled
+            BootLog.write("capture live want=\(wantLive) supported=\(self.photoOutput.isLivePhotoCaptureSupported) enabled=\(self.photoOutput.isLivePhotoCaptureEnabled) expecting=\(self.expectingLive)")
+            if wantLive && !self.expectingLive {
+                DispatchQueue.main.async {
+                    self.onVideoMessage?("当前像素档不支持 Live，已拍静态图")
+                }
+            }
             if self.expectingLive {
                 let url = FileManager.default.temporaryDirectory
                     .appendingPathComponent("live-\(UUID().uuidString).mov")
@@ -1392,7 +1445,8 @@ extension CameraManager {
                 }
                 if let device = self.device {
                     Self.applyFormat(to: device, photoOutput: self.photoOutput,
-                                     resolution: self.queueResolution)
+                                     resolution: self.queueResolution,
+                                     preferLive: self.queueLiveEnabled && !self.queueRawEnabled)
                     self.refreshCapabilities(device: device)
                 }
                 self.applyConnectionSettings()

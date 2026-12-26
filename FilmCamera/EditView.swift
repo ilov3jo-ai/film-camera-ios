@@ -109,6 +109,7 @@ struct EditView: View {
                     .ignoresSafeArea()
                 VStack(spacing: spacing) {
                     preview(height: previewHeight)
+                        .padding(.top, 6)   // 图片下移约 1-2mm
                         .overlay(alignment: .top) {
                             // 顶栏固定：44pt 标准导航栏高度锚在预览
                             // 顶部（即安全区顶部、刘海正下方），切换
@@ -117,8 +118,8 @@ struct EditView: View {
                             topBar
                                 .frame(height: 52)
                                 .padding(.horizontal, 12)
-                                // 下移避开刘海边缘，热区够大好点
-                                .padding(.top, 18)
+                                // 再下移顺手好点（Fu：还是靠上）
+                                .padding(.top, 30)
                         }
                         .zIndex(10)
                     panel(height: panelHeight)
@@ -133,7 +134,11 @@ struct EditView: View {
         }
         .ignoresSafeArea()
         .onAppear { scheduleRender() }
-        .onChange(of: stock) { _, _ in scheduleRender() }
+        .onChange(of: stock) { _, _ in
+            // 原片照片进编辑选滤镜即套用：关原片模式让模拟生效
+            if adj.originalMode { adj.originalMode = false }
+            scheduleRender()
+        }
         .onChange(of: adj) { _, _ in scheduleRender() }
         .onChange(of: adj.grain) { _, newValue in
             let linked = 0.3 + 0.5 * min(max(newValue, 0), 1)
@@ -240,7 +245,11 @@ struct EditView: View {
                     Text("模拟强度").font(.footnote).foregroundStyle(.white)
                         .lineLimit(1).minimumScaleFactor(0.8)
                         .frame(width: 68, alignment: .leading)
-                    GuardedSlider(value: $adj.strength, range: 0...1)
+                    GuardedSlider(value: Binding(
+                        get: { adj.strength },
+                        set: { adj.strength = $0
+                               if adj.originalMode { adj.originalMode = false } }),
+                        range: 0...1)
                         .frame(height: 28)
                     Text("\(Int((min(max(adj.strength, 0), 1) * 100).rounded()))")
                         .font(.caption2.monospacedDigit())
@@ -323,7 +332,7 @@ struct EditView: View {
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .liquidGlass(cornerRadius: 999)
                     // 提示语在固定顶栏下方，不遮挡取消/保存
-                .padding(.horizontal, 16).padding(.top, 78)
+                .padding(.horizontal, 16).padding(.top, 92)
             }
         }
     }

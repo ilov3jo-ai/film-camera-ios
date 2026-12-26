@@ -686,6 +686,33 @@ final class FavoriteStocksStore: ObservableObject {
     }
 }
 
+/// 旋转取景框图标（照原相机图手绘）：圆角人像框 + 人头肩剪影 +
+/// 右上/左下双弯箭头，表示旋转构图方向。
+struct RotateFrameIcon: View {
+    var active: Bool = false
+    var body: some View {
+        let color = active ? Color.sunset : Color.white
+        ZStack {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .stroke(color, lineWidth: 1.8)
+                .frame(width: 20, height: 15)
+            VStack(spacing: 1) {
+                Circle().fill(color).frame(width: 5, height: 5)
+                Capsule().fill(color).frame(width: 10, height: 4)
+            }
+            Image(systemName: "arrow.turn.up.right")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(color)
+                .offset(x: 13, y: -11)
+            Image(systemName: "arrow.turn.down.left")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(color)
+                .offset(x: -13, y: 11)
+        }
+        .frame(width: 34, height: 34)
+    }
+}
+
 // MARK: - 风格缩略图条（原生相册「风格」式：实时缩略图、居中选中、圆点指示）
 
 /// 每个胶片/风格用当前照片（编辑页）或取景帧（拍摄页）实时生成小缩略图，
@@ -848,20 +875,18 @@ struct StyleThumbnailStrip: View {
                 toggleFavorite(item, proxy: proxy)
             }
 
-            // 星标：点按切换收藏（收藏置顶），实心落日橙=已收藏。
-            // 热区放大到 32pt（原 24pt 太小易点空/误触缩略图选中）
-            Button {
-                toggleFavorite(item, proxy: proxy)
-            } label: {
-                Image(systemName: isFavorite ? "star.fill" : "star")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(isFavorite ? Color.sunset : .white.opacity(0.55))
-                    .frame(width: 32, height: 32)
-                    .background(.black.opacity(0.35), in: Circle())
-                    .contentShape(Circle())
+            // 星标不常显：长按收藏后才出现星标（置顶标识），
+            // 再长按取消收藏星标消失；不占点按热区、不挡缩略图
+            if isFavorite {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(Color.sunset)
+                    .frame(width: 24, height: 24)
+                    .background(.black.opacity(0.45), in: Circle())
+                    .offset(x: -5, y: -5)
+                    .allowsHitTesting(false)
+                    .accessibilityLabel("已收藏 \(item.name)，长按取消")
             }
-            .offset(x: -6, y: -6)
-            .accessibilityLabel(isFavorite ? "取消收藏 \(item.name)" : "收藏 \(item.name)")
         }
     }
 
@@ -1831,7 +1856,6 @@ struct ContentView: View {
             } else {
                 flashTopButton
                 liveTopButton
-                timerTopButton
                 aspectTopButton
                 formatTopButton
                 hdrTopButton
@@ -1845,12 +1869,18 @@ struct ContentView: View {
         .padding(.horizontal, 6).padding(.top, 6).padding(.bottom, 4)
     }
 
-    /// 防抖按钮：点按循环 关闭->一级->二级->三级；与 Live 解耦，恒可调
+    /// 防抖按钮：照片模式 Live 开才生效（Live 关显示关闭、点按提示）；
+    /// 视频模式恒生效。点按循环 关闭->一级->二级->三级
     private var stabilizationTopButton: some View {
-        let level = camera.stabilization
+        let liveGate = captureMode != .video && !camera.livePhotoEnabled
+        let level = liveGate ? LiveStabilizationLevel.off : camera.stabilization
         return Button {
-            let next = LiveStabilizationLevel(rawValue: (level.rawValue + 1) % 4) ?? .off
-            camera.setStabilization(next)
+            if liveGate {
+                showToast("Live 开启后防抖生效")
+            } else {
+                let next = LiveStabilizationLevel(rawValue: (camera.stabilization.rawValue + 1) % 4) ?? .off
+                camera.setStabilization(next)
+            }
             Haptics.impact(.light)
         } label: {
             VStack(spacing: 1) {
@@ -2037,29 +2067,6 @@ struct ContentView: View {
         .accessibilityLabel("Live Photo")
     }
 
-    /// 定时拍摄按钮（照片模式顶栏）：点按循环 关 -> 3秒 -> 10秒
-    private var timerTopButton: some View {
-        Button {
-            timerSeconds = timerSeconds == 0 ? 3 : (timerSeconds == 3 ? 10 : 0)
-            Haptics.impact(.light)
-            showToast(timerSeconds == 0 ? "定时关"
-                      : "定时 \(timerSeconds) 秒，点快门开始倒计时")
-        } label: {
-            VStack(spacing: 1) {
-                Image(systemName: "timer")
-                    .font(.system(size: 17, weight: .medium))
-                Text(timerSeconds == 0 ? "关" : "\(timerSeconds)s")
-                    .font(.system(size: 10, weight: .semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(timerSeconds == 0 ? .gray : Color.sunset)
-            .frame(width: 40, height: 48)
-            .contentShape(Rectangle())
-        }
-        .accessibilityLabel(timerSeconds == 0 ? "定时拍摄关"
-                            : "定时拍摄 \(timerSeconds) 秒")
-    }
-
     /// 开始倒计时：大数字逐秒显示，结束自动拍（复用 capturePhoto）
     private func startCountdown() {
         cancelCountdown()
@@ -2130,7 +2137,7 @@ struct ContentView: View {
                 Image(systemName: frontLandscapeActive
                       ? "rectangle.ratio.4.to.3" : "rectangle.dashed")
                     .font(.system(size: 17, weight: .medium))
-                Text(frontLandscapeActive ? "4:3横" : aspect.label)
+                Text(frontLandscapeActive ? "4:3" : aspect.label)
                     .font(.system(size: 10, weight: .semibold))
                     .lineLimit(1).minimumScaleFactor(0.8)
             }
@@ -2139,7 +2146,7 @@ struct ContentView: View {
             .contentShape(Rectangle())
         }
         .accessibilityLabel(frontLandscapeActive
-                            ? "前置横构图 4:3横" : "画幅 \(aspect.label)")
+                            ? "前置横构图 4:3" : "画幅 \(aspect.label)")
     }
 
     private var formatTopButton: some View {
@@ -2353,31 +2360,49 @@ struct ContentView: View {
             }
         }
         .overlay(alignment: .bottom) {
-            // 前置画幅双箭头（参考原相机）：仅前置照片模式出现在取景框内，
-            // 朝外=切 4:3 横构图，朝里=回竖构图；后置不出现
+            // 前置双钮（照原相机图）：左=双箭头扩/收视野（广角全幅/
+            // 裁切收窄），右=旋转取景框（人像框+双弯箭头，切竖/横构图）。
+            // 仅前置照片模式；后置不出现。原前置 1× 胶囊已取消。
             if camera.position == .front && captureMode == .photo
                 && camera.state == .running && !anyPanelOpen && !showAperturePanel {
-                Button {
-                    withAnimation(glassSpring) {
-                        camera.setFrontLandscapeSim(!camera.frontLandscapeSim)
+                HStack(spacing: 14) {
+                    Button {
+                        camera.setFrontWide(!camera.frontWide)
+                        Haptics.impact(.light)
+                        showToast(camera.frontWide
+                                  ? "扩大视野 · 广角全幅"
+                                  : "收窄视野 · 裁切放大")
+                    } label: {
+                        Image(systemName: camera.frontWide
+                              ? "arrow.down.right.and.arrow.up.left"
+                              : "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(camera.frontWide ? Color.sunset : .white)
+                            .frame(width: 48, height: 48)
+                            .background(.black.opacity(0.45), in: Circle())
+                            .liquidGlass(cornerRadius: 999, interactive: true)
+                            .contentShape(Circle())
                     }
-                    Haptics.impact(.light)
-                    showToast(camera.frontLandscapeSim
-                              ? "4:3横构图" : "竖构图 \(aspect.label)")
-                } label: {
-                    Image(systemName: frontLandscapeActive
-                          ? "arrow.down.right.and.arrow.up.left"
-                          : "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(frontLandscapeActive ? Color.sunset : .white)
-                        .frame(width: 42, height: 42)
-                        .liquidGlass(cornerRadius: 999, interactive: true)
-                        .contentShape(Circle())
+                    .accessibilityLabel(camera.frontWide ? "收窄视野" : "扩大视野")
+                    Button {
+                        withAnimation(glassSpring) {
+                            camera.setFrontLandscapeSim(!camera.frontLandscapeSim)
+                        }
+                        Haptics.impact(.light)
+                        showToast(camera.frontLandscapeSim
+                                  ? "4:3 构图" : "竖构图 \(aspect.label)")
+                    } label: {
+                        RotateFrameIcon(active: frontLandscapeActive)
+                            .frame(width: 48, height: 48)
+                            .background(.black.opacity(0.45), in: Circle())
+                            .liquidGlass(cornerRadius: 999, interactive: true)
+                            .contentShape(Circle())
+                    }
+                    .accessibilityLabel(frontLandscapeActive
+                                        ? "切回竖构图" : "旋转取景框")
                 }
                 .padding(.bottom, (height - previewHeight) / 2 + 66)
                 .transition(.opacity)
-                .accessibilityLabel(frontLandscapeActive
-                                    ? "切回竖构图" : "切 4:3 横构图")
             }
         }
         .contentShape(Rectangle())
@@ -2482,10 +2507,17 @@ struct ContentView: View {
     }
 
     /// 变焦胶囊 .5 / 1× / 2 / 5（按设备镜头：无超广角不显示 .5，前置只有 1×）
-    private var zoomCapsule: some View {
-        let stops: [CGFloat] = camera.position == .front
-            ? [1]
-            : (camera.hasUltraWide ? [0.5, 1, 2, 5] : [1, 2, 5])
+    @ViewBuilder private var zoomCapsule: some View {
+        if camera.position == .front {
+            // 前置不用 1× 胶囊：扩/收视野+旋转取景框双钮在取景内
+            EmptyView()
+        } else {
+            backZoomCapsule
+        }
+    }
+
+    private var backZoomCapsule: some View {
+        let stops: [CGFloat] = camera.hasUltraWide ? [0.5, 1, 2, 5] : [1, 2, 5]
         return HStack(spacing: 2) {
             ForEach(stops, id: \.self) { stop in
                 let selected = abs(camera.zoom - stop) < 0.26
@@ -2874,7 +2906,7 @@ struct ContentView: View {
     private var controlPanel: some View {
         VStack {
             Spacer()
-            VStack(spacing: 14) {
+            VStack(spacing: 10) {
                 // 拖拽把手：上拉展开三级，下拉收回二级/关闭
                 Capsule().fill(.white.opacity(0.35)).frame(width: 44, height: 5)
                     .frame(maxWidth: .infinity).frame(height: 18)
@@ -2913,10 +2945,9 @@ struct ContentView: View {
                         }
                         .frame(maxHeight: 540)
                     } else {
-                        ScrollView(showsIndicators: false) {
-                            controlPanelBody
-                        }
-                        .frame(maxHeight: 540)
+                        // 胶片页按内容自然高度收紧，不撑满留空缺
+                        // （水印/时间戳移走后下方曾空一大块）
+                        controlPanelBody
                     }
                 }
 
@@ -2925,7 +2956,7 @@ struct ContentView: View {
                         .font(.caption2).foregroundStyle(.white.opacity(0.45))
                 }
             }
-            .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 18)
+            .padding(.horizontal, 18).padding(.top, 6).padding(.bottom, 12)
             .background(Color.black.opacity(0.82),
                         in: RoundedRectangle(cornerRadius: 34, style: .continuous))
             .liquidGlass(cornerRadius: 34)
@@ -3052,7 +3083,7 @@ struct ContentView: View {
 
     /// 胶片与质感合并一页：风格/强度/质感/颗粒/导入 LUT
     private var controlPanelBody: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 10) {
             StyleThumbnailStrip(
                 stock: $stock, adj: adj, cubeCache: cubeCache,
                 baseImage: drawerSnapshot, refreshToken: drawerSnapshotToken,
@@ -3928,14 +3959,22 @@ struct VersionNotesView: View {
             "调色盘等比例缩小为正方形居中，不再横向拉长",
             "编辑页取消/保存下移避开刘海，按钮加大好点",
             "一键预设「亮堂」改名「原生」（原生 / 油润 / 胶片）",
+            "顶部定时按钮取消，顶栏更宽松",
+            "前置取消 1×：双箭头扩/收视野 + 旋转取景框双钮，画幅 4:3 不带「横」字",
+            "编辑取消/保存再下移，图片下移一点，顺手好点",
         ]),
         ("设置", [
             "水印/时间戳只在设置里出现，默认关闭",
             "颗粒调节只在质感「颗粒」按钮点亮时出现，只留一个调节",
+            "Live 生效修复：格式优先选支持 Live 的，导出配对标识齐全；照片防抖 Live 开才生效、关则关闭，视频防抖不变",
+            "原片照片进编辑选滤镜即套用",
+            "光圈虚化升级：人像分割景深，主体清晰背景虚化",
         ]),
         ("色彩", [
             "新增模拟相机：华为 P9 徕卡（徕卡标准 / 徕卡鲜艳），照成品图分析烘焙，满格不过艳",
             "收藏风格置顶修复：星标后风格条/相机条即时同步，自动滚到最前可见",
+            "滤镜星标不常显，长按收藏才加星标置顶",
+            "六点菜单胶片页收紧，不再留空缺",
         ]),
     ]
 
@@ -3958,7 +3997,6 @@ struct VersionNotesView: View {
             "前置取景框内选画幅，横屏前置改 4:3，双箭头按钮切换竖/横构图，横屏前置选项只在前置出现",
             "照片方向彻底修复：保存像素转正、元数据不冲突",
             "按住取景框看原图，松手恢复模拟",
-            "定时拍摄 3 秒 / 10 秒，倒计时可取消",
             "取景只套色彩，颗粒暗角拍后加：更顺、少发热",
         ]),
         ("相册", [

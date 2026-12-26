@@ -1,5 +1,6 @@
 import CoreImage
 import UIKit
+import Vision
 
 /// 胶片模拟管线：取景预览、拍照成片、相册导入、Live Photo 视频共用同一条管线，
 /// 保证所见即所得。思路借鉴开源物理模拟项目 spektrafilm / Lumière：
@@ -50,7 +51,7 @@ final class FilmProcessor {
                     kCIInputRadiusKey: max(1.5, extent.width / 900.0),
                     kCIInputIntensityKey: 0.65])
             }
-            out = applyAperture(out, adj: adj, extent: extent)
+            out = applyAperture(out, adj: adj, extent: extent, preview: preview)
             if zebra { out = applyZebra(out, extent: extent) }
             return checkedSize(out, extent: extent, stage: "original")
         }
@@ -200,7 +201,7 @@ final class FilmProcessor {
 
         // 9.6) 模拟光圈（ƒ 按钮，仿原生景深控制）：f 值越小边缘虚化越强，
         // 中心保持清晰；f/8 及以上不处理（最自然全清晰）
-        img = applyAperture(img, adj: adj, extent: extent)
+        img = applyAperture(img, adj: adj, extent: extent, preview: preview)
 
         // 10) 颗粒（独立开关，可叠加任意质感；强度沿用参数面板数值）：随机噪声 → 单色 → 按亮度加权（中间调最明显，模拟卤化银统计）
         let grainAmount = (!preview && adj.grainEnabled && adj.texture == .grain)
@@ -374,44 +375,90 @@ final class FilmProcessor {
         return out
     }
 
-    /// 模拟光圈景深（真有效）：径向渐变遮罩混合高斯模糊层，中心主体
-    /// 保持清晰、边缘/背景虚化。管线签名没有深度图输入（预览帧与成片
-    /// 都不带），故用径向 mask 近似仿原生 ƒ 景深滑杆；以后若接入
-    /// 深度图，在此替换 mask 来源即可，强度映射不变。
-    /// 映射（log2 光圈档位）：f/8 及以上 amount=0 基本全清晰不处理；
-    /// f/5.6 轻微、f/4 明显、f/2.8 强、f/1.4 边缘近乎全虚。
-    /// 半径与遮罩 alpha 相对 extent 计算，预览（~960px 宽）与成片
-    /// （全分辨率）走同一函数、观感一致。
+    /// 模拟光圈景深（系统级感）：Vision 人像分割出主体 mask，
+    /// CIMaskedVariableBlur 按 mask 变半径虚化背景（主体清晰、
+    /// 背景渐虚，边缘羽化），仿原生人像景深；无人物/分割失败
+    /// 回退径向渐变 mask。f/8+ 全清晰零开销，f 越小虚化越强。
+    /// 预览用快速分割、成片用均衡分割，观感一致不卡取景。
     private func applyAperture(_ img: CIImage, adj: FilmAdjustments,
-                               extent: CGRect) -> CIImage {
+                               extent: CGRect, preview: Bool = false) -> CIImage {
         let f = min(max(adj.aperture, 1.4), 16)
-        guard f < 7.9 else { return img }   // f/8+ 全清晰，零开销
-        // f/1.4 -> 1（最虚），f/8 -> 0，按档位线性
+        guard f < 7.9 else { return img }
         let amount = CGFloat((log2(8.0) - log2(f)) / (log2(8.0) - log2(1.4)))
         let maxSide = max(extent.width, extent.height)
         let minSide = min(extent.width, extent.height)
-        // 模糊半径：f/1.4 约长边 2.4%（成片 ~190px、预览 ~30px，肉眼
-        // 明显），f/4 约 1%，f/5.6 约 0.6%；指数让小光圈段变化更陡。
-        let radius = maxSide * (0.003 + 0.021 * pow(amount, 1.2))
-        let blurred = img.clampedToExtent()
-            .applyingFilter("CIGaussianBlur",
-                            parameters: [kCIInputRadiusKey: radius])
-            .cropped(to: extent)
-        // 径向遮罩：中心 27% 短边内 alpha 0（主体不糊），向外渐变到
-        // 四角附近 alpha 峰值（f/1.4≈0.97 近乎全虚，f/4≈0.5，f/5.6≈0.26）
-        let peakAlpha = min(0.97, amount * 1.25)
-        let cornerDistance = hypot(extent.width, extent.height) / 2
-        guard let mask = CIFilter(name: "CIRadialGradient", parameters: [
-            "inputCenter": CIVector(x: extent.midX, y: extent.midY),
-            "inputRadius0": minSide * 0.27,
-            "inputRadius1": cornerDistance * 0.95,
-            "inputColor0": CIColor(red: 0, green: 0, blue: 0, alpha: 0),
-            "inputColor1": CIColor(red: 0, green: 0, blue: 0, alpha: peakAlpha)])?.outputImage
-        else { return img }
-        let keyed = blurred.applyingFilter("CIBlendWithAlphaMask", parameters: [
-            kCIInputBackgroundImageKey: img,
-            "inputMaskImage": mask.cropped(to: extent)])
-        return keyed.cropped(to: extent)
+        let radius = maxSide * (0.004 + 0.020 * pow(amount, 1.2))
+        // 背景虚化 mask：白=虚化最强。有人像用分割反相 mask，
+        // 羽化边缘防抠图感；无人像用径向渐变（中心清、四角虚）
+        let blurMask: CIImage
+        if let person = personMask(for: img, extent: extent, fast: preview) {
+            let feather = max(2, minSide * 0.006)
+            let soft = person.clampedToExtent()
+                .applyingFilter("CIGaussianBlur",
+                                parameters: [kCIInputRadiusKey: feather])
+                .cropped(to: extent)
+            // 反相：人物区 -> 0（不虚），背景 -> amount 峰值
+            blurMask = soft.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: -amount, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: -amount, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: -amount, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputBiasVector": CIVector(x: amount, y: amount, z: amount, w: 1)])
+                .cropped(to: extent)
+        } else {
+            let cornerDistance = hypot(extent.width, extent.height) / 2
+            guard let radial = CIFilter(name: "CIRadialGradient", parameters: [
+                "inputCenter": CIVector(x: extent.midX, y: extent.midY),
+                "inputRadius0": minSide * 0.27,
+                "inputRadius1": cornerDistance * 0.95,
+                "inputColor0": CIColor(red: 0, green: 0, blue: 0, alpha: 1),
+                "inputColor1": CIColor(red: amount, green: amount,
+                                       blue: amount, alpha: 1)])?.outputImage
+            else { return img }
+            blurMask = radial.cropped(to: extent)
+        }
+        let blurred = img.clampedToExtent().applyingFilter(
+            "CIMaskedVariableBlur", parameters: [
+                kCIInputRadiusKey: radius,
+                "inputMask": blurMask])
+        return blurred.cropped(to: extent)
+    }
+
+    /// Vision 人像分割 mask（白=人物），缩放对齐 extent；
+    /// 无人物或失败返回 nil（调用方回退径向）。分割在降采样图上跑，
+    /// 预览/成片都不拖慢。
+    private func personMask(for img: CIImage, extent: CGRect,
+                            fast: Bool) -> CIImage? {
+        let request = VNGeneratePersonSegmentationRequest()
+        request.qualityLevel = fast ? .fast : .balanced
+        request.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        // 降采样到长边 640 再分割，mask 本就低频
+        var small = img
+        let maxSide = max(extent.width, extent.height)
+        if maxSide > 640 {
+            let s = 640 / maxSide
+            small = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        }
+        let handler = VNImageRequestHandler(ciImage: small, orientation: .up)
+        guard (try? handler.perform([request])) != nil,
+              let buffer = request.results?.first?.pixelBuffer else { return nil }
+        var mask = CIImage(cvPixelBuffer: buffer)
+        // Vision mask 为左上原点，CI 为左下原点：先上下翻转再对齐，
+        // 否则人物上下颠倒、主体反而被虚化
+        let rawExtent = mask.extent
+        mask = mask.transformed(by: CGAffineTransform(scaleX: 1, y: -1))
+            .transformed(by: CGAffineTransform(
+                translationX: 0, y: rawExtent.minY + rawExtent.maxY))
+        // mask 尺寸/原点对齐 extent
+        let me = mask.extent
+        guard me.width > 0, me.height > 0 else { return nil }
+        mask = mask.transformed(by: CGAffineTransform(
+            scaleX: extent.width / me.width,
+            y: extent.height / me.height))
+            .transformed(by: CGAffineTransform(
+                translationX: extent.minX - mask.extent.minX,
+                y: extent.minY - mask.extent.minY))
+        return mask.cropped(to: extent)
     }
 
     private func blend(_ top: CIImage, over base: CIImage,
