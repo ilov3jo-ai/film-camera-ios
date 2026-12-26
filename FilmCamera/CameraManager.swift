@@ -35,14 +35,19 @@ enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
         case .off: return .off
         case .level1: return .cinematic
         case .level2: return .cinematicExtended
-        case .level3: return .cinematicExtendedEnhanced
+        case .level3:
+            if #available(iOS 18.0, *) { return .cinematicExtendedEnhanced }
+            return .cinematicExtended
         }
     }
     init(mode: AVCaptureVideoStabilizationMode) {
+        if #available(iOS 18.0, *), mode == .cinematicExtendedEnhanced {
+            self = .level3
+            return
+        }
         switch mode {
         case .standard, .cinematic: self = .level1
         case .cinematicExtended: self = .level2
-        case .cinematicExtendedEnhanced: self = .level3
         default: self = .off
         }
     }
@@ -372,6 +377,7 @@ final class CameraManager: NSObject, ObservableObject {
     func setOriginalMode(_ original: Bool, sharpeningEnabled sharpen: Bool) {
         originalMode = original
         sharpeningEnabled = sharpen
+        let frontSim = frontLandscapeSim
         sessionQueue.async {
             self.queueOriginalMode = original
             self.queueSharpeningEnabled = sharpen
@@ -486,6 +492,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.queueLiveEnabled = live
             self.queueOriginalMode = original
             self.queueSharpeningEnabled = sharpen
+            self.queueFrontLandscapeSim = frontSim
         }
     }
 
