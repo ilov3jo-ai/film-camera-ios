@@ -987,21 +987,36 @@ struct ContentView: View {
                     }
                 }
                 Spacer()
-                // RAW/ProRAW 开关（不支持时置灰）
-                Button {
-                    camera.setRawEnabled(!camera.rawEnabled)
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    showToast(camera.rawEnabled ? "RAW 开（拍后可重新影调）" : "RAW 关")
-                } label: {
-                    Text("RAW")
-                        .font(.caption.bold())
-                        .foregroundStyle(camera.rawEnabled ? .black : .white.opacity(0.8))
-                        .padding(.horizontal, 12).padding(.vertical, 6)
-                        .background(camera.rawEnabled ? Color.orange : Color.white.opacity(0.10),
-                                    in: Capsule())
+                // 格式选择：普通 / RAW，每拍可自由切换（RAW 不支持时置灰）
+                // RAW 保存两张：胶片成片 + 原始 RAW；普通只存胶片成片
+                HStack(spacing: 4) {
+                    Button {
+                        camera.setRawEnabled(false)
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        showToast("普通格式（只存胶片成片）")
+                    } label: {
+                        Text("普通")
+                            .font(.caption.bold())
+                            .foregroundStyle(!camera.rawEnabled ? .black : .white.opacity(0.8))
+                            .padding(.horizontal, 11).padding(.vertical, 6)
+                            .background(!camera.rawEnabled ? Color.yellow : Color.white.opacity(0.10),
+                                        in: Capsule())
+                    }
+                    Button {
+                        camera.setRawEnabled(true)
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        showToast(camera.rawEnabled ? "RAW（存胶片成片 + RAW 原片两张）" : "当前不支持 RAW")
+                    } label: {
+                        Text("RAW")
+                            .font(.caption.bold())
+                            .foregroundStyle(camera.rawEnabled ? .black : .white.opacity(0.8))
+                            .padding(.horizontal, 11).padding(.vertical, 6)
+                            .background(camera.rawEnabled ? Color.orange : Color.white.opacity(0.10),
+                                        in: Capsule())
+                    }
+                    .disabled(!camera.rawSupported)
+                    .opacity(camera.rawSupported ? 1 : 0.35)
                 }
-                .disabled(!camera.rawSupported)
-                .opacity(camera.rawSupported ? 1 : 0.35)
                 // 胶片抽屉呼出按钮
                 Button {
                     openFilmDrawer()

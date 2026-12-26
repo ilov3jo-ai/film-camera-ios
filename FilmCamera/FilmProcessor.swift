@@ -130,10 +130,8 @@ final class FilmProcessor {
                                        parameters: [kCIInputBackgroundImageKey: input])
                 .cropped(to: extent)
         }
-        // 9.4) 默认轻微柔和（Fu 要求：不要锐化）——参考早期 iPhone 照片的
-        // 自然质感：不过度锐利、边缘柔和。小半径高斯低比例混合，
-        // 预览/成片/Live 同一管线，所见即所得；颗粒在其后叠加保持自然。
-        img = applySoftening(img, extent: extent, alpha: 0.22, radiusRatio: 0.0012)
+        // 9.4) 最自然状态：不锐化、也不刻意柔和，默认不做任何清晰度处理。
+        // 只有用户主动选质感「柔肤/胶片」档时才降锐（见 applyTexture）。
 
         // 9.5) 质感（原生摄影风格）：在影调强度混合之后独立叠加，
         // 与胶片影调/参数面板共存不冲突
@@ -233,7 +231,7 @@ final class FilmProcessor {
             return highlights.applyingFilter("CIScreenBlendMode",
                 parameters: [kCIInputBackgroundImageKey: img]).cropped(to: extent)
         case .film:
-            // 进一步降锐（叠加在默认柔和之上）+ 高反差边缘轻微 halation
+            // 用户主动选「胶片」质感才降锐 + 高反差边缘轻微 halation
             let blurred = img.clampedToExtent()
                 .applyingFilter("CIGaussianBlur",
                                 parameters: [kCIInputRadiusKey: maxSide * 0.0026 * (0.4 + t)])
@@ -255,17 +253,6 @@ final class FilmProcessor {
                 parameters: [kCIInputBackgroundImageKey: out]).cropped(to: extent)
             return out
         }
-    }
-
-    /// 柔和化：小半径高斯模糊低比例混合，压掉数码锐边（无任何锐化）
-    private func applySoftening(_ img: CIImage, extent: CGRect,
-                                alpha: CGFloat, radiusRatio: CGFloat) -> CIImage {
-        let maxSide = max(extent.width, extent.height)
-        let blurred = img.clampedToExtent()
-            .applyingFilter("CIGaussianBlur",
-                            parameters: [kCIInputRadiusKey: maxSide * radiusRatio])
-            .cropped(to: extent)
-        return blend(blurred, over: img, alpha: alpha, extent: extent)
     }
 
     private func blend(_ top: CIImage, over base: CIImage,

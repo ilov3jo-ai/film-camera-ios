@@ -13,6 +13,9 @@ enum PhotoSaver {
 
     /// 保存胶片处理后的静态图；如有 Live 视频，先把视频也套同一胶片管线再成对保存，
     /// 这样长按 Live Photo 时动态部分与静态图影调一致。
+    /// RAW 模式保存两张独立资产：一张带胶片模拟的成片，一张原始 RAW
+    /// （不带任何胶片效果、数据原样写入），相册里两张都可见、可各自后期。
+    /// 普通格式 rawData 为 nil，只存胶片成片一张。
     static func save(stillJPEG: Data, liveMovieURL: URL?,
                      stock: FilmStock, adj: FilmAdjustments, cubeLUT: CubeLUT?,
                      rawData: Data? = nil) async throws {
@@ -22,18 +25,20 @@ enum PhotoSaver {
                                                      adj: adj, cubeLUT: cubeLUT)
         }
         try await PHPhotoLibrary.shared().performChanges {
+            // 第一张：带胶片模拟的成片（+ Live 配对视频）
             let request = PHAssetCreationRequest.forAsset()
             request.addResource(with: .photo, data: stillJPEG, options: nil)
-            if let rawData {
-                // RAW/ProRAW 原片作为 alternate 资源与成片成对保存（相册里可切换查看）
-                let rawOptions = PHAssetResourceCreationOptions()
-                rawOptions.originalFilename = "FilmCamera-RAW.dng"
-                request.addResource(with: .alternatePhoto, data: rawData, options: rawOptions)
-            }
             if let movie = processedMovie ?? liveMovieURL {
                 let options = PHAssetResourceCreationOptions()
                 options.shouldMoveFile = false
                 request.addResource(with: .pairedVideo, fileURL: movie, options: options)
+            }
+            // 第二张：原始 RAW 原片，独立资产，不套任何效果
+            if let rawData {
+                let rawRequest = PHAssetCreationRequest.forAsset()
+                let rawOptions = PHAssetResourceCreationOptions()
+                rawOptions.originalFilename = "FilmCamera-RAW.dng"
+                rawRequest.addResource(with: .photo, data: rawData, options: rawOptions)
             }
         }
     }

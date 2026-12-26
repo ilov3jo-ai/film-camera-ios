@@ -15,7 +15,6 @@ struct EditView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var previewImage: UIImage?
-    @State private var saveRawOriginal = true
     @State private var isSaving = false
     @State private var toast: String?
     @State private var renderTask: Task<Void, Never>?
@@ -149,14 +148,14 @@ struct EditView: View {
                 VStack(spacing: 14) {
                     parameterPanel
                     if capture.rawData != nil {
-                        Toggle(isOn: $saveRawOriginal) {
-                            Label("同时保存 RAW 原片", systemImage: "doc.badge.gearshape")
-                                .font(.subheadline)
-                        }
-                        .tint(.orange)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 18).padding(.vertical, 12)
-                        .liquidGlass(cornerRadius: 22)
+                        // RAW 模式固定保存两张：胶片成片 + 原始 RAW（无效果）
+                        Label("将保存两张：胶片成片 + RAW 原片（无效果，可后期重调）",
+                              systemImage: "doc.on.doc")
+                            .font(.subheadline)
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 18).padding(.vertical, 12)
+                            .liquidGlass(cornerRadius: 22)
                     }
                 }
             }
@@ -287,7 +286,8 @@ struct EditView: View {
         let base = baseImage
         let currentStock = stock, currentAdj = adj, lut = cubeLUT
         let liveURL = capture.liveURL
-        let rawData = (capture.rawData != nil && saveRawOriginal) ? capture.rawData : nil
+        // RAW 模式必存原片：编辑只生成新成片，RAW 数据原样保存、永不被覆盖
+        let rawData = capture.rawData
         Task.detached(priority: .userInitiated) {
             _ = await PhotoSaver.requestAuthorization()
             let processed = FilmProcessor.shared.process(
