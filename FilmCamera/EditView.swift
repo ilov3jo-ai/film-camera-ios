@@ -44,6 +44,7 @@ struct EditView: View {
                     VStack(spacing: 16) {
                         preview
                         filmPicker
+                        texturePanel
                         parameterPanel
                         if capture.rawData != nil {
                             Toggle(isOn: $saveRawOriginal) {
@@ -99,7 +100,7 @@ struct EditView: View {
             RoundedRectangle(cornerRadius: 26, style: .continuous)
                 .strokeBorder(.white.opacity(0.18), lineWidth: 1))
         .overlay(alignment: .bottomLeading) {
-            Text("\(stock.name) · 强度 \(Int(adj.strength * 100))")
+            Text("\(stock.name) · \(adj.texture.label)质感\(adj.grainEnabled ? " · 颗粒" : "")")
                 .font(.caption.bold()).foregroundStyle(.white)
                 .padding(.horizontal, 12).padding(.vertical, 6)
                 .liquidGlass(cornerRadius: 999)
@@ -143,6 +144,18 @@ struct EditView: View {
                 .padding(.vertical, 4)
             }
             Text(stock.note).font(.caption).foregroundStyle(.white.opacity(0.55))
+        }
+        .padding(16)
+        .liquidGlass(cornerRadius: 26)
+    }
+
+    // MARK: 质感+颗粒（与拍摄页同一原生形式）
+
+    private var texturePanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("质感", systemImage: "camera.aperture")
+                .font(.subheadline.bold()).foregroundStyle(.white)
+            TextureControlsView(adj: $adj)
         }
         .padding(16)
         .liquidGlass(cornerRadius: 26)

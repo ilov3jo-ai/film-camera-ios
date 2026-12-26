@@ -111,8 +111,27 @@ final class FilmProcessor {
                 .cropped(to: extent)
         }
 
-        // 7) 颗粒：随机噪声 → 单色 → 按亮度加权（中间调最明显，模拟卤化银统计）
-        let grainAmount = stock.grain * adj.grain * 2
+        // 8) 暗角
+        if adj.vignette > 0.01 {
+            img = img.applyingFilter("CIVignette", parameters: [
+                kCIInputIntensityKey: adj.vignette * 1.6,
+                kCIInputRadiusKey: max(extent.width, extent.height) * 0.75])
+        }
+
+        // 9) 总强度混合
+        if adj.strength < 0.999 {
+            let faded = img.applyingFilter("CIColorMatrix", parameters: [
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: adj.strength)])
+            img = faded.applyingFilter("CISourceOverCompositing",
+                                       parameters: [kCIInputBackgroundImageKey: input])
+                .cropped(to: extent)
+        }
+        // 9.5) 质感（原生摄影风格）：在影调强度混合之后独立叠加，
+        // 与胶片影调/参数面板共存不冲突
+        img = applyTexture(img, adj: adj, extent: extent)
+
+        // 10) 颗粒（独立开关，可叠加任意质感；强度沿用参数面板数值）：随机噪声 → 单色 → 按亮度加权（中间调最明显，模拟卤化银统计）
+        let grainAmount = adj.grainEnabled ? stock.grain * adj.grain * 2 : 0
         if grainAmount > 0.01 {
             guard var noise = CIFilter(name: "CIRandomGenerator")?.outputImage else {
                 return img.cropped(to: extent)
@@ -134,22 +153,74 @@ final class FilmProcessor {
                 .cropped(to: extent)
         }
 
-        // 8) 暗角
-        if adj.vignette > 0.01 {
-            img = img.applyingFilter("CIVignette", parameters: [
-                kCIInputIntensityKey: adj.vignette * 1.6,
-                kCIInputRadiusKey: max(extent.width, extent.height) * 0.75])
-        }
-
-        // 9) 总强度混合
-        if adj.strength < 0.999 {
-            let faded = img.applyingFilter("CIColorMatrix", parameters: [
-                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: adj.strength)])
-            img = faded.applyingFilter("CISourceOverCompositing",
-                                       parameters: [kCIInputBackgroundImageKey: input])
-                .cropped(to: extent)
-        }
         return img.cropped(to: extent)
+    }
+
+
+    // MARK: - 质感（标准/柔肤/光晕/胶片）
+
+    private func applyTexture(_ img: CIImage, adj: FilmAdjustments,
+                              extent: CGRect) -> CIImage {
+        let t = CGFloat(min(max(adj.textureIntensity, 0), 1))
+        guard adj.texture != .standard, t > 0.01 else { return img }
+        let maxSide = max(extent.width, extent.height)
+        switch adj.texture {
+        case .standard:
+            return img
+        case .softSkin:
+            // 轻微降锐/皮肤柔化近似：小半径高斯混合，低强度
+            let blurred = img.clampedToExtent()
+                .applyingFilter("CIGaussianBlur",
+                                parameters: [kCIInputRadiusKey: maxSide * 0.0035 * (0.4 + t)])
+                .cropped(to: extent)
+            return blend(blurred, over: img, alpha: t * 0.45, extent: extent)
+        case .glow:
+            // 高光柔光扩散：提取高光大半径模糊，滤色叠加
+            var highlights = img.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: 1.5, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: 1.5, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 1.5, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+                "inputBiasVector": CIVector(x: -0.62, y: -0.62, z: -0.62, w: 0)])
+            highlights = highlights.clampedToExtent()
+                .applyingFilter("CIGaussianBlur",
+                                parameters: [kCIInputRadiusKey: maxSide * 0.02 * (0.4 + t)])
+                .cropped(to: extent)
+            highlights = highlights.applyingFilter("CIColorMatrix", parameters: [
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: t * 0.85)])
+            return highlights.applyingFilter("CIScreenBlendMode",
+                parameters: [kCIInputBackgroundImageKey: img]).cropped(to: extent)
+        case .film:
+            // 降锐 + 高反差边缘轻微 halation
+            let blurred = img.clampedToExtent()
+                .applyingFilter("CIGaussianBlur",
+                                parameters: [kCIInputRadiusKey: maxSide * 0.0018 * (0.4 + t)])
+                .cropped(to: extent)
+            var out = blend(blurred, over: img, alpha: t * 0.35, extent: extent)
+            var glow = img.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: 1.6, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: 0.55, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 0.25, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+                "inputBiasVector": CIVector(x: -0.85, y: -0.85, z: -0.85, w: 0)])
+            glow = glow.clampedToExtent()
+                .applyingFilter("CIGaussianBlur",
+                                parameters: [kCIInputRadiusKey: maxSide * 0.010 * (0.4 + t)])
+                .cropped(to: extent)
+                .applyingFilter("CIColorMatrix", parameters: [
+                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: t * 0.7)])
+            out = glow.applyingFilter("CIScreenBlendMode",
+                parameters: [kCIInputBackgroundImageKey: out]).cropped(to: extent)
+            return out
+        }
+    }
+
+    private func blend(_ top: CIImage, over base: CIImage,
+                       alpha: CGFloat, extent: CGRect) -> CIImage {
+        let faded = top.applyingFilter("CIColorMatrix", parameters: [
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: alpha)])
+        return faded.applyingFilter("CISourceOverCompositing",
+            parameters: [kCIInputBackgroundImageKey: base]).cropped(to: extent)
     }
 
     // MARK: - 渲染导出

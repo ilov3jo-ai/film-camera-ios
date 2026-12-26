@@ -34,6 +34,117 @@ extension View {
     }
 }
 
+
+// MARK: - 质感+颗粒（原生摄影风格，拍摄页与编辑页共用）
+
+/// 原生形式：四档横排选项 + 刻度强度滑杆 + 分隔线右侧颗粒圆形开关。
+struct TextureControlsView: View {
+    @Binding var adj: FilmAdjustments
+
+    var body: some View {
+        VStack(spacing: 16) {
+            HStack(spacing: 8) {
+                ForEach(TextureStyle.allCases) { style in
+                    Button {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                            adj.texture = style
+                        }
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    } label: {
+                        VStack(spacing: 6) {
+                            Image(systemName: style.icon)
+                                .font(.system(size: 20, weight: .medium))
+                                .frame(width: 52, height: 52)
+                                .foregroundStyle(adj.texture == style ? .black : .white)
+                                .background(adj.texture == style
+                                            ? Color.white : Color.white.opacity(0.12),
+                                            in: Circle())
+                                .overlay(Circle().strokeBorder(
+                                    .white.opacity(adj.texture == style ? 0 : 0.25),
+                                    lineWidth: 1))
+                            Text(style.label)
+                                .font(.caption)
+                                .foregroundStyle(adj.texture == style
+                                                 ? .white : .white.opacity(0.6))
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .accessibilityLabel(style.label)
+                }
+            }
+
+            HStack(spacing: 14) {
+                VStack(spacing: 6) {
+                    HStack {
+                        Text(adj.texture.intensityTitle)
+                            .font(.caption).foregroundStyle(.white.opacity(0.75))
+                        Spacer()
+                        if adj.texture != .standard {
+                            Text("\(Int((adj.textureIntensity * 100).rounded()))")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.75))
+                        }
+                    }
+                    // 刻度式滑杆：刻度线在轨道下方，原生摄影风格样式
+                    VStack(spacing: 2) {
+                        Slider(value: $adj.textureIntensity, in: 0...1)
+                            .tint(.white)
+                        HStack(spacing: 0) {
+                            ForEach(0..<21, id: \.self) { i in
+                                Capsule()
+                                    .fill(.white.opacity(i % 5 == 0 ? 0.55 : 0.28))
+                                    .frame(width: 1.5, height: i % 5 == 0 ? 9 : 5)
+                                if i < 20 { Spacer() }
+                            }
+                        }
+                        .padding(.horizontal, 2)
+                    }
+                    .opacity(adj.texture == .standard ? 0.3 : 1)
+                    .disabled(adj.texture == .standard)
+                }
+
+                Rectangle().fill(.white.opacity(0.18))
+                    .frame(width: 1, height: 64)
+
+                // 颗粒独立开关：圆形按钮，开启高亮，可叠加任意质感
+                Button {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                        adj.grainEnabled.toggle()
+                    }
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                } label: {
+                    VStack(spacing: 6) {
+                        ZStack {
+                            Circle()
+                                .fill(adj.grainEnabled ? Color.white
+                                                       : Color.white.opacity(0.12))
+                                .frame(width: 52, height: 52)
+                                .overlay(Circle().strokeBorder(
+                                    .white.opacity(adj.grainEnabled ? 0 : 0.25),
+                                    lineWidth: 1))
+                            // 六点颗粒纹理
+                            VStack(spacing: 4) {
+                                ForEach(0..<3, id: \.self) { _ in
+                                    HStack(spacing: 4) {
+                                        Circle().frame(width: 4, height: 4)
+                                        Circle().frame(width: 4, height: 4)
+                                    }
+                                }
+                            }
+                            .foregroundStyle(adj.grainEnabled ? .black : .white.opacity(0.7))
+                        }
+                        Text("颗粒")
+                            .font(.caption)
+                            .foregroundStyle(adj.grainEnabled ? .white : .white.opacity(0.6))
+                    }
+                }
+                .accessibilityLabel("颗粒")
+                .accessibilityValue(adj.grainEnabled ? "开" : "关")
+            }
+        }
+    }
+}
+
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
     @State private var stock: FilmStock = FilmStock.all[0]
@@ -46,6 +157,8 @@ struct ContentView: View {
     @State private var appeared = false
     /// 胶片选项默认隐藏，点按钮/上滑呼出玻璃抽屉
     @State private var showFilmDrawer = false
+    /// 质感+颗粒面板（原生 Camera Controls 入口呼出）
+    @State private var showTexturePanel = false
     /// 拍后/导入后进入编辑页
     @State private var editingCapture: CapturedPhoto?
 
@@ -77,6 +190,12 @@ struct ContentView: View {
                 filmDrawer
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .zIndex(5)
+            }
+
+            if showTexturePanel {
+                texturePanel
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(6)
             }
 
             if let toast {
@@ -368,6 +487,89 @@ struct ContentView: View {
             })
     }
 
+
+    // MARK: 质感+颗粒面板（液态玻璃，顶部页签，形式参考原生摄影风格）
+
+    private var texturePanel: some View {
+        VStack {
+            Spacer()
+            VStack(spacing: 16) {
+                Capsule().fill(.white.opacity(0.35)).frame(width: 44, height: 5)
+                // 顶部页签：影调 / 质感（质感选中）
+                HStack(spacing: 6) {
+                    Button {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                            showTexturePanel = false
+                            showFilmDrawer = true
+                        }
+                    } label: {
+                        Text("影调").font(.subheadline.bold())
+                            .foregroundStyle(.white.opacity(0.65))
+                            .padding(.horizontal, 18).padding(.vertical, 7)
+                    }
+                    Text("质感").font(.subheadline.bold()).foregroundStyle(.black)
+                        .padding(.horizontal, 18).padding(.vertical, 7)
+                        .background(Color.white, in: Capsule())
+                    Spacer()
+                    Button {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                            showTexturePanel = false
+                        }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title3).foregroundStyle(.white.opacity(0.55))
+                    }
+                }
+                TextureControlsView(adj: $adj)
+                Text(adj.texture == .standard
+                     ? "标准质感无强度调节，颗粒可独立开启"
+                     : "拖动刻度调节强度，取景实时预览")
+                    .font(.caption2).foregroundStyle(.white.opacity(0.5))
+            }
+            .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 22)
+            .liquidGlass(cornerRadius: 34)
+            .padding(.horizontal, 10).padding(.bottom, 8)
+            .gesture(DragGesture(minimumDistance: 30).onEnded { value in
+                if value.translation.height > 50 {
+                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                        showTexturePanel = false
+                    }
+                }
+            })
+        }
+        .background(Color.black.opacity(0.25).ignoresSafeArea()
+            .onTapGesture {
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                    showTexturePanel = false
+                }
+            })
+    }
+
+    /// 原生 Camera Controls 六点按钮
+    private var textureEntryButton: some View {
+        Button {
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                showFilmDrawer = false
+                showTexturePanel.toggle()
+            }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        } label: {
+            VStack(spacing: 4) {
+                ForEach(0..<3, id: \.self) { _ in
+                    HStack(spacing: 4) {
+                        Circle().frame(width: 5, height: 5)
+                        Circle().frame(width: 5, height: 5)
+                    }
+                }
+            }
+            .foregroundStyle(showTexturePanel || adj.texture != .standard
+                             ? .yellow : .white)
+            .frame(width: 52, height: 52)
+            .liquidGlass(cornerRadius: 999)
+        }
+        .accessibilityLabel("质感与颗粒")
+    }
+
     // MARK: 底部控制（玻璃面板 + 玻璃快门）
 
     private var controls: some View {
@@ -440,7 +642,7 @@ struct ContentView: View {
             HStack {
                 Text(camera.lastCaptureInfo)
                     .font(.caption).foregroundStyle(.white.opacity(0.65))
-                    .frame(width: 110, alignment: .leading)
+                    .frame(width: 86, alignment: .leading)
                 Spacer()
                 Button { camera.capturePhoto() } label: {
                     ZStack {
@@ -460,13 +662,14 @@ struct ContentView: View {
                           || camera.isSwitchingResolution)
                 .opacity(camera.state == .running && !camera.isCapturing ? 1 : 0.45)
                 Spacer()
+                textureEntryButton
                 Button { camera.switchCamera() } label: {
                     Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
                         .font(.title2).foregroundStyle(.white)
                         .frame(width: 52, height: 52)
                         .liquidGlass(cornerRadius: 999)
                 }
-                .frame(width: 110, alignment: .trailing)
+                .frame(width: 52, alignment: .trailing)
             }
         }
         .padding(.horizontal, 22).padding(.vertical, 16)
@@ -487,7 +690,9 @@ struct ContentView: View {
                     sliderRow("饱和", value: $adj.saturation, range: 0...2,
                               format: { String(format: "%.2f", $0) })
                 }
-                Section("质感") {
+                Section("质感与颗粒") {
+                    TextureControlsView(adj: $adj)
+                        .listRowBackground(Color.clear)
                     sliderRow("颗粒强度", value: $adj.grain)
                     sliderRow("颗粒大小", value: $adj.grainSize)
                     sliderRow("Halation 高光红晕", value: $adj.halation)

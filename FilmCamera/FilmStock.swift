@@ -91,6 +91,38 @@ extension FilmStock {
     ]
 }
 
+/// iPhone 18 Pro 原生摄影风格「质感」四档：标准/柔肤/光晕/胶片。
+/// 颗粒为独立开关，可叠加任意质感（与原生一致）。
+enum TextureStyle: String, CaseIterable, Identifiable, Equatable {
+    case standard, softSkin, glow, film
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .standard: return "标准"
+        case .softSkin: return "柔肤"
+        case .glow: return "光晕"
+        case .film: return "胶片"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .standard: return "circle"
+        case .softSkin: return "face.smiling"
+        case .glow: return "sun.max.fill"
+        case .film: return "film.fill"
+        }
+    }
+    /// 原生刻度滑杆标题（标准档无滑杆）
+    var intensityTitle: String {
+        switch self {
+        case .standard: return "标准"
+        case .softSkin: return "柔肤强度"
+        case .glow: return "光晕强度"
+        case .film: return "胶片强度"
+        }
+    }
+}
+
 /// 用户可调的后期参数。拍摄预览与拍后编辑共用同一套，数值在 UI 上实时显示。
 struct FilmAdjustments: Equatable {
     var grain: Double = 0.5        // 颗粒强度 0...1
@@ -103,4 +135,7 @@ struct FilmAdjustments: Equatable {
     var exposure: Double = 0       // 后期曝光 EV -2...2
     var contrast: Double = 1.0     // 对比倍率 0.7...1.3
     var saturation: Double = 1.0   // 饱和倍率 0...2
+    var texture: TextureStyle = .standard  // 质感四档（原生摄影风格）
+    var textureIntensity: Double = 0.5     // 质感强度 0...1（刻度滑杆）
+    var grainEnabled: Bool = true          // 颗粒独立开关（强度用 grain 数值）
 }
