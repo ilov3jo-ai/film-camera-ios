@@ -5,6 +5,11 @@ import CoreImage
 import MetalKit
 import UIKit
 
+extension Color {
+    /// 落日橙黄：与 App 图标落日同色（RGB 255,140,60），全界面统一选中色
+    static let sunset = Color(red: 255 / 255, green: 140 / 255, blue: 60 / 255)
+}
+
 // MARK: - 液态玻璃（全 App 统一：菜单/抽屉/面板/胶囊/弹窗）
 //
 // iOS 26 走原生 glassEffect（可交互玻璃带触摸形变），组合处用
@@ -242,7 +247,7 @@ struct StyleThumbnailStrip: View {
         VStack(spacing: 10) {
             // 名称在上方（原生式），固定高度防跳动/重合
             VStack(spacing: 2) {
-                Text(stock.name)
+                Text("\(stock.cameraName) · \(stock.name)")
                     .font(.headline).foregroundStyle(.white)
                     .lineLimit(1).minimumScaleFactor(0.85)
                 Text(stock.note)
@@ -315,7 +320,7 @@ struct StyleThumbnailStrip: View {
                             LinearGradient(
                                 colors: item.isMonochrome
                                     ? [.white, .gray]
-                                    : [.orange, Color(red: 0.85, green: 0.25, blue: 0.15)],
+                                    : [Color.sunset, Color(red: 0.85, green: 0.25, blue: 0.15)],
                                 startPoint: .topLeading, endPoint: .bottomTrailing)
                         }
                     }
@@ -323,18 +328,18 @@ struct StyleThumbnailStrip: View {
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(selected ? Color.yellow : .white.opacity(0.25),
+                            .strokeBorder(selected ? Color.sunset : .white.opacity(0.25),
                                           lineWidth: selected ? 2.5 : 1))
                     if selected {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 17, weight: .bold))
-                            .foregroundStyle(.black, .yellow)
+                            .foregroundStyle(.black, .sunset)
                             .offset(x: 5, y: -5)
                     }
                 }
                 Text(item.name)
                     .font(.caption2.weight(selected ? .bold : .regular))
-                    .foregroundStyle(selected ? .yellow : .white.opacity(0.65))
+                    .foregroundStyle(selected ? .sunset : .white.opacity(0.65))
                     .lineLimit(1).minimumScaleFactor(0.75)
                     .frame(width: 68, height: 14)
             }
@@ -375,7 +380,8 @@ struct StyleThumbnailStrip: View {
             thumbAdj.paletteTone = 0
             thumbAdj.paletteColor = 0
             thumbAdj.aperture = 16
-            thumbAdj.strength = 0.85
+            thumbAdj.strength = 0.60
+            thumbAdj.originalMode = false
             thumbAdj.texture = .standard
             thumbAdj.dateStamp = false
             var result: [String: UIImage] = [:]
@@ -441,7 +447,7 @@ struct PalettePadView: View {
                         ForEach(0..<21, id: \.self) { i in
                             Capsule()
                                 .fill(Double(i) * 5 <= adj.paletteIntensity
-                                      ? Color.yellow : Color.white.opacity(0.3))
+                                      ? Color.sunset : Color.white.opacity(0.3))
                                 .frame(width: 2.5, height: i % 5 == 0 ? 16 : 11)
                             if i < 20 { Spacer() }
                         }
@@ -567,7 +573,7 @@ struct NativeEditTabBar: View {
                         Image(systemName: "arrowtriangle.down.fill")
                             .font(.system(size: 7))
                             .frame(height: 8)
-                            .foregroundStyle(.yellow)
+                            .foregroundStyle(.sunset)
                             .opacity(selection == tab ? 1 : 0)
                         Image(systemName: tab.icon)
                             .font(.system(size: 20, weight: .medium))
@@ -590,10 +596,11 @@ struct NativeEditTabBar: View {
 
 /// 拍摄画幅（顶栏画幅图标点按循环，原生式）：4:3 / 1:1 / 16:9
 enum CaptureAspect: CaseIterable, Equatable {
-    case ratio43, square, ratio169
+    case ratio43, ratio32, square, ratio169
     var label: String {
         switch self {
         case .ratio43: return "4:3"
+        case .ratio32: return "3:2"
         case .square: return "1:1"
         case .ratio169: return "16:9"
         }
@@ -602,20 +609,22 @@ enum CaptureAspect: CaseIterable, Equatable {
     var value: CGFloat {
         switch self {
         case .ratio43: return 3.0 / 4.0
+        case .ratio32: return 2.0 / 3.0
         case .square: return 1
         case .ratio169: return 9.0 / 16.0
         }
     }
     var next: CaptureAspect {
         switch self {
-        case .ratio43: return .square
+        case .ratio43: return .ratio32
+        case .ratio32: return .square
         case .square: return .ratio169
         case .ratio169: return .ratio43
         }
     }
 }
 
-/// 六点面板页签：胶片 / 质感（拍摄页只留这两项，调整参数去相册编辑页）
+/// 六点面板页签：胶片（相机模拟）/ 质感；原片为旁侧单独开关
 enum ControlPanelTab: CaseIterable {
     case film, texture
     var label: String {
@@ -650,6 +659,8 @@ struct ContentView: View {
     /// 六点面板：胶片/质感（默认打开先看到胶片选项）
     @State private var showControlPanel = false
     @State private var controlTab: ControlPanelTab = .film
+    /// 二级菜单上拉展开三级（相机介绍/色彩/画质/画幅/相机条）
+    @State private var controlExpanded = false
     /// 顶栏格式胶囊弹窗：普通/RAW + 12/24/48MP
     @State private var showFormatPanel = false
     /// 拍摄模式（视频=原始录制不套胶片；照片=胶片；人像占位）
@@ -726,7 +737,7 @@ struct ContentView: View {
         presentedView
             .onAppear { handleAppear() }
             .onChange(of: stock.id) { _, _ in
-                showToast("\(stock.name) · \(stock.note)")
+                showToast("\(stock.cameraName) · \(stock.name)")
             }
             .task(id: showHistogram) { await histogramLoop() }
             .onDisappear { levelMonitor.stop() }
@@ -802,7 +813,7 @@ struct ContentView: View {
             ZStack {
                 Color.black.ignoresSafeArea()
                 // 极淡光晕给底部玻璃一点折射底色，不抢取景
-                Circle().fill(Color.orange.opacity(0.10)).frame(width: 320, height: 320)
+                Circle().fill(Color.sunset.opacity(0.10)).frame(width: 320, height: 320)
                     .blur(radius: 100).offset(x: -150, y: 380)
                     .allowsHitTesting(false)
 
@@ -887,7 +898,7 @@ struct ContentView: View {
             VStack {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.yellow)
+                        .foregroundStyle(.sunset)
                     Text(message).font(.footnote).foregroundStyle(.white)
                     Button {
                         camera.errorMessage = nil
@@ -1012,9 +1023,9 @@ struct ContentView: View {
     /// 新手引导：首次打开出现，可跳过，只出现一次（设置页可重看）
     private var guideOverlay: some View {
         let pages: [(String, String, String)] = [
-            ("ƒ", "光圈与风格", "点 ƒ 调模拟光圈（仿原生景深）；取景上滑选胶片风格，横滑缩略图换影调"),
-            ("camera.aperture", "六点选胶片和质感", "点右下六点：先选胶片影调，再调质感（标准/柔肤/光晕/颗粒）；细调参数在相册里点照片编辑"),
-            ("doc.on.doc", "RAW 双存", "顶栏 HEIF 胶囊切普通/RAW 与 12/24/48MP；RAW 存胶片成片 + 原片两张"),
+            ("ƒ", "光圈与风格", "点 ƒ 调模拟光圈（仿原生景深）；取景上滑选模拟相机，横滑缩略图换风格"),
+            ("camera.aperture", "六点选相机和质感", "点右下六点选模拟相机/质感，上拉展开三级详情；原片开关一键关模拟直拍"),
+            ("doc.on.doc", "RAW 双存", "顶栏 HEIF 胶囊切普通/RAW 与 12/24/48MP；RAW 存模拟成片 + 原片两张"),
             ("gearshape", "设置", "顶栏齿轮里有网格、水平仪、直方图、斑马纹、镜像前置等，都会记住"),
         ]
         return ZStack(alignment: .top) {
@@ -1027,12 +1038,12 @@ struct ContentView: View {
                 }
                 Text(pages[guidePage].0 == "ƒ" ? "ƒ" : "")
                     .font(.system(size: 44, weight: .medium, design: .serif)).italic()
-                    .foregroundStyle(.yellow)
+                    .foregroundStyle(.sunset)
                     .frame(height: pages[guidePage].0 == "ƒ" ? 54 : 0)
                 if pages[guidePage].0 != "ƒ" {
                     Image(systemName: pages[guidePage].0)
                         .font(.system(size: 44, weight: .light))
-                        .foregroundStyle(.yellow)
+                        .foregroundStyle(.sunset)
                         .frame(height: 54)
                 }
                 Text(pages[guidePage].1).font(.title3.bold()).foregroundStyle(.white)
@@ -1042,7 +1053,7 @@ struct ContentView: View {
                     .frame(minHeight: 66)
                 HStack(spacing: 6) {
                     ForEach(0..<pages.count, id: \.self) { i in
-                        Circle().fill(i == guidePage ? Color.yellow : .white.opacity(0.3))
+                        Circle().fill(i == guidePage ? Color.sunset : .white.opacity(0.3))
                             .frame(width: 7, height: 7)
                     }
                 }
@@ -1054,7 +1065,7 @@ struct ContentView: View {
                     Text(guidePage < pages.count - 1 ? "下一步" : "开始拍摄")
                         .font(.headline).foregroundStyle(.black)
                         .frame(maxWidth: .infinity).padding(.vertical, 13)
-                        .background(Color.yellow, in: Capsule())
+                        .background(Color.sunset, in: Capsule())
                 }
             }
             .padding(24)
@@ -1156,7 +1167,7 @@ struct ContentView: View {
                     .font(.system(size: 9, weight: .semibold))
                     .lineLimit(1)
             }
-            .foregroundStyle(enabled && level != .off ? .yellow : .gray)
+            .foregroundStyle(enabled && level != .off ? .sunset : .gray)
             .frame(width: 46, height: 48)
             .contentShape(Rectangle())
         }
@@ -1171,7 +1182,7 @@ struct ContentView: View {
             Haptics.impact(.light)
         } label: {
             Image(systemName: camera.torchOn ? "bolt.fill" : "bolt.slash.fill")
-                .foregroundStyle(camera.torchOn ? .yellow : .gray)
+                .foregroundStyle(camera.torchOn ? .sunset : .gray)
                 .frame(width: 44, height: 48)
                 .contentShape(Rectangle())
         }
@@ -1241,7 +1252,7 @@ struct ContentView: View {
                     Spacer()
                     Text(String(format: "ƒ/%.1f", adj.aperture))
                         .font(.subheadline.bold().monospacedDigit())
-                        .foregroundStyle(.yellow)
+                        .foregroundStyle(.sunset)
                     Button {
                         withAnimation(glassSpring) { showAperturePanel = false }
                     } label: {
@@ -1259,7 +1270,7 @@ struct ContentView: View {
                         get: { log2(adj.aperture) },
                         set: { adj.aperture = pow(2, $0) }),
                            in: log2(1.4)...4)
-                        .tint(.yellow)
+                        .tint(.sunset)
                     Text("ƒ/16").font(.caption2).foregroundStyle(.white.opacity(0.6))
                 }
                 Text("f 值越小边缘虚化越强，ƒ/8 以上全清晰")
@@ -1298,7 +1309,7 @@ struct ContentView: View {
         } label: {
             ZStack(alignment: .bottomTrailing) {
                 Image(systemName: camera.flashMode == .off ? "bolt.slash.fill" : "bolt.fill")
-                    .foregroundStyle(camera.flashMode == .off ? .gray : .yellow)
+                    .foregroundStyle(camera.flashMode == .off ? .gray : .sunset)
                 if camera.flashMode == .auto {
                     Text("A").font(.system(size: 9, weight: .bold))
                         .foregroundStyle(.black)
@@ -1321,7 +1332,7 @@ struct ContentView: View {
                       : "Live Photo 关，防抖随之关闭")
         } label: {
             Image(systemName: camera.livePhotoEnabled ? "livephoto" : "livephoto.slash")
-                .foregroundStyle(camera.livePhotoEnabled ? .yellow : .gray)
+                .foregroundStyle(camera.livePhotoEnabled ? .sunset : .gray)
                 .frame(width: 44, height: 48)
                 .contentShape(Rectangle())
         }
@@ -1363,7 +1374,7 @@ struct ContentView: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.75))
             }
-            .foregroundStyle(camera.rawEnabled ? .orange : .white)
+            .foregroundStyle(camera.rawEnabled ? .sunset : .white)
             .frame(width: 56, height: 44)
             .liquidGlass(cornerRadius: 999, interactive: true)
             .glassMorphID(showFormatPanel ? nil : "formatPanel", in: glassNamespace)
@@ -1386,7 +1397,7 @@ struct ContentView: View {
                         .font(.system(size: 24, weight: .bold))
                 }
             }
-            .foregroundStyle(camera.hdrEnabled ? .yellow : .gray)
+            .foregroundStyle(camera.hdrEnabled ? .sunset : .gray)
             .frame(width: 46, height: 48)
             .contentShape(Rectangle())
         }
@@ -1418,7 +1429,7 @@ struct ContentView: View {
                 camera.setRawEnabled(false)
                 showToast("普通格式（只存胶片成片）")
             }
-            segmentButton("RAW", selected: camera.rawEnabled, tint: .orange) {
+            segmentButton("RAW", selected: camera.rawEnabled, tint: .sunset) {
                 camera.setRawEnabled(true)
                 showToast(camera.rawEnabled
                           ? "RAW（存胶片成片 + RAW 原片两张）" : "当前不支持 RAW")
@@ -1447,7 +1458,7 @@ struct ContentView: View {
         .padding(4)
         .liquidGlass(cornerRadius: 999, interactive: true)
 
-        Text("\(stock.name) · 当前 \(camera.maxPhotoSizeText)"
+        Text("\(stock.cameraName) \(stock.name) · 当前 \(camera.maxPhotoSizeText)"
              + (camera.lastCaptureInfo.isEmpty ? "" : " · \(camera.lastCaptureInfo)"))
             .font(.caption2).foregroundStyle(.white.opacity(0.55))
         }
@@ -1463,7 +1474,7 @@ struct ContentView: View {
 
     /// 玻璃胶囊内的分段选项：选中黄色实色（原生选择态），未选中透明
     private func segmentButton(_ title: String, selected: Bool,
-                               tint: Color = .yellow,
+                               tint: Color = .sunset,
                                action: @escaping () -> Void) -> some View {
         Button {
             Haptics.impact(.light)
@@ -1487,8 +1498,8 @@ struct ContentView: View {
         return ZStack {
             if camera.state == .running {
                 FilmPreviewView(camera: camera, stock: stock, adj: adj, cubeLUT: cubeLUT,
-                                zebra: showZebra && captureMode != .video,
-                                rawPreview: captureMode == .video)
+                                zebra: showZebra && captureMode != .video && !adj.originalMode,
+                                rawPreview: captureMode == .video || adj.originalMode)
             } else {
                 placeholder
             }
@@ -1509,7 +1520,7 @@ struct ContentView: View {
             }
             if let focusPoint {
                 RoundedRectangle(cornerRadius: 6)
-                    .stroke(Color.yellow, lineWidth: 1.5)
+                    .stroke(Color.sunset, lineWidth: 1.5)
                     .frame(width: 72, height: 72)
                     .position(focusPoint)
                     .allowsHitTesting(false)
@@ -1587,7 +1598,7 @@ struct ContentView: View {
             Capsule().frame(width: 72, height: 1)
             Capsule().frame(width: 18, height: 1)
         }
-        .foregroundStyle(isLevel ? .yellow.opacity(0.85) : .white.opacity(0.4))
+        .foregroundStyle(isLevel ? .sunset.opacity(0.85) : .white.opacity(0.4))
         .rotationEffect(.degrees(-levelMonitor.rollDegrees))
         .animation(.easeOut(duration: 0.12), value: levelMonitor.rollDegrees)
     }
@@ -1598,11 +1609,11 @@ struct ContentView: View {
             Spacer()
             VStack(spacing: 10) {
                 Image(systemName: "sun.max.fill")
-                    .font(.caption).foregroundStyle(.yellow)
+                    .font(.caption).foregroundStyle(.sunset)
                 Slider(value: Binding(
                     get: { Double(camera.exposureBias) },
                     set: { camera.setExposureBias(Float($0)) }), in: -2...2)
-                    .tint(.yellow)
+                    .tint(.sunset)
                     .frame(width: 150)
                     .rotationEffect(.degrees(-90))
                     .frame(width: 44, height: 150)
@@ -1629,7 +1640,7 @@ struct ContentView: View {
                 } label: {
                     Text(stop == 0.5 ? ".5" : stop == 1 ? "1×" : "\(Int(stop))")
                         .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(selected ? .yellow : .white)
+                        .foregroundStyle(selected ? .sunset : .white)
                         .frame(width: 42, height: 42)
                         .background(selected ? Color.white.opacity(0.18) : Color.clear,
                                     in: Circle())
@@ -1672,7 +1683,7 @@ struct ContentView: View {
                     .font(.system(size: 20, weight: .medium, design: .serif))
                     .italic()
                     .foregroundStyle(showAperturePanel || adj.aperture < 7.9
-                                     ? .yellow : .white)
+                                     ? .sunset : .white)
                     .frame(width: 64, height: 64)
                     .liquidGlass(cornerRadius: 999, interactive: true)
             }
@@ -1742,13 +1753,13 @@ struct ContentView: View {
                         }
                     }
                     .foregroundStyle(showControlPanel || adj.texture != .standard
-                                     ? .yellow : .white)
+                                     ? .sunset : .white)
                     .frame(width: 64, height: 64)
                     .liquidGlass(cornerRadius: 999, interactive: true)
                     .glassMorphID(showControlPanel ? nil : "controlPanel",
                                   in: glassNamespace)
                 }
-                .accessibilityLabel("胶片与质感")
+                .accessibilityLabel("相机模拟与质感")
             }
         }
         .padding(.horizontal, 34)
@@ -1788,7 +1799,7 @@ struct ContentView: View {
                         Text(mode.rawValue)
                             .font(.subheadline.bold())
                             .foregroundStyle(captureMode == mode
-                                             ? .yellow : .white.opacity(0.85))
+                                             ? .sunset : .white.opacity(0.85))
                             .padding(.horizontal, 20).padding(.vertical, 10)
                             .background(captureMode == mode
                                         ? Color.white.opacity(0.16) : Color.clear,
@@ -1837,7 +1848,7 @@ struct ContentView: View {
             showAperturePanel = false
         }
         camera.setVideoMode(mode == .video)
-        showToast(mode == .video ? "视频模式：原始录制，不套胶片" : "照片模式：胶片影调")
+        showToast(mode == .video ? "视频模式：原始录制，不套模拟" : "照片模式：相机模拟")
     }
 
     private var placeholder: some View {
@@ -1946,22 +1957,26 @@ struct ContentView: View {
                     .liquidGlass(cornerRadius: 999, interactive: true)
             }
             Spacer()
-            Text(drawerShowsPalette ? "自定义" : "胶片")
+            Text(drawerShowsPalette ? "自定义" : "相机")
                 .font(.headline).foregroundStyle(.white.opacity(0.85))
             Spacer()
             Button {
                 closeFilmDrawer()
-                showToast("\(stock.name) · \(stock.note)")
+                showToast("\(stock.cameraName) · \(stock.name)")
             } label: {
                 Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
                     .padding(.horizontal, 18).padding(.vertical, 8)
-                    .background(Color.yellow, in: Capsule())
+                    .background(Color.sunset, in: Capsule())
             }
         }
     }
 
     @ViewBuilder private var filmDrawerContent: some View {
-        if drawerShowsPalette {
+        if adj.originalMode {
+            Text("原片开启中：相机模拟不生效，关原片后恢复")
+                .font(.subheadline).foregroundStyle(.sunset)
+                .padding(.vertical, 24)
+        } else if drawerShowsPalette {
             // 自定义二维调色板，取景实时预览
             PalettePadView(adj: $adj)
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -1974,91 +1989,422 @@ struct ContentView: View {
                         drawerShowsPalette = true
                     }
                 })
-            // 影调强度：拖动时取景预览实时变化
+            // 模拟强度：拖动时取景预览实时变化
             HStack(spacing: 12) {
-                Text("影调强度").font(.subheadline).foregroundStyle(.white)
+                Text("模拟强度").font(.subheadline).foregroundStyle(.white)
                     .frame(width: 76, alignment: .leading)
-                Slider(value: $adj.strength, in: 0...1).tint(.orange)
-                Text("\(Int((adj.strength * 100).rounded()))")
+                Slider(value: $adj.strength, in: 0...0.8).tint(.sunset)
+                Text("\(Int((adj.strength / 0.8 * 100).rounded()))")
                     .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.75))
                     .frame(width: 36, alignment: .trailing)
             }
         }
     }
 
-    // MARK: 六点面板（胶片 / 质感，液态玻璃形变呼出）
+    // MARK: 六点面板（二级悬停：胶片/质感连体 + 原片单独开关；上拉三级详情）
 
     private func closeControlPanel() {
-        withAnimation(glassSpring) { showControlPanel = false }
+        withAnimation(glassSpring) {
+            showControlPanel = false
+            controlExpanded = false
+        }
     }
 
     private var controlPanel: some View {
         VStack {
             Spacer()
-            VStack(spacing: 16) {
+            VStack(spacing: 14) {
+                // 拖拽把手：上拉展开三级，下拉收回二级/关闭
                 Capsule().fill(.white.opacity(0.35)).frame(width: 44, height: 5)
-
-                // 页签胶囊：胶片 / 质感 + 关闭
-                HStack(spacing: 10) {
-                    HStack(spacing: 4) {
-                        ForEach(ControlPanelTab.allCases, id: \.label) { tab in
-                            segmentButton(tab.label, selected: controlTab == tab) {
-                                withAnimation(glassSpring) { controlTab = tab }
+                    .frame(maxWidth: .infinity).frame(height: 18)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 24).onEnded { value in
+                        withAnimation(glassSpring) {
+                            if value.translation.height < -40 {
+                                controlExpanded = true
+                            } else if value.translation.height > 40 {
+                                if controlExpanded { controlExpanded = false }
+                                else { closeControlPanel() }
                             }
                         }
+                    })
+                    .accessibilityLabel(controlExpanded ? "下拉收回" : "上拉展开相机详情")
+
+                controlPanelHeader
+
+                if controlExpanded {
+                    ScrollView(showsIndicators: false) {
+                        cameraDetailPanel
+                            .padding(.bottom, 4)
                     }
-                    .padding(4)
-                    .liquidGlass(cornerRadius: 999, interactive: true)
-                    Spacer()
-                    Button { closeControlPanel() } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .liquidGlass(cornerRadius: 999, interactive: true)
-                    }
-                    .accessibilityLabel("关闭面板")
+                    .frame(maxHeight: 620)
+                } else if adj.originalMode {
+                    originalPanel
+                } else {
+                    controlPanelBody
                 }
 
-                switch controlTab {
-                case .film:
-                    // 胶片选项就在二级菜单里：点选实时改变取景预览
-                    StyleThumbnailStrip(
-                        stock: $stock, adj: adj, cubeCache: cubeCache,
-                        baseImage: drawerSnapshot, refreshToken: drawerSnapshotToken)
-                    HStack(spacing: 12) {
-                        Text("影调强度").font(.subheadline).foregroundStyle(.white)
-                            .lineLimit(1)
-                            .frame(width: 76, alignment: .leading)
-                        Slider(value: $adj.strength, in: 0...1).tint(.orange)
-                        Text("\(Int((adj.strength * 100).rounded()))")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.75))
-                            .frame(width: 36, alignment: .trailing)
-                    }
-                case .texture:
-                    TextureControlsView(adj: $adj)
-                    Text(adj.texture == .standard
-                         ? "标准质感无强度调节"
-                         : adj.texture == .grain
-                            ? "拖动刻度调节颗粒强度，取景实时预览"
-                            : "拖动刻度调节强度（最高 65%），取景实时预览")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.5))
-                        .lineLimit(1).minimumScaleFactor(0.8)
+                if !controlExpanded {
+                    Text("上拉查看相机详情")
+                        .font(.caption2).foregroundStyle(.white.opacity(0.45))
                 }
             }
-            .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 22)
-            .background(Color.black.opacity(0.78),
+            .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 18)
+            .background(Color.black.opacity(0.82),
                         in: RoundedRectangle(cornerRadius: 34, style: .continuous))
             .liquidGlass(cornerRadius: 34)
             .glassMorphID("controlPanel", in: glassNamespace)
             .padding(.horizontal, 10).padding(.bottom, 8)
-            .gesture(DragGesture(minimumDistance: 30).onEnded { value in
-                if value.translation.height > 50 { closeControlPanel() }
+            .gesture(DragGesture(minimumDistance: 40).onEnded { value in
+                // 二级悬停时上拉进三级；三级内滚动优先，只在把手下拉收回
+                if !controlExpanded && value.translation.height < -60 {
+                    withAnimation(glassSpring) { controlExpanded = true }
+                } else if !controlExpanded && value.translation.height > 60 {
+                    closeControlPanel()
+                }
             })
         }
         .background(Color.black.opacity(0.25).ignoresSafeArea()
             .onTapGesture { closeControlPanel() })
+    }
+
+    /// 页签行：胶片/质感连体胶囊（原布局不变）+ 原片单独开关 + 关闭。
+    /// 原片开时胶片/质感变灰加斜杠（与主界面 HDR 关闭同风格：灰+斜杠），
+    /// 一眼看出不生效；斜杠用落日色系外的灰白，不抢选中色。
+    private var controlPanelHeader: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                ForEach(ControlPanelTab.allCases, id: \.label) { tab in
+                    segmentButton(tab.label,
+                                  selected: controlTab == tab && !adj.originalMode) {
+                        withAnimation(glassSpring) { controlTab = tab }
+                    }
+                    .disabled(adj.originalMode)
+                }
+            }
+            .padding(4)
+            .liquidGlass(cornerRadius: 999, interactive: true)
+            .opacity(adj.originalMode ? 0.45 : 1)
+            .overlay {
+                if adj.originalMode {
+                    Image(systemName: "line.diagonal")
+                        .font(.system(size: 30, weight: .bold))
+                        .foregroundStyle(.gray)
+                        .allowsHitTesting(false)
+                }
+            }
+
+            // 原片单独开关（不与胶片/质感连体）
+            HStack(spacing: 6) {
+                Text("原片").font(.subheadline.bold())
+                    .foregroundStyle(adj.originalMode ? .sunset : .white.opacity(0.85))
+                Toggle("", isOn: Binding(
+                    get: { adj.originalMode },
+                    set: { on in
+                        withAnimation(glassSpring) { adj.originalMode = on }
+                        Haptics.impact(.light)
+                        showToast(on ? "原片开：关模拟直拍，无锐化"
+                                     : "原片关：相机模拟生效")
+                    }))
+                    .labelsHidden()
+                    .tint(.sunset)
+                    .scaleEffect(0.82)
+                    .frame(width: 44)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .liquidGlass(cornerRadius: 999, interactive: true)
+            .accessibilityLabel("原片开关")
+
+            Spacer()
+            Button { closeControlPanel() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .liquidGlass(cornerRadius: 999, interactive: true)
+            }
+            .accessibilityLabel("关闭面板")
+        }
+    }
+
+    @ViewBuilder private var controlPanelBody: some View {
+        switch controlTab {
+        case .film:
+            StyleThumbnailStrip(
+                stock: $stock, adj: adj, cubeCache: cubeCache,
+                baseImage: drawerSnapshot, refreshToken: drawerSnapshotToken)
+            strengthRow
+        case .texture:
+            TextureControlsView(adj: $adj)
+            Text(adj.texture == .standard
+                 ? "标准质感无强度调节"
+                 : adj.texture == .grain
+                    ? "拖动刻度调节颗粒强度，取景实时预览"
+                    : "拖动刻度调节强度（最高 65%），取景实时预览")
+                .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                .lineLimit(1).minimumScaleFactor(0.8)
+        }
+    }
+
+    private var strengthRow: some View {
+        HStack(spacing: 12) {
+            Text("模拟强度").font(.subheadline).foregroundStyle(.white)
+                .lineLimit(1)
+                .frame(width: 76, alignment: .leading)
+            Slider(value: $adj.strength, in: 0...0.8).tint(.sunset)
+            Text("\(Int((adj.strength / 0.8 * 100).rounded()))")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.75))
+                .frame(width: 36, alignment: .trailing)
+        }
+    }
+
+    /// 原片页：关模拟直拍的开关组（锐化/像素/HDR/Live）
+    private var originalPanel: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("原片直拍：胶片与质感不生效，顶级规格、无锐化（可开）")
+                .font(.caption).foregroundStyle(.white.opacity(0.6))
+            Toggle(isOn: $adj.sharpeningEnabled) {
+                Text("锐化").font(.subheadline).foregroundStyle(.white)
+            }
+            .tint(.sunset)
+            HStack {
+                Text("像素").font(.subheadline).foregroundStyle(.white)
+                Spacer()
+                HStack(spacing: 4) {
+                    ForEach(PhotoResolution.allCases) { option in
+                        segmentButton(option.label,
+                                      selected: camera.resolution == option) {
+                            camera.setResolution(option)
+                        }
+                        .disabled(camera.isSwitchingResolution
+                                  || camera.state != .running
+                                  || Double(option.rawValue) > camera.availableMaxMP + 6)
+                        .opacity(Double(option.rawValue) > camera.availableMaxMP + 6
+                                 ? 0.35 : 1)
+                    }
+                }
+                .padding(4)
+                .liquidGlass(cornerRadius: 999, interactive: true)
+            }
+            Toggle(isOn: Binding(
+                get: { camera.hdrEnabled },
+                set: { camera.hdrEnabled = $0 })) {
+                Text("HDR").font(.subheadline).foregroundStyle(.white)
+            }
+            .tint(.sunset)
+            Toggle(isOn: Binding(
+                get: { camera.livePhotoEnabled },
+                set: { camera.setLivePhotoEnabled($0) })) {
+                Text("Live Photo").font(.subheadline).foregroundStyle(.white)
+            }
+            .tint(.sunset)
+        }
+    }
+
+    // MARK: 三级菜单（上拉展开：相机介绍/色彩配置/画质风格/画幅/相机条）
+    // 整体风格与二级一致（黑底液态玻璃+落日橙黄），只参考参考图的内容结构。
+
+    private var cameraDetailPanel: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            cameraIntroSection
+            if adj.originalMode {
+                originalPanel
+                Text("原片开启中：下方相机风格不生效，关原片后恢复")
+                    .font(.caption).foregroundStyle(.sunset)
+            }
+            colorConfigSection
+            qualitySection
+            aspectSection
+            cameraStripSection
+        }
+        .opacity(adj.originalMode ? 0.85 : 1)
+    }
+
+    private var cameraIntroSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 14) {
+                Image(systemName: "camera.fill")
+                    .font(.system(size: 30, weight: .medium))
+                    .foregroundStyle(.sunset)
+                    .frame(width: 64, height: 64)
+                    .liquidGlass(cornerRadius: 20)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(stock.cameraName)
+                        .font(.title2.bold()).foregroundStyle(.white)
+                    HStack(spacing: 6) {
+                        ForEach(stock.cameraTags, id: \.self) { tag in
+                            Text(tag).font(.caption.bold())
+                                .foregroundStyle(.white.opacity(0.85))
+                                .padding(.horizontal, 10).padding(.vertical, 4)
+                                .background(.white.opacity(0.14), in: Capsule())
+                        }
+                    }
+                }
+                Spacer()
+            }
+            Text(stock.cameraIntro)
+                .font(.subheadline).foregroundStyle(.white.opacity(0.75))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var colorConfigSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("色彩配置").font(.headline).foregroundStyle(.white)
+            HStack(spacing: 12) {
+                ForEach(FilmStock.stocks(forCamera: stock.cameraID)) { item in
+                    let selected = stock.id == item.id
+                    Button {
+                        stock = item
+                        Haptics.impact(.light)
+                    } label: {
+                        VStack(spacing: 8) {
+                            ZStack(alignment: .bottomTrailing) {
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .fill(LinearGradient(
+                                        colors: [.sunset,
+                                                 Color(red: 0.85, green: 0.25, blue: 0.15)],
+                                        startPoint: .topLeading, endPoint: .bottomTrailing))
+                                    .frame(height: 64)
+                                Text(item.name)
+                                    .font(.subheadline.bold()).foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(10)
+                                if selected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.black, Color.sunset)
+                                        .offset(x: 6, y: 6)
+                                }
+                            }
+                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(selected ? Color.sunset
+                                              : .white.opacity(0.2),
+                                              lineWidth: selected ? 2.5 : 1))
+                            Text(item.note)
+                                .font(.caption2).foregroundStyle(.white.opacity(0.6))
+                                .lineLimit(2).multilineTextAlignment(.center)
+                                .frame(height: 28)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .disabled(adj.originalMode)
+                    .opacity(adj.originalMode ? 0.4 : 1)
+                    .accessibilityLabel(item.name)
+                }
+            }
+            strengthRow
+                .disabled(adj.originalMode)
+                .opacity(adj.originalMode ? 0.4 : 1)
+        }
+    }
+
+    private var qualitySection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("画质风格").font(.headline).foregroundStyle(.white)
+            HStack(spacing: 4) {
+                segmentButton("柔和", selected: adj.clarity < -0.2) { adj.clarity = -0.6 }
+                segmentButton("原生清晰", selected: abs(adj.clarity) <= 0.2) { adj.clarity = 0 }
+                segmentButton("清晰", selected: adj.clarity > 0.2) { adj.clarity = 0.6 }
+            }
+            .padding(4)
+            .liquidGlass(cornerRadius: 999, interactive: true)
+            Toggle(isOn: Binding(
+                get: { adj.grainEnabled },
+                set: { on in
+                    adj.grainEnabled = on
+                    if on && adj.grain < 0.05 { adj.grain = 0.4 }
+                })) {
+                Text("颗粒感").font(.subheadline).foregroundStyle(.white)
+            }
+            .tint(.sunset)
+            if adj.grainEnabled {
+                HStack(spacing: 12) {
+                    Text("颗粒强度").font(.caption).foregroundStyle(.white.opacity(0.75))
+                    Slider(value: $adj.grain, in: 0...1).tint(.sunset)
+                    Text("\(Int((adj.grain * 100).rounded()))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.75))
+                        .frame(width: 36, alignment: .trailing)
+                }
+            }
+            Toggle(isOn: $adj.watermark) {
+                Text("水印").font(.subheadline).foregroundStyle(.white)
+            }
+            .tint(.sunset)
+            Toggle(isOn: $adj.dateStamp) {
+                Text("日期戳").font(.subheadline).foregroundStyle(.white)
+            }
+            .tint(.sunset)
+        }
+        .disabled(adj.originalMode)
+        .opacity(adj.originalMode ? 0.4 : 1)
+    }
+
+    private var aspectSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("画幅比例").font(.headline).foregroundStyle(.white)
+            HStack(spacing: 10) {
+                ForEach(CaptureAspect.allCases, id: \.label) { option in
+                    let selected = aspect == option
+                    Button {
+                        withAnimation(glassSpring) { aspect = option }
+                        camera.captureAspect = option.value
+                        Haptics.impact(.light)
+                    } label: {
+                        Text(option.label)
+                            .font(.headline)
+                            .foregroundStyle(selected ? .black : .white)
+                            .frame(maxWidth: .infinity).padding(.vertical, 16)
+                            .background(selected ? Color.sunset : .white.opacity(0.10),
+                                        in: RoundedRectangle(cornerRadius: 16,
+                                                             style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 16,
+                                                      style: .continuous)
+                                .strokeBorder(selected ? Color.sunset
+                                              : .white.opacity(0.2), lineWidth: 1))
+                    }
+                    .accessibilityLabel("画幅 \(option.label)")
+                }
+            }
+        }
+    }
+
+    private var cameraStripSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("模拟相机").font(.headline).foregroundStyle(.white)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(FilmStock.cameras) { cameraItem in
+                        let selected = stock.cameraID == cameraItem.id
+                        Button {
+                            if let first = FilmStock.stocks(forCamera: cameraItem.id).first {
+                                stock = first
+                            }
+                            Haptics.impact(.light)
+                        } label: {
+                            VStack(spacing: 8) {
+                                Image(systemName: "camera.fill")
+                                    .font(.system(size: 24, weight: .medium))
+                                    .foregroundStyle(selected ? .sunset : .white.opacity(0.8))
+                                    .frame(width: 72, height: 52)
+                                    .liquidGlass(cornerRadius: 16, interactive: true)
+                                Text(cameraItem.name)
+                                    .font(.caption.bold())
+                                    .foregroundStyle(selected ? .black : .white)
+                                    .padding(.horizontal, 12).padding(.vertical, 5)
+                                    .background(selected ? Color.sunset : .clear,
+                                                in: Capsule())
+                            }
+                        }
+                        .disabled(adj.originalMode)
+                        .opacity(adj.originalMode ? 0.4 : 1)
+                        .accessibilityLabel(cameraItem.name)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
     }
 
     private func showToast(_ text: String) {
@@ -2274,7 +2620,7 @@ struct SettingsView: View {
                 LinearGradient(colors: [Color(red: 0.05, green: 0.05, blue: 0.09), .black],
                                startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea()
-                Circle().fill(Color.orange.opacity(0.13)).frame(width: 300, height: 300)
+                Circle().fill(Color.sunset.opacity(0.13)).frame(width: 300, height: 300)
                     .blur(radius: 90).offset(x: -140, y: -340)
                     .allowsHitTesting(false)
 
@@ -2285,7 +2631,7 @@ struct SettingsView: View {
                         Button { dismiss() } label: {
                             Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
                                 .padding(.horizontal, 18).padding(.vertical, 8)
-                                .background(Color.yellow, in: Capsule())
+                                .background(Color.sunset, in: Capsule())
                         }
                     }
                     .padding(.horizontal, 20).padding(.top, 18)
@@ -2412,7 +2758,7 @@ struct SettingsView: View {
         Toggle(isOn: binding) {
             Label(title, systemImage: icon).foregroundStyle(.white)
         }
-        .tint(.orange)
+        .tint(.sunset)
     }
 
     private func pickerRow<T: Hashable>(_ title: String, _ icon: String,
@@ -2433,7 +2779,7 @@ struct SettingsView: View {
                                              ? .black : .white.opacity(0.85))
                             .padding(.horizontal, 11).padding(.vertical, 6)
                             .background(selection.wrappedValue == value
-                                        ? Color.yellow : Color.clear, in: Capsule())
+                                        ? Color.sunset : Color.clear, in: Capsule())
                     }
                 }
             }
