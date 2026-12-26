@@ -91,7 +91,7 @@ enum PhotoSaver {
             at: tmp, includingPropertiesForKeys: [.fileSizeKey])) ?? []
         for url in items where url.lastPathComponent.hasPrefix("live-")
             || url.lastPathComponent.hasPrefix("live-film-") {
-            freed += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))??.fileSize ?? 0)
+            freed += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
             try? FileManager.default.removeItem(at: url)
         }
         return freed
