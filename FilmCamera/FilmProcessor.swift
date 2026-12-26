@@ -217,8 +217,8 @@ final class FilmProcessor {
         let out = img.cropped(to: extent)
         if out.extent.size != extent.size {
             NSLog("[LumenFilm] size mismatch stage=%@ in=%@ out=%@",
-                  stage, NSStringFromCGSize(extent.size),
-                  NSStringFromCGSize(out.extent.size))
+                  stage, NSCoder.string(for: extent.size),
+                  NSCoder.string(for: out.extent.size))
             assertionFailure("FilmProcessor size mismatch at \(stage): "
                 + "\(extent.size) -> \(out.extent.size)")
         }
@@ -453,7 +453,7 @@ final class FilmProcessor {
         if abs(CGFloat(cg.width) - extent.width) > 1
             || abs(CGFloat(cg.height) - extent.height) > 1 {
             NSLog("[LumenFilm] renderJPEG size mismatch extent=%@ cg=%dx%d",
-                  NSStringFromCGSize(extent.size), cg.width, cg.height)
+                  NSCoder.string(for: extent.size), cg.width, cg.height)
             assertionFailure("renderJPEG size mismatch: \(extent.size) -> \(cg.width)x\(cg.height)")
         }
         let ui = draw(UIImage(cgImage: cg))
@@ -550,7 +550,7 @@ final class FilmProcessor {
            CGFloat(cg.width) != pixelSize.width
             || CGFloat(cg.height) != pixelSize.height {
             NSLog("[LumenFilm] drawMarks size mismatch in=%@ out=%dx%d",
-                  NSStringFromCGSize(pixelSize), cg.width, cg.height)
+                  NSCoder.string(for: pixelSize), cg.width, cg.height)
             assertionFailure("drawMarks size mismatch: \(pixelSize) -> \(cg.width)x\(cg.height)")
         }
         return result

@@ -372,7 +372,7 @@ struct EditView: View {
             paramRow("漏光", value: $adj.lightLeak, range: 0...1, format: percent)
             Divider().overlay(.white.opacity(0.15)).padding(.vertical, 3)
             toggleRow("原片（关模拟直拍）", isOn: $adj.originalMode)
-            toggleRow("锐化", isOn: sharpeningBinding)
+            SharpeningToggle(isOn: sharpeningBinding).frame(height: 30)
             Divider().overlay(.white.opacity(0.15)).padding(.vertical, 3)
             MarkControlsView(adj: $adj)
             Button {

@@ -1064,15 +1064,16 @@ final class CameraManager: NSObject, ObservableObject {
                 settings = AVCapturePhotoSettings()
             }
             settings.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions
-            // HDR/去锐化真有效：
-            // - 原片+锐化开 = .quality（多帧 Deep Fusion/HDR 层次，锐利）；
-            // - 原片+锐化关 = .speed（绕开 Deep Fusion 的锐化/多帧融合，油润）；
-            // - 模拟模式按 HDR 开关：开=.quality（Smart HDR 层次），
-            //   关=.speed（真关多帧锐化，不用 .balanced 假装关）。
-            // 注意 .speed 在部分档位可能限制实际像素/无 Live 高质量融合，真机验证。
-            settings.photoQualityPrioritization = original
-                ? (sharpen ? .quality : .speed)
-                : (hdr ? .quality : .speed)
+            // HDR/锐化协调（Fu 定版，默认 HDR 开）：
+            // - 锐化开+HDR开 = .quality（原生亮堂：Smart HDR 多帧层次+锐利）；
+            // - 无锐化+HDR开 = .balanced（保留 HDR 亮暗层次，但降低多帧融合
+            //   锐化权重，油润不抢戏，不过头）；
+            // - 锐化开+HDR关 = .balanced（成片后处理锐化，HDR 层次弱）；
+            // - 无锐化+HDR关 = .speed（单帧油润，绕开 Deep Fusion）。
+            // 原片/模拟同一矩阵。注意 .speed 在部分档位可能限制实际像素/
+            // 无 Live 高质量融合，真机验证。
+            settings.photoQualityPrioritization = (sharpen && hdr) ? .quality
+                : (!sharpen && !hdr) ? .speed : .balanced
             BootLog.write("photoQualityPrioritization=\(settings.photoQualityPrioritization.rawValue)")
             if let device = self.device, device.hasFlash,
                self.photoOutput.supportedFlashModes.contains(flash) {

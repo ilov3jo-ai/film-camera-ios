@@ -12,6 +12,33 @@ extension Color {
     static let sunset = Color(red: 255 / 255, green: 140 / 255, blue: 60 / 255)
 }
 
+/// 锐化开关（带文字状态，Fu 要求一眼看明白）：
+/// 开 = 橙色「锐化开」；关 = 灰色斜杠「无锐化」。
+struct SharpeningToggle: View {
+    @Binding var isOn: Bool
+    var body: some View {
+        Toggle(isOn: $isOn) {
+            HStack(spacing: 6) {
+                ZStack {
+                    Image(systemName: "wand.and.stars")
+                        .font(.subheadline)
+                    if !isOn {
+                        Capsule()
+                            .fill(Color.gray)
+                            .frame(width: 20, height: 2)
+                            .rotationEffect(.degrees(-38))
+                    }
+                }
+                Text(isOn ? "锐化开" : "无锐化")
+                    .font(.subheadline.bold())
+            }
+            .foregroundStyle(isOn ? Color.sunset : Color.gray)
+        }
+        .tint(Color.sunset)
+        .accessibilityLabel(isOn ? "锐化开，原生亮堂" : "无锐化，油润自然")
+    }
+}
+
 // MARK: - 液态玻璃（全 App 统一：菜单/抽屉/面板/胶囊/弹窗）
 //
 // iOS 26 走原生 glassEffect(.regular.interactive())（可交互玻璃带
@@ -1002,7 +1029,8 @@ struct ContentView: View {
     @AppStorage("setResolution") private var preferResolution = 24
     @AppStorage("setLive") private var preferLive = true
     @AppStorage("setStab") private var preferStab = 1
-    @AppStorage("setHDR") private var preferHDR = true
+    @AppStorage("setHDR") private var preferHDR = true   // HDR 默认开（Fu 定版）
+    @AppStorage("hdrDefaultOn101") private var hdrDefaultOn101 = false
     @AppStorage("setMarkStyle") private var preferMarkStyle = 2   // 默认日期戳
     @AppStorage("setMarkPosition") private var preferMarkPosition = 0
     @AppStorage("setMarkText") private var preferMarkText = ""
@@ -1267,6 +1295,12 @@ struct ContentView: View {
         guard !appeared else { return }
         appeared = true
         BootLog.write("ContentView onAppear, first frame rendered")
+        // 1.01 起 HDR 默认开：老安装存的关状态一次性拉回开，之后尊重用户选择
+        if !hdrDefaultOn101 {
+            hdrDefaultOn101 = true
+            preferHDR = true
+            camera.hdrEnabled = true
+        }
         applyPersistedSettings()
         camera.captureAspect = aspect.value
         loadLatestAlbumThumbnail()
@@ -2766,10 +2800,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("原片直拍：胶片与质感不生效，顶级规格、无锐化（可开）")
                 .font(.caption).foregroundStyle(.white.opacity(0.6))
-            Toggle(isOn: $adj.sharpeningEnabled) {
-                Text("锐化").font(.subheadline).foregroundStyle(.white)
-            }
-            .tint(Color.sunset)
+            SharpeningToggle(isOn: $adj.sharpeningEnabled)
             HStack {
                 Text("像素").font(.subheadline).foregroundStyle(.white)
                 Spacer()
@@ -2915,10 +2946,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("画质").font(.headline).foregroundStyle(.white)
             // 清晰与锐化合并：只有一个锐化开关（默认关=无锐化油润）
-            Toggle(isOn: $adj.sharpeningEnabled) {
-                Text("锐化").font(.subheadline).foregroundStyle(.white)
-            }
-            .tint(Color.sunset)
+            SharpeningToggle(isOn: $adj.sharpeningEnabled)
             grainRow
             MarkControlsView(adj: $adj)
         }
