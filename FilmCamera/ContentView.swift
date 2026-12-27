@@ -2830,7 +2830,8 @@ struct ContentView: View {
                 depthImage: croppedAux(capture.depthImage),
                 matteImage: croppedAux(capture.matteImage),
                 focalLengthMM: DepthSidecar.focalLengthMM(
-                    fromMetadata: capture.metadata))
+                    fromMetadata: capture.metadata),
+                visionDepthFallback: true)
             // gain map 同步裁切；HDR 关不写、开必保留
             var gainMap = hdrOn ? capture.hdrGainMapImage : nil
             if let gain = gainMap, base.extent != capture.orientedImage.extent,
@@ -5745,6 +5746,10 @@ struct VersionNotesView: View {
 
     /// 1.0.1：本批 18 项（+ 光圈按钮图标居中）
     private let sections101: [(String, [String])] = [
+        ("续批十六", [
+            "无深度/抠图时成片 Vision 主体兜底：静物宠物也能有限虚化",
+            "估计遮罩不冒充真实深度，强度半径封顶，失败保留原图",
+        ]),
         ("续批十五", [
             "语义抠图补发丝/皮肤/眼镜边缘保护，设备不支持自动降级",
             "深度与抠图方向对齐照片，竖拍不再错位拉伸",

@@ -555,7 +555,8 @@ struct EditView: View {
                 depthImage: capture.depthImage,
                 matteImage: capture.matteImage,
                 focalLengthMM: DepthSidecar.focalLengthMM(
-                    fromMetadata: capture.metadata))
+                    fromMetadata: capture.metadata),
+                visionDepthFallback: true)
             let ui = FilmProcessor.shared.context.createCGImage(
                 processed, from: processed.extent)
                 .map { UIImage(cgImage: $0) }
@@ -630,7 +631,8 @@ struct EditView: View {
                 depthImage: capture.depthImage,
                 matteImage: capture.matteImage,
                 focalLengthMM: DepthSidecar.focalLengthMM(
-                    fromMetadata: capture.metadata))
+                    fromMetadata: capture.metadata),
+                visionDepthFallback: true)
             guard let jpeg = MarkExportRenderer.jpeg(processed: processed,
                                                      adj: currentAdj) else {
                 await MainActor.run {

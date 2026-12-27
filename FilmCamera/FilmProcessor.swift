@@ -366,6 +366,136 @@ final class FilmProcessor {
         return previewMask
     }
 
+    // MARK: - 成片 Vision 主体兜底（续批十六，阶段二/三）
+    //
+    // 无真实深度且无 Portrait Matte 时（静物/宠物/设备不
+    // 交付深度），成片此前直接返回原图、预览有虚化成片没
+    // 有。现对成片原图跑一次 Vision 主体分割作兜底：
+    // 前景实例分割优先（人物/静物/宠物通用），失败/无实例
+    // 降级人物分割（两套 API 不混用）。这是主体遮罩、不是
+    // 真实深度图：不伪造距离，虚化强度与半径封顶（见
+    // applyApertureBlur matteIsEstimated），只做有限背景虚。
+    // 分割失败/覆盖率异常一律返回 nil，成片原图照常保存。
+    // 只经 process(visionDepthFallback: true) 显式开启
+    // （拍摄成片/编辑），Live 合成与视频逐帧管线默认关，
+    // 不逐帧跑 Vision、不阻塞采集线程（调用方均在后台）。
+    private let finalMaskQueue = DispatchQueue(
+        label: "film.aperture.final", qos: .userInitiated)
+    /// 单条缓存（指纹 -> 掩膜，nil=已试过失败）：编辑页
+    /// 反复渲染同一张图不重复分割。只在 finalMaskQueue 访问。
+    private var finalMaskCache: (fingerprint: UInt64, mask: CIImage?)?
+
+    /// 内容指纹：32x32 量化亮度 FNV-1a，同一照片不同
+    /// 缩放/裁切前版本大概率同指纹；碰撞只会复用上一张
+    /// 掩膜一帧，覆盖率门控与边缘引导兜底，风险可接受。
+    private func contentFingerprint(_ image: CIImage) -> UInt64 {
+        let e = image.extent
+        guard e.width > 0, e.height > 0 else { return 0 }
+        let small = image.transformed(by: CGAffineTransform(
+            translationX: -e.origin.x, y: -e.origin.y))
+            .transformed(by: CGAffineTransform(
+                scaleX: 32 / e.width, y: 32 / e.height))
+        var px = [UInt8](repeating: 0, count: 32 * 32 * 4)
+        context.render(small, toBitmap: &px, rowBytes: 32 * 4,
+                       bounds: CGRect(x: 0, y: 0, width: 32, height: 32),
+                       format: .RGBA8, colorSpace: Self.sRGBSpace)
+        var hash: UInt64 = 0xcbf29ce484222325
+        for i in stride(from: 0, to: px.count, by: 4) {
+            let lum = (UInt64(px[i]) + UInt64(px[i + 1]) * 2
+                       + UInt64(px[i + 2])) >> 6
+            hash ^= lum
+            hash &*= 0x100000001b3
+        }
+        hash ^= UInt64((e.width / e.height * 100).rounded())
+        return hash
+    }
+
+    /// 成片主体掩膜（同步，串行队列单飞+缓存）：长边
+    /// 1280 小图分割，掩膜坐标与原图同宽高比，成片侧
+    /// alignedToExtent 对齐。覆盖率 <2%（无主体）或
+    /// >92%（整图误检）拒绝，宁可不虚不乱虚。
+    private func finalSubjectMask(for image: CIImage) -> CIImage? {
+        finalMaskQueue.sync {
+            let fingerprint = contentFingerprint(image)
+            if let cache = finalMaskCache,
+               cache.fingerprint == fingerprint {
+                return cache.mask
+            }
+            let mask = computeFinalSubjectMask(image)
+            finalMaskCache = (fingerprint, mask)
+            return mask
+        }
+    }
+
+    private func computeFinalSubjectMask(_ image: CIImage) -> CIImage? {
+        let e = image.extent
+        guard e.width >= 64, e.height >= 64,
+              e.width.isFinite, e.height.isFinite else { return nil }
+        var small = image.transformed(by: CGAffineTransform(
+            translationX: -e.origin.x, y: -e.origin.y))
+        let longSide = max(e.width, e.height)
+        if longSide > 1280 {
+            let scale = 1280 / longSide
+            small = small.transformed(
+                by: CGAffineTransform(scaleX: scale, y: scale))
+        }
+        guard let cg = context.createCGImage(small, from: small.extent)
+        else { return nil }
+        let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+        var maskBuffer: CVPixelBuffer?
+        var source = "none"
+        if #available(iOS 17.0, *) {
+            let request = VNGenerateForegroundInstanceMaskRequest()
+            do {
+                try handler.perform([request])
+                if let obs = request.results?.first,
+                   !obs.allInstances.isEmpty {
+                    maskBuffer = try obs.generateScaledMaskForImage(
+                        forInstances: obs.allInstances, from: handler)
+                    source = "foreground"
+                }
+            } catch {
+                BootLog.write("final foreground mask failed: \(error)")
+            }
+        }
+        if maskBuffer == nil {
+            let request = VNGeneratePersonSegmentationRequest()
+            request.qualityLevel = .accurate
+            request.outputPixelFormat = kCVPixelFormatType_OneComponent8
+            do {
+                try handler.perform([request])
+                maskBuffer = request.results?.first?.pixelBuffer
+                if maskBuffer != nil { source = "person" }
+            } catch {
+                BootLog.write("final person mask failed: \(error)")
+            }
+        }
+        guard let maskBuffer else {
+            BootLog.write("final subject mask none, keep original")
+            return nil
+        }
+        let mask = CIImage(cvPixelBuffer: maskBuffer)
+        // 覆盖率门控：96 宽采样主体占比
+        let me = mask.extent
+        guard me.width > 0, me.height > 0 else { return nil }
+        let w = 96
+        let h = max(1, Int(96 * me.height / me.width))
+        let mSmall = mask.transformed(by: CGAffineTransform(
+            translationX: -me.origin.x, y: -me.origin.y))
+            .transformed(by: CGAffineTransform(
+                scaleX: CGFloat(w) / me.width,
+                y: CGFloat(h) / me.height))
+        var mpx = [Float](repeating: 0, count: w * h)
+        context.render(mSmall, toBitmap: &mpx, rowBytes: w * 4,
+                       bounds: CGRect(x: 0, y: 0, width: w, height: h),
+                       format: .Rf, colorSpace: nil)
+        let covered = mpx.filter { $0 > 0.5 }.count
+        let coverage = Double(covered) / Double(max(1, w * h))
+        BootLog.write("final subject mask source=\(source) coverage=\(String(format: "%.2f", coverage))")
+        guard coverage >= 0.02, coverage <= 0.92 else { return nil }
+        return mask
+    }
+
     // MARK: - 专业景深引擎（续批十四）
     //
     // 连续视差场 -> 光学弥散圆（CoC）场 -> 4 层分带散景合成，
@@ -525,15 +655,17 @@ final class FilmProcessor {
                                    depthImage: CIImage?,
                                    matteImage: CIImage?,
                                    focusPoint: CGPoint? = nil,
-                                   focalLengthMM: Double = 24)
+                                   focalLengthMM: Double = 24,
+                                   matteIsEstimated: Bool = false)
         -> CIImage {
         guard adj.aperture < 15.9,
               depthImage != nil || matteImage != nil,
               extent.width > 0, extent.height > 0 else { return image }
         let fNumber = min(max(adj.aperture, 1.4), 8)
         let maxSide = max(extent.width, extent.height)
-        // 最大散景半径：ƒ/1.4 全 CoC 时约长边 1.6%
-        let maxRadius = maxSide * 0.016
+        // 最大散景半径：ƒ/1.4 全 CoC 时约长边 1.6%；
+        // Vision 估计遮罩无真实距离，半径封顶 65% 有限虚
+        let maxRadius = maxSide * (matteIsEstimated ? 0.0104 : 0.016)
         guard maxRadius > 0.5 else { return image }
 
         // 1) CoC 场（对齐成片尺寸）
@@ -569,7 +701,11 @@ final class FilmProcessor {
                   let kernel = Self.matteCoCKernel {
             // 无深度（预览 Vision matte）：伪 CoC，ƒ 强弱
             // 映射与深度路径同量级，预览/成片相对一致
-            let strength = Float(0.22 + 0.78 * 1.4 / fNumber)
+            // 估计遮罩强度封顶 0.62：遮罩不是深度，
+            // 不冒充 ƒ/1.4 全虚，背景有限虚化保层次
+            let strength = matteIsEstimated
+                ? min(Float(0.22 + 0.78 * 1.4 / fNumber), 0.62)
+                : Float(0.22 + 0.78 * 1.4 / fNumber)
             coc = kernel.apply(
                 extent: extent,
                 roiCallback: { _, rect in rect },
@@ -599,7 +735,17 @@ final class FilmProcessor {
         // matte 主体保护：主体内 CoC 压到 10%（引导精修后
         // 再保险，头发边缘 matte 不全时靠 guided 贴边）
         if let matteImage,
-           let matteAligned = alignedToExtent(matteImage, extent) {
+           var matteAligned = alignedToExtent(matteImage, extent) {
+            if matteIsEstimated {
+                // 估计遮罩边缘不如系统抠图准：保护区微膨胀
+                // 约长边 0.08%，防虚化吃进头发/物体轮廓，
+                // 代价是边缘一圈略锐，好过光晕穿透
+                matteAligned = matteAligned.clampedToExtent()
+                    .applyingFilter("CIMorphologyMaximum", parameters: [
+                        kCIInputRadiusKey:
+                            max(1, maxSide * 0.0008)])
+                    .cropped(to: extent)
+            }
             let protect = matteAligned.applyingFilter(
                 "CIColorMatrix", parameters: [
                     "inputRVector": CIVector(x: -0.9, y: 0, z: 0, w: 0),
@@ -683,14 +829,16 @@ final class FilmProcessor {
                  focusPoint: CGPoint? = nil,
                  depthImage: CIImage? = nil,
                  matteImage: CIImage? = nil,
-                 focalLengthMM: Double = 24) -> CIImage {
+                 focalLengthMM: Double = 24,
+                 visionDepthFallback: Bool = false) -> CIImage {
         let output = processImpl(input, stock: stock, adj: adj,
                                  cubeLUT: cubeLUT, seed: seed,
                                  zebra: zebra, preview: preview,
                                  focusPoint: focusPoint,
                                  depthImage: depthImage,
                                  matteImage: matteImage,
-                                 focalLengthMM: focalLengthMM)
+                                 focalLengthMM: focalLengthMM,
+                                 visionDepthFallback: visionDepthFallback)
         if !preview, input.extent.width >= 1000,
            input.extent.width.isFinite {
             hdrLock.lock()
@@ -713,7 +861,17 @@ final class FilmProcessor {
                  focusPoint: CGPoint? = nil,
                  depthImage: CIImage? = nil,
                  matteImage: CIImage? = nil,
-                 focalLengthMM: Double = 24) -> CIImage {
+                 focalLengthMM: Double = 24,
+                 visionDepthFallback: Bool = false) -> CIImage {
+        // 成片 Vision 兜底：无真实深度且无系统抠图时才跑
+        // （真实深度优先，不重复分割）；失败返回 nil 走
+        // 原图。预览走缓存掩膜，不在此同步分割。
+        let visionMatte = (!preview && visionDepthFallback
+            && adj.aperture < 15.9
+            && depthImage == nil && matteImage == nil)
+            ? finalSubjectMask(for: input) : nil
+        let effectiveMatte = matteImage ?? visionMatte
+            ?? (preview ? cachedPreviewMask() : nil)
         var img = input
         let extent = img.extent
         guard extent.width > 0, extent.height > 0,
@@ -738,10 +896,10 @@ final class FilmProcessor {
             out = applyApertureBlur(
                 out, adj: adj, extent: extent,
                 depthImage: depthImage,
-                matteImage: matteImage
-                    ?? (preview ? cachedPreviewMask() : nil),
+                matteImage: effectiveMatte,
                 focusPoint: focusPoint,
-            focalLengthMM: focalLengthMM)
+                focalLengthMM: focalLengthMM,
+                matteIsEstimated: visionMatte != nil)
             if zebra { out = applyZebra(out, extent: extent) }
             return checkedSize(out, extent: extent, stage: "original")
         }
@@ -902,10 +1060,10 @@ final class FilmProcessor {
         img = applyApertureBlur(
             img, adj: adj, extent: extent,
             depthImage: depthImage,
-            matteImage: matteImage
-                ?? (preview ? cachedPreviewMask() : nil),
+            matteImage: effectiveMatte,
             focusPoint: focusPoint,
-            focalLengthMM: focalLengthMM)
+            focalLengthMM: focalLengthMM,
+            matteIsEstimated: visionMatte != nil)
 
         // 10) 颗粒（独立开关，可叠加任意质感；强度沿用参数面板数值）：随机噪声 → 单色 → 按亮度加权（中间调最明显，模拟卤化银统计）
         let grainAmount = (!preview && adj.grainEnabled && adj.texture == .grain)
