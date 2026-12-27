@@ -3715,8 +3715,7 @@ struct ContentView: View {
                         get: { Double(camera.exposureBias) },
                         set: { camera.setExposureBias(Float($0))
                                scheduleExposureHide(after: 6) }),
-                    range: Double(camera.exposureBiasLimits.lowerBound)
-                        ...Double(camera.exposureBiasLimits.upperBound))
+                    range: (Double(camera.exposureBiasLimits.lowerBound) ... Double(camera.exposureBiasLimits.upperBound)))
                 Spacer()
                 exposureVerticalSlider(
                     title: "ISO",
@@ -3729,8 +3728,7 @@ struct ContentView: View {
                                            ?? camera.currentISO)) },
                         set: { camera.setManualISO(Float(pow(2.0, $0)))
                                scheduleExposureHide(after: 6) }),
-                    range: log2(Double(camera.isoRange.lowerBound))
-                        ...log2(Double(camera.isoRange.upperBound)))
+                    range: (log2(Double(camera.isoRange.lowerBound)) ... log2(Double(camera.isoRange.upperBound))))
             }
             .padding(.horizontal, 14)
             // 下横杆快门：短杆居中
@@ -3751,8 +3749,7 @@ struct ContentView: View {
                                 ?? camera.currentShutterSeconds) },
                     set: { camera.setManualShutter(seconds: pow(2.0, $0))
                            scheduleExposureHide(after: 6) }),
-                    range: log2(camera.shutterRange.lowerBound)
-                        ...log2(camera.shutterRange.upperBound))
+                    range: (log2(camera.shutterRange.lowerBound) ... log2(camera.shutterRange.upperBound)))
                     .frame(width: 190)
             }
             .padding(.vertical, 8).padding(.horizontal, 14)
