@@ -7,272 +7,6 @@ import UIKit
 import AudioToolbox
 import VideoToolbox
 
-/// 像素档位：默认 24MP（清晰与速度平衡），可切 12MP（快）/ 48MP（满血）
-enum PhotoResolution: Int, CaseIterable, Identifiable {
-    case mp12 = 12, mp24 = 24, mp48 = 48
-    var id: Int { rawValue }
-    var label: String { "\(rawValue)MP" }
-    /// 目标像素数（用于在 format 的 supportedMaxPhotoDimensions 里匹配最接近的尺寸）
-    var targetPixels: Double { Double(rawValue) * 1_000_000 }
-}
-
-/// Live 防抖等级：关闭 / 一级 / 二级 / 三级，默认关闭。
-/// 仅 Live 相机使用；纯视频模式走原生管线、不设防抖
-/// （Fu 定版：视频不要防抖，连接恒 off）。
-/// Live 连接映射整体减弱一档：off / standard / cinematic /
-/// cinematicExtended，相邻档物理差距拉开；不支持的镜头/格式
-/// 系统自动降级并 toast。
-enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
-    case off = 0, level1 = 1, level2 = 2, level3 = 3
-    var id: Int { rawValue }
-    var label: String {
-        switch self {
-        case .off: return "关闭"
-        case .level1: return "一级"
-        case .level2: return "二级"
-        case .level3: return "三级"
-        }
-    }
-    /// 照片 Live 连接映射（强档）
-    var mode: AVCaptureVideoStabilizationMode {
-        switch self {
-        case .off: return .off
-        case .level1: return .cinematic
-        case .level2: return .cinematicExtended
-        case .level3:
-            if #available(iOS 18.0, *) { return .cinematicExtendedEnhanced }
-            return .cinematicExtended
-        }
-    }
-    /// Live 连接映射（整体减弱一档，三级差距拉开）
-    var videoMode: AVCaptureVideoStabilizationMode {
-        switch self {
-        case .off: return .off
-        case .level1: return .standard
-        case .level2: return .cinematic
-        case .level3: return .cinematicExtended
-        }
-    }
-    init(mode: AVCaptureVideoStabilizationMode) {
-        if #available(iOS 18.0, *), mode == .cinematicExtendedEnhanced {
-            self = .level3
-            return
-        }
-        switch mode {
-        case .standard, .cinematic: self = .level1
-        case .cinematicExtended: self = .level2
-        default: self = .off
-        }
-    }
-    /// 防抖模式物理强度排序（比较 active 是否达到所选档用；
-    /// .auto 是系统自选、不算任何一档，排 0 不冒充生效）
-    static func rank(of mode: AVCaptureVideoStabilizationMode) -> Int {
-        if #available(iOS 18.0, *), mode == .cinematicExtendedEnhanced {
-            return 4
-        }
-        switch mode {
-        case .standard: return 1
-        case .cinematic: return 2
-        case .cinematicExtended: return 3
-        default: return 0
-        }
-    }
-    /// Live 实际档位反查（与 videoMode 对应）
-    init(videoMode mode: AVCaptureVideoStabilizationMode) {
-        if #available(iOS 18.0, *), mode == .cinematicExtendedEnhanced {
-            self = .level3
-            return
-        }
-        switch mode {
-        case .standard: self = .level1
-        case .cinematic: self = .level2
-        case .cinematicExtended: self = .level3
-        default: self = .off
-        }
-    }
-}
-
-/// 视频格式档位（仅视频模式顶栏显示/可调，拍照界面不出现）
-enum VideoFormatOption: String, CaseIterable, Identifiable {
-    case hd30 = "1080P 30", hd60 = "1080P 60", uhd30 = "4K 30", uhd60 = "4K 60", uhd120 = "4K 120"
-    var id: String { rawValue }
-    var label: String { rawValue }
-    var width: Int32 { self == .hd30 || self == .hd60 ? 1920 : 3840 }
-    var height: Int32 { self == .hd30 || self == .hd60 ? 1080 : 2160 }
-    var fps: Double { self == .uhd120 ? 120 : (self == .hd60 || self == .uhd60 ? 60 : 30) }
-}
-
-/// 一次拍摄的完整结果：方向校正后的原图 + 可选 RAW 原片 + Live 视频，
-/// 交给拍后编辑页重新选影调/调参数后再保存。
-struct CapturedPhoto: Identifiable {
-    let id = UUID()
-    var orientedImage: CIImage
-    var rawData: Data?
-    var liveURL: URL?
-    var size: CGSize
-    var isRAW: Bool
-    /// 拍摄画幅（宽/高，竖屏如 3/4、1、9/16）；nil = 不裁切。
-    /// 编辑页按此中心裁切成片，RAW 原片数据本身不裁。
-    var cropAspect: CGFloat? = nil
-    /// 拍摄瞬间的位置（定位开关开且有新鲜定位时），保存时写入相册资产
-    var location: CLLocation? = nil
-    /// 拍摄元数据（AVCapturePhoto.metadata 原样）：相机/镜头/ISO/
-    /// 焦距/EV/光圈/快门等，成片重编码会剥 EXIF，保存时靠它写回，
-    /// 否则系统相册显示「无相机信息/无镜头信息」。相册图进编辑时
-    /// 由 PhotoSaver.imageProperties 读回填充。
-    var metadata: [String: Any] = [:]
-    /// HDR gain map（Smart HDR HEIF 辅助图，已与 orientedImage 同方向/镜像）：
-    /// 默认解码只得 SDR 基底，高亮靠它重建；保存时随 HEIF 写回，
-    /// 否则屏幕不高亮。HDR 关/无 gain map 时 nil。
-    var hdrGainMapImage: CIImage? = nil
-    /// 原始 content headroom（expandToHDR 解码读得，>1 可达 8；
-    /// 0 = 未知/无 HDR）。诊断与注册表用，编码时 headroom
-    /// 由 gain map 原始 properties 携带。
-    var hdrHeadroom: Float = 0
-    /// 系统原文件数据（fileDataRepresentation 原样）：原生无修改
-    /// 时直通保存，不解码重编码，P3/HDR gain map/EXIF/Live
-    /// 配对标识全部原样保留。相册图进编辑时为原文件数据。
-    var originalData: Data? = nil
-    /// 原文件是否可直接当成片用：手动镜像/方向兜底旋转过的
-    /// 成片与原文件像素不一致，此时不可直通。
-    var originalDataIsDisplayReady: Bool = false
-    /// 点按对焦点（成片归一化坐标，x 右 y 下，0...1）：
-    /// 焦点框据此显示，不再默认画面中心。
-    var focusPoint: CGPoint? = nil
-    /// Live 配对标识：系统 Live 为静图 MakerApple 17，
-    /// 合成 Live 为合成时生成的 UUID（已写进配对视频
-    /// content.identifier）。保存时必须传给
-    /// AppAlbum.save(liveContentIdentifier:) 写进静图，
-    /// 否则静图/视频标识不一致，系统相册不认 Live。
-    var liveContentIdentifier: String? = nil
-    /// 光圈景深：系统深度（视差）/抠图（人像或语义），已与
-    /// orientedImage 同方向/镜像；光圈关或设备不支持时 nil。
-    var depthImage: CIImage? = nil
-    var matteImage: CIImage? = nil
-    /// Live 相机静图（点按无配对片段也算）：静图来自视频帧、
-    /// 无 HDR gain map，保存层据此走 HEIF 编码对齐原生
-    /// Live 静图格式，不再落 JPEG（真机对比：原生 HEIF、
-    /// 本 app JPEG）。照片档恒 false，编码路径不变。
-    var isLiveCameraCapture: Bool = false
-    /// 拍摄光圈 ƒ 值（sidecar 读回，编辑页重调初始值）
-    var apertureValue: Double = 16
-    /// 非破坏编辑原图数据（sidecar 存的拍摄原文件，
-    /// 编辑保存时原样带回 sidecar，不被成片覆盖）
-    var sidecarOriginalData: Data? = nil
-}
-
-/// 定位跟踪：开关读 UserDefaults "setLocation"（默认开，设置页写该 key）。
-/// 相机启动/拍照/录制/保存时 refresh()：未授权则请求 WhenInUse，
-/// 已授权则持续更新，latestLocation 只给 5 分钟内的新鲜位置。
-/// CLLocationManager 只在主线程创建/操作（回调需要 runloop），
-/// latestLocation 加锁供会话/保存后台线程读。
-final class LocationTracker: NSObject, CLLocationManagerDelegate {
-    static let shared = LocationTracker()
-    private var manager: CLLocationManager?
-    private let lock = NSLock()
-    private var last: CLLocation?
-    /// 设置页请求权限后的回调（主线程），用于同步开关/弹提示
-    private var pendingAuthorizationCompletion: ((CLAuthorizationStatus) -> Void)?
-
-    /// 当前系统定位授权状态（设置页开关与系统同步用）
-    var authorizationStatus: CLAuthorizationStatus {
-        ensureManager().authorizationStatus
-    }
-
-    static var isEnabled: Bool {
-        UserDefaults.standard.object(forKey: "setLocation") as? Bool ?? true
-    }
-
-    var latestLocation: CLLocation? {
-        guard Self.isEnabled else { return nil }
-        lock.lock(); defer { lock.unlock() }
-        guard let last, last.horizontalAccuracy >= 0,
-              abs(last.timestamp.timeIntervalSinceNow) < 300 else { return nil }
-        return last
-    }
-
-    /// 主线程确保 manager 存在（delegate 回调走主 runloop）
-    private func ensureManager() -> CLLocationManager {
-        if let manager { return manager }
-        let m = CLLocationManager()
-        m.delegate = self
-        m.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
-        m.distanceFilter = 10
-        manager = m
-        return m
-    }
-
-    func refresh() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let m = self.ensureManager()
-            guard Self.isEnabled else {
-                m.stopUpdatingLocation()
-                return
-            }
-            switch m.authorizationStatus {
-            case .notDetermined:
-                m.requestWhenInUseAuthorization()
-            case .authorizedWhenInUse, .authorizedAlways:
-                m.startUpdatingLocation()
-            default:
-                m.stopUpdatingLocation()   // 拒绝/受限：拍摄时静默无定位，设置页会提示去系统设置
-            }
-        }
-    }
-
-    /// 设置页开关打开时显式请求权限：未决定弹系统弹窗，
-    /// 已决定直接回当前状态（拒绝时由设置页提示去系统设置）。
-    func requestAuthorization(completion: @escaping (CLAuthorizationStatus) -> Void) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let m = self.ensureManager()
-            guard m.authorizationStatus == .notDetermined else {
-                completion(m.authorizationStatus)
-                return
-            }
-            self.pendingAuthorizationCompletion = completion
-            m.requestWhenInUseAuthorization()
-        }
-    }
-
-    /// 设置页开关关闭：立即停定位并清掉缓存位置
-    func stop() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.manager?.stopUpdatingLocation()
-            self.lock.lock(); self.last = nil; self.lock.unlock()
-        }
-    }
-
-    func locationManager(_ manager: CLLocationManager,
-                         didUpdateLocations locations: [CLLocation]) {
-        guard let loc = locations.last else { return }
-        lock.lock(); last = loc; lock.unlock()
-    }
-
-    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        if Self.isEnabled,
-           manager.authorizationStatus == .authorizedWhenInUse
-            || manager.authorizationStatus == .authorizedAlways {
-            manager.startUpdatingLocation()
-        } else {
-            manager.stopUpdatingLocation()
-        }
-        if let completion = pendingAuthorizationCompletion {
-            pendingAuthorizationCompletion = nil
-            completion(manager.authorizationStatus)
-        }
-    }
-}
-
-extension CLLocation {
-    /// ISO 6709 字符串（视频 location metadata 用），如 +31.2304+121.4737/
-    var iso6709String: String {
-        String(format: "%+.6f%+.6f/", coordinate.latitude, coordinate.longitude)
-    }
-}
-
 /// 相机核心：AVCaptureSession + 实时帧回调（胶片预览）+ 像素可切换/HDR/Live/RAW 拍照。
 final class CameraManager: NSObject, ObservableObject {
     @Published var isRunning = false
@@ -414,6 +148,26 @@ final class CameraManager: NSObject, ObservableObject {
     private let photoOutput = AVCapturePhotoOutput()
     private let movieOutput = AVCaptureMovieFileOutput()
     private let audioOutput = AVCaptureAudioDataOutput()
+    /// 4K120 实时录制专用数据输出：MovieFileOutput 会把
+    /// >60fps 高帧率按慢动作重定时（真机 120 拍成 30fps
+    /// 慢动作），故仅 120 档改 Video/AudioDataOutput +
+    /// AVAssetWriter 按样本原始 PTS 写实时 120；其余档位
+    /// 仍走原生 MovieFileOutput，不动已验管线。
+    private let writerVideoOutput = AVCaptureVideoDataOutput()
+    private let writerAudioOutput = AVCaptureAudioDataOutput()
+    private let writerQueue = DispatchQueue(label: "film.camera.writer120")
+    /// 以下 writer 状态只在 writerQueue 访问（采集回调同队列）
+    private var writer120: AVAssetWriter?
+    private var writer120VideoInput: AVAssetWriterInput?
+    private var writer120AudioInput: AVAssetWriterInput?
+    private var writer120URL: URL?
+    private var writer120Pending: (url: URL, metadata: [AVMetadataItem], hdrMode: VideoHDRMode, withAudio: Bool, audioSampleRate: Double, audioChannels: Int, colorSpace: AVCaptureColorSpace)?
+    private var writer120Started = false
+    private var writer120Finishing = false
+    private var writer120StartPTS = CMTime.invalid
+    private var writer120LastPTS = CMTime.invalid
+    private var writer120Frames = 0
+    private var writer120Dropped = 0
     private let liveQueue = DispatchQueue(label: "film.camera.live")
     private var audioInput: AVCaptureDeviceInput?
     private var recordTimer: Timer?
@@ -647,7 +401,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.queueCaptureRotationAngle = angle
             BootLog.write("device orientation -> capture rotationAngle \(angle)")
             // 录制中不改方向（会毁掉正在录的视频），下次录制/拍照时生效
-            guard self.isConfigured, !self.movieOutput.isRecording else { return }
+            guard self.isConfigured, !self.movieOutput.isRecording, !self.isWriter120Active else { return }
             self.session.beginConfiguration()
             self.applyConnectionSettings()
             self.session.commitConfiguration()
@@ -700,6 +454,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.photoMirroredByConnection = $0
         }
         apply(movieOutput, angle: queueCaptureRotationAngle)
+        apply(writerVideoOutput, angle: queueCaptureRotationAngle)
         publishFrameState()
     }
 
@@ -773,6 +528,8 @@ final class CameraManager: NSObject, ObservableObject {
 
     @objc private func sessionInterrupted(_ note: Notification) {
         BootLog.write("session interrupted: \(note.userInfo ?? [:])")
+        // 120 writer 录制中被中断：立即收尾保住已录部分
+        writerQueue.async { self.finishWriter120(salvage: true) }
     }
 
     /// 来电/切后台等中断结束后自动恢复预览，不让用户手动重开
@@ -866,6 +623,98 @@ final class CameraManager: NSObject, ObservableObject {
         livePhotoEnabled = false
     }
 
+    // MARK: 4K120 Writer 管线
+
+    private var queueUsesWriter120: Bool {
+        queueVideoMode && !queueLiveMode && queueVideoFormat == .uhd120
+    }
+    /// writer 是否已武装/录制（writerQueue 状态的跨队列只读探针）
+    private var isWriter120Active: Bool {
+        writerQueue.sync { writer120Pending != nil || writer120 != nil }
+    }
+    /// 当前录制输出就绪判定（会话队列）：120 认 writer 数据
+    /// 输出，其余认 movieOutput，守卫口径与实际录制一致。
+    private var recordOutputReady: Bool {
+        if queueUsesWriter120 {
+            return session.outputs.contains(writerVideoOutput)
+                && (writerVideoOutput.connection(with: .video)?.isEnabled ?? false)
+        }
+        return session.outputs.contains(movieOutput)
+            && (movieOutput.connection(with: .video)?.isEnabled ?? false)
+    }
+    /// 收敛录制输出集合（调用方已 beginConfiguration）：
+    /// 纯视频 120 只挂 writerVideoOutput（不与 movieOutput
+    /// 双挂抢 4K120 带宽），其余纯视频只挂 movieOutput，
+    /// Live/照片两者都卸。writerAudioOutput 在按下录制、
+    /// 麦克风输入就绪后才挂（无输入时 canAdd 必假）。
+    private func reconcileRecordOutputs(video: Bool, live: Bool,
+                                        format: VideoFormatOption) {
+        let wantWriter = video && !live && format == .uhd120
+        let wantMovie = video && !live && format != .uhd120
+        if wantWriter {
+            if session.outputs.contains(movieOutput) {
+                session.removeOutput(movieOutput)
+            }
+            if !session.outputs.contains(writerVideoOutput) {
+                if session.canAddOutput(writerVideoOutput) {
+                    session.addOutput(writerVideoOutput)
+                } else {
+                    BootLog.write("writer120 videoOutput canAdd=false outputs=\(session.outputs.map { String(describing: type(of: $0)) })")
+                }
+            }
+        } else {
+            if session.outputs.contains(writerVideoOutput) {
+                session.removeOutput(writerVideoOutput)
+            }
+            if session.outputs.contains(writerAudioOutput) {
+                session.removeOutput(writerAudioOutput)
+            }
+            if wantMovie, !session.outputs.contains(movieOutput) {
+                if session.canAddOutput(movieOutput) {
+                    session.addOutput(movieOutput)
+                } else {
+                    BootLog.write("setPipelineMode movieOutput canAdd=false outputs=\(session.outputs.map { String(describing: type(of: $0)) })")
+                }
+            }
+            if !wantMovie, session.outputs.contains(movieOutput) {
+                session.removeOutput(movieOutput)
+            }
+        }
+    }
+    /// 120 数据输出定版（applyVideoFormat 后、事务内）：
+    /// 全尺寸帧（deliversPreviewSized 关）、HDR 用 x420
+    /// 10-bit 并保留动态 HDR 元数据附件（Apple 文档：
+    /// DataOutput+AssetWriter 录 HDR 须开此开关，writer
+    /// 压缩设置同步 PreserveDynamicHDRMetadata），SDR 用
+    /// 420 8-bit 原生像素不经 BGRA 转换。目标格式不在
+    /// available 内不硬设（抛异常面），记日志走系统默认。
+    private func configureWriter120Output() {
+        guard queueUsesWriter120,
+              session.outputs.contains(writerVideoOutput) else { return }
+        writerVideoOutput.alwaysDiscardsLateVideoFrames = true
+        writerVideoOutput.automaticallyConfiguresOutputBufferDimensions = false
+        writerVideoOutput.deliversPreviewSizedOutputBuffers = false
+        writerVideoOutput.preservesDynamicHDRMetadata =
+            queueVideoHDRMode != .sdr
+        let target: OSType = queueVideoHDRMode != .sdr
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let current = (writerVideoOutput.videoSettings[
+            kCVPixelBufferPixelFormatTypeKey as String] as? NSNumber)?
+            .uint32Value
+        if current != target {
+            if writerVideoOutput.availableVideoPixelFormatTypes.contains(target) {
+                writerVideoOutput.videoSettings = [
+                    kCVPixelBufferPixelFormatTypeKey as String: target]
+            } else {
+                BootLog.write("writer120 pixelFormat unavailable target=\(target) available=\(writerVideoOutput.availableVideoPixelFormatTypes)")
+            }
+        }
+        writerVideoOutput.setSampleBufferDelegate(self, queue: writerQueue)
+        writerAudioOutput.setSampleBufferDelegate(self, queue: writerQueue)
+        BootLog.write("writer120 configured hdrMode=\(queueVideoHDRMode) pixelFormat=\(target) preservesHDR=\(writerVideoOutput.preservesDynamicHDRMetadata)")
+    }
+
     // MARK: 配置
 
     private func configure() {
@@ -933,8 +782,11 @@ final class CameraManager: NSObject, ObservableObject {
         configureContinuousFocus(device)
         // 若进入视频模式时相机还没就绪，configure 时一并挂 movie 输出
         if queueVideoMode {
-            if session.canAddOutput(movieOutput) { session.addOutput(movieOutput) }
-            let result = applyVideoFormat(queueVideoFormat)
+            reconcileRecordOutputs(video: true, live: queueLiveMode,
+                                   format: queueVideoFormat)
+            let result = applyVideoFormat(queueVideoFormat,
+                                          hdrAllowed: !queueLiveMode)
+            configureWriter120Output()
             applyConnectionSettings()
             if !result.supported || !result.hdr {
                 DispatchQueue.main.async {
@@ -974,8 +826,7 @@ final class CameraManager: NSObject, ObservableObject {
         let videoReady = self.queueVideoMode && !self.queueLiveMode
             && self.session.isRunning && self.device != nil
             && !self.session.inputs.isEmpty
-            && self.session.outputs.contains(self.movieOutput)
-            && (self.movieOutput.connection(with: .video)?.isEnabled ?? false)
+            && self.recordOutputReady
         BootLog.write("configure videoReady=\(videoReady) video=\(self.queueVideoMode) live=\(self.queueLiveMode) inputs=\(self.session.inputs.count) outputs=\(self.session.outputs.map { String(describing: type(of: $0)) })")
         DispatchQueue.main.async {
             self.isRunning = self.session.isRunning
@@ -1402,6 +1253,8 @@ final class CameraManager: NSObject, ObservableObject {
                 ? photoOutput.connection(with: .video) : nil),
             ("movie", session.outputs.contains(movieOutput)
                 ? movieOutput.connection(with: .video) : nil),
+            ("writer120", session.outputs.contains(writerVideoOutput)
+                ? writerVideoOutput.connection(with: .video) : nil),
         ]
         let existing = named.compactMap { item in
             item.conn.map { (name: item.name, conn: $0) }
@@ -1545,7 +1398,10 @@ final class CameraManager: NSObject, ObservableObject {
         applyConnectionSettings()
         // 视频模式换镜头后恢复视频 format（applyFormat 刚按拍照档位设过）
         if queueVideoMode {
+            reconcileRecordOutputs(video: true, live: queueLiveMode,
+                                   format: queueVideoFormat)
             let result = applyVideoFormat(queueVideoFormat, hdrAllowed: !queueLiveMode)
+            configureWriter120Output()
             applyConnectionSettings()
             if !queueLiveMode, !result.supported || !result.hdr {
                 DispatchQueue.main.async {
@@ -2175,6 +2031,16 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
     func captureOutput(_ output: AVCaptureOutput,
                        didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
+        // 4K120 writer 样本直通（writerQueue）：不建 CIImage、
+        // 不改 PTS，实时 120 的关键就是原样 append
+        if output === writerVideoOutput {
+            appendWriter120Video(sampleBuffer)
+            return
+        }
+        if output === writerAudioOutput {
+            appendWriter120Audio(sampleBuffer)
+            return
+        }
         if output === audioOutput {
             guard frameStateSnapshot.liveMode else { return }
             let t = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
@@ -2591,17 +2457,10 @@ extension CameraManager {
             }
             BootLog.write("setPipelineMode step=outputs+preset outputs=\(self.session.outputs.map { String(describing: type(of: $0)) }) preset=\(self.session.sessionPreset.rawValue)")
             if video {
-                if !live, !self.session.outputs.contains(self.movieOutput) {
-                    if self.session.canAddOutput(self.movieOutput) {
-                        self.session.addOutput(self.movieOutput)
-                    } else {
-                        BootLog.write("setPipelineMode movieOutput canAdd=false outputs=\(self.session.outputs.map { String(describing: type(of: $0)) })")
-                    }
-                }
-                if live, self.session.outputs.contains(self.movieOutput) {
-                    self.session.removeOutput(self.movieOutput)
-                }
+                self.reconcileRecordOutputs(video: true, live: live,
+                                            format: format)
                 let result = self.applyVideoFormat(format, hdrAllowed: !live)
+                self.configureWriter120Output()
                 self.applyConnectionSettings()
                 if live { self.ensureLiveAudioInput() }
                 DispatchQueue.main.async {
@@ -2620,9 +2479,8 @@ extension CameraManager {
                 // 退视频回拍照：预览帧回 32BGRA（HLG 10-bit
                 // 只在视频 HDR 期间用，拍照管线按 sRGB BGRA）
                 self.setPreviewPixelFormat(kCVPixelFormatType_32BGRA)
-                if self.session.outputs.contains(self.movieOutput) {
-                    self.session.removeOutput(self.movieOutput)
-                }
+                self.reconcileRecordOutputs(video: false, live: false,
+                                            format: format)
                 if let audioInput = self.audioInput {
                     self.session.removeInput(audioInput)
                     self.audioInput = nil
@@ -2651,9 +2509,8 @@ extension CameraManager {
                 // 定位卡在建输入/挂输出/连接哪一步
                 let ready = self.device != nil
                     && !self.session.inputs.isEmpty
-                    && self.session.outputs.contains(self.movieOutput)
-                    && (self.movieOutput.connection(with: .video)?.isEnabled ?? false)
-                BootLog.write("videoPipeline ready=\(ready) gen=\(generation) inputs=\(self.session.inputs.count) movieInSession=\(self.session.outputs.contains(self.movieOutput)) movieConnEnabled=\(self.movieOutput.connection(with: .video)?.isEnabled ?? false)")
+                    && self.recordOutputReady
+                BootLog.write("videoPipeline ready=\(ready) gen=\(generation) inputs=\(self.session.inputs.count) writer120=\(self.queueUsesWriter120) recordOutputReady=\(self.recordOutputReady)")
                 DispatchQueue.main.async {
                     guard generation == self.pipelineGeneration,
                           self.isVideoMode, !self.isLiveMode else { return }
@@ -2706,7 +2563,11 @@ extension CameraManager {
             self.queueVideoFormat = option
             self.publishFrameState()
             self.session.beginConfiguration()
+            self.reconcileRecordOutputs(video: true,
+                                        live: self.queueLiveMode,
+                                        format: option)
             let result = self.applyVideoFormat(option, hdrAllowed: !self.queueLiveMode)
+            self.configureWriter120Output()
             self.applyConnectionSettings()
             // Live 切 4K60 封顶时 toast 实际档位；纯视频恒关不提示
             self.applyStabilization(self.effectiveStabilization,
@@ -2714,8 +2575,7 @@ extension CameraManager {
             self.session.commitConfiguration()
             let ready = !self.queueLiveMode && self.device != nil
                 && !self.session.inputs.isEmpty
-                && self.session.outputs.contains(self.movieOutput)
-                && (self.movieOutput.connection(with: .video)?.isEnabled ?? false)
+                && self.recordOutputReady
             BootLog.write("videoFormat committed ready=\(ready) gen=\(generation) format=\(option.label) supported=\(result.supported)")
             DispatchQueue.main.async {
                 if generation == self.pipelineGeneration,
@@ -3409,6 +3269,278 @@ extension CameraManager {
         }
     }
 
+
+    /// 武装 120 writer（writerQueue）：writer 本体等首帧
+    /// 样本到达才建，宽高/像素格式以样本真实 format 为准
+    /// （连接旋转后竖帧 2160x3840），不拿档位标称猜。
+    private func armWriter120(url: URL, metadata: [AVMetadataItem],
+                              hdrMode: VideoHDRMode, withAudio: Bool,
+                              audioSampleRate: Double,
+                              audioChannels: Int,
+                              colorSpace: AVCaptureColorSpace) {
+        writerQueue.async {
+            guard self.writer120Pending == nil, self.writer120 == nil else {
+                BootLog.write("writer120 arm ignored: already active")
+                return
+            }
+            self.writer120Pending = (url, metadata, hdrMode, withAudio,
+                                     audioSampleRate, audioChannels,
+                                     colorSpace)
+            self.writer120URL = url
+            self.writer120Started = false
+            self.writer120Finishing = false
+            self.writer120Frames = 0
+            self.writer120Dropped = 0
+            self.writer120StartPTS = .invalid
+            self.writer120LastPTS = .invalid
+            BootLog.write("writer120 armed hdrMode=\(hdrMode) audio=\(withAudio)")
+        }
+    }
+
+    /// 首帧建 writer（writerQueue）：HEVC Main10/HLG 色彩/
+    /// 动态 HDR 元数据保留与 MovieFileOutput 路径同口径；
+    /// 压缩期望帧率 120、码率按原生 4K120 量级（约
+    /// 90Mbps），样本 PTS 原样写入即实时 120 轨道，
+    /// 不做任何重定时。失败清状态并明示，不假录。
+    private func makeWriter120(firstSample: CMSampleBuffer) -> Bool {
+        guard let pending = writer120Pending,
+              let formatDesc = CMSampleBufferGetFormatDescription(firstSample)
+        else { return false }
+        let dims = CMVideoFormatDescriptionGetDimensions(formatDesc)
+        guard dims.width > 0, dims.height > 0 else { return false }
+        let writer: AVAssetWriter
+        do {
+            writer = try AVAssetWriter(outputURL: pending.url,
+                                       fileType: .mov)
+        } catch {
+            BootLog.write("writer120 create failed: \(error)")
+            failWriter120(message: "4K120 录制初始化失败，请重试")
+            return false
+        }
+        let timescale = writerVideoOutput
+            .recommendedMediaTimeScaleForAssetWriter
+        if timescale > 0 { writer.movieTimeScale = timescale }
+        var compression: [String: Any] = [
+            AVVideoExpectedSourceFrameRateKey: 120,
+            AVVideoAverageBitRateKey: 90_000_000,
+            AVVideoMaxKeyFrameIntervalKey: 120,
+            AVVideoAllowFrameReorderingKey: false,
+        ]
+        var settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.hevc,
+            AVVideoWidthKey: Int(dims.width),
+            AVVideoHeightKey: Int(dims.height),
+        ]
+        if pending.hdrMode == .dolbyVision84 {
+            settings[AVVideoProfileLevelKey] =
+                kVTProfileLevel_HEVC_Main10_AutoLevel as String
+        }
+        if pending.hdrMode != .sdr {
+            settings[AVVideoColorPropertiesKey] = [
+                AVVideoColorPrimariesKey:
+                    AVVideoColorPrimaries_ITU_R_2020,
+                AVVideoTransferFunctionKey:
+                    AVVideoTransferFunction_ITU_R_2100_HLG,
+                AVVideoYCbCrMatrixKey:
+                    AVVideoYCbCrMatrix_ITU_R_2020]
+            compression[kVTCompressionPropertyKey_PreserveDynamicHDRMetadata
+                as String] = true
+        } else if pending.colorSpace == .P3_D65 {
+            settings[AVVideoColorPropertiesKey] = [
+                AVVideoColorPrimariesKey:
+                    AVVideoColorPrimaries_P3_D65,
+                AVVideoTransferFunctionKey:
+                    AVVideoTransferFunction_IEC_sRGB,
+                AVVideoYCbCrMatrixKey:
+                    AVVideoYCbCrMatrix_ITU_R_709_2]
+        } else {
+            settings[AVVideoColorPropertiesKey] = [
+                AVVideoColorPrimariesKey:
+                    AVVideoColorPrimaries_ITU_R_709,
+                AVVideoTransferFunctionKey:
+                    AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey:
+                    AVVideoYCbCrMatrix_ITU_R_709_2]
+        }
+        settings[AVVideoCompressionPropertiesKey] = compression
+        let videoInput = AVAssetWriterInput(
+            mediaType: .video, outputSettings: settings,
+            sourceFormatHint: formatDesc)
+        videoInput.expectsMediaDataInRealTime = true
+        guard writer.canAdd(videoInput) else {
+            BootLog.write("writer120 canAdd video=false")
+            failWriter120(message: "4K120 录制初始化失败，请重试")
+            return false
+        }
+        writer.add(videoInput)
+        var audioInput: AVAssetWriterInput?
+        if pending.withAudio {
+            let input = AVAssetWriterInput(
+                mediaType: .audio, outputSettings: [
+                    AVFormatIDKey: kAudioFormatMPEG4AAC,
+                    AVSampleRateKey: pending.audioSampleRate,
+                    AVNumberOfChannelsKey: pending.audioChannels,
+                    AVEncoderBitRateKey: 128_000])
+            input.expectsMediaDataInRealTime = true
+            if writer.canAdd(input) {
+                writer.add(input)
+                audioInput = input
+            } else {
+                BootLog.write("writer120 canAdd audio=false, silent")
+            }
+        }
+        writer.metadata = pending.metadata
+        guard writer.startWriting() else {
+            BootLog.write("writer120 startWriting failed: \(String(describing: writer.error))")
+            failWriter120(message: "4K120 录制初始化失败，请重试")
+            return false
+        }
+        let pts = CMSampleBufferGetPresentationTimeStamp(firstSample)
+        writer.startSession(atSourceTime: pts)
+        writer120 = writer
+        writer120VideoInput = videoInput
+        writer120AudioInput = audioInput
+        writer120Started = true
+        writer120StartPTS = pts
+        BootLog.write("writer120 started \(dims.width)x\(dims.height) subtype=\(CMFormatDescriptionGetMediaSubType(formatDesc)) hdrMode=\(pending.hdrMode) audio=\(audioInput != nil) timescale=\(writer.movieTimeScale)")
+        return true
+    }
+
+    private func appendWriter120Video(_ sampleBuffer: CMSampleBuffer) {
+        guard writer120Pending != nil, !writer120Finishing else { return }
+        if writer120 == nil {
+            guard makeWriter120(firstSample: sampleBuffer) else { return }
+        }
+        guard let writer = writer120, let input = writer120VideoInput,
+              writer.status == .writing else { return }
+        // 背压丢帧不排队：编码跟不上时丢帧保实时性，
+        // 轨道时长仍按 PTS 走，不变成慢动作
+        guard input.isReadyForMoreMediaData else {
+            writer120Dropped += 1
+            return
+        }
+        if input.append(sampleBuffer) {
+            writer120Frames += 1
+            writer120LastPTS =
+                CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        } else {
+            writer120Dropped += 1
+            if writer.status == .failed {
+                BootLog.write("writer120 append failed: \(String(describing: writer.error))")
+                finishWriter120(salvage: true)
+            }
+        }
+    }
+
+    private func appendWriter120Audio(_ sampleBuffer: CMSampleBuffer) {
+        guard writer120Started, !writer120Finishing,
+              let writer = writer120, let input = writer120AudioInput,
+              writer.status == .writing,
+              input.isReadyForMoreMediaData else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard CMTimeCompare(pts, writer120StartPTS) >= 0 else { return }
+        _ = input.append(sampleBuffer)
+    }
+
+    /// writer 失败清场（writerQueue）：删残片、UI 复位明示
+    private func failWriter120(message: String) {
+        let url = writer120URL
+        writer120?.cancelWriting()
+        writer120 = nil
+        writer120VideoInput = nil
+        writer120AudioInput = nil
+        writer120Pending = nil
+        writer120URL = nil
+        writer120Started = false
+        writer120Finishing = false
+        if let url { try? FileManager.default.removeItem(at: url) }
+        DispatchQueue.main.async {
+            self.isRecording = false
+            self.recordTimer?.invalidate()
+            self.recordTimer = nil
+            self.recordingSeconds = 0
+            self.onVideoMessage?(message)
+        }
+    }
+
+    /// 停录收尾（writerQueue）：帧数/时长/实际 fps 记
+    /// BootLog 供真机核对实时 120；成片走与 movie 相同
+    /// 的保存链（相册权限/空文件校验一致）。
+    private func finishWriter120(salvage: Bool = false) {
+        guard writer120Pending != nil || writer120 != nil,
+              !writer120Finishing else { return }
+        writer120Finishing = true
+        guard let writer = writer120, let url = writer120URL,
+              writer120Frames > 0 else {
+            BootLog.write("writer120 finish no frames salvage=\(salvage)")
+            failWriter120(message: "录制失败，请重试")
+            return
+        }
+        writer120VideoInput?.markAsFinished()
+        writer120AudioInput?.markAsFinished()
+        let frames = writer120Frames
+        let dropped = writer120Dropped
+        let duration = writer120LastPTS.isValid
+            && writer120StartPTS.isValid
+            ? CMTimeSubtract(writer120LastPTS, writer120StartPTS).seconds
+            : 0
+        writer.finishWriting {
+            let status = writer.status
+            let error = writer.error
+            self.writerQueue.async {
+                self.writer120 = nil
+                self.writer120VideoInput = nil
+                self.writer120AudioInput = nil
+                self.writer120Pending = nil
+                self.writer120URL = nil
+                self.writer120Started = false
+                self.writer120Finishing = false
+            }
+            let fps = duration > 0 ? Double(frames) / duration : 0
+            BootLog.write("writer120 finished status=\(status.rawValue) frames=\(frames) dropped=\(dropped) duration=\(duration) fps=\(fps) error=\(String(describing: error))")
+            DispatchQueue.main.async {
+                self.isRecording = false
+                self.recordTimer?.invalidate()
+                self.recordTimer = nil
+                self.recordingSeconds = 0
+            }
+            if status == .completed {
+                self.saveRecordedVideo(url: url, error: nil)
+            } else {
+                self.saveRecordedVideo(url: url, error: error)
+            }
+        }
+    }
+
+    /// 成片保存共用链（movie/writer120 同口径）：空文件
+    /// 不进相册、带 error 的部分文件先尝试保存。
+    private func saveRecordedVideo(url: URL, error: Error?) {
+        let fileSize = (try? url.resourceValues(
+            forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        BootLog.write("movie didFinish size=\(fileSize) error=\(String(describing: error)) file=\(url.lastPathComponent)")
+        if fileSize <= 0 {
+            try? FileManager.default.removeItem(at: url)
+            DispatchQueue.main.async {
+                self.onVideoMessage?("录制失败，请重试")
+            }
+            return
+        }
+        Task {
+            do {
+                guard await PhotoSaver.requestAuthorization() else {
+                    await MainActor.run { self.onVideoMessage?("相册权限未开启，视频未保存") }
+                    try? FileManager.default.removeItem(at: url)
+                    return
+                }
+                try await PhotoSaver.saveVideo(url: url)
+                await MainActor.run { self.onVideoMessage?("视频已保存到相册") }
+            } catch {
+                try? FileManager.default.removeItem(at: url)
+                await MainActor.run { self.onVideoMessage?("视频保存失败，请重试") }
+            }
+        }
+    }
+
     /// 开始/停止录制。首次录制请求麦克风权限；拒绝则无声录制不崩。
     func toggleRecording() {
         if isRecording {
@@ -3416,7 +3548,11 @@ extension CameraManager {
             // 状态的其余操作都在会话队列，主线程直调
             // stopRecording 与之竞态
             sessionQueue.async {
-                if self.movieOutput.isRecording {
+                if self.queueUsesWriter120 {
+                    self.writerQueue.async {
+                        self.finishWriter120()
+                    }
+                } else if self.movieOutput.isRecording {
                     self.movieOutput.stopRecording()
                 }
             }
@@ -3446,7 +3582,8 @@ extension CameraManager {
         let recordLocation = LocationTracker.shared.latestLocation
         sessionQueue.async {
             guard self.queueVideoMode, !self.queueLiveMode,
-                  !self.movieOutput.isRecording else { return }
+                  !self.movieOutput.isRecording,
+                  !self.isWriter120Active else { return }
             guard self.queueVideoFormatSupported else {
                 BootLog.write("record blocked unsupported format=\(self.queueVideoFormat.label)")
                 DispatchQueue.main.async {
@@ -3464,16 +3601,75 @@ extension CameraManager {
                 }
                 self.session.commitConfiguration()
             }
-            if !self.session.outputs.contains(self.movieOutput) {
-                self.session.beginConfiguration()
-                if self.session.canAddOutput(self.movieOutput) {
-                    self.session.addOutput(self.movieOutput)
+            // 录制输出与档位对齐（120=writer 数据输出，
+            // 其余=movieOutput）；120 有声时音频数据输出
+            // 在麦克风输入就绪后一并挂上
+            self.session.beginConfiguration()
+            self.reconcileRecordOutputs(video: true, live: false,
+                                        format: self.queueVideoFormat)
+            if self.queueUsesWriter120 {
+                self.configureWriter120Output()
+                if withAudio, self.audioInput != nil,
+                   !self.session.outputs.contains(self.writerAudioOutput),
+                   self.session.canAddOutput(self.writerAudioOutput) {
+                    self.session.addOutput(self.writerAudioOutput)
                 }
-                self.session.commitConfiguration()
             }
+            self.session.commitConfiguration()
             // 录制方向=按下录制时设备方向（横拍录横视频），镜像与预览一致
             if let recordAngle { self.queueCaptureRotationAngle = recordAngle }
             self.applyConnectionSettings()
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+            guard self.session.isRunning,
+                  self.device != nil, !self.session.inputs.isEmpty,
+                  self.recordOutputReady else {
+                BootLog.write("record aborted notReady running=\(self.session.isRunning) inputs=\(self.session.inputs.count) writer120=\(self.queueUsesWriter120) recordOutputReady=\(self.recordOutputReady)")
+                DispatchQueue.main.async {
+                    self.isRecording = false
+                    self.onVideoMessage?("相机未就绪，请重试")
+                }
+                return
+            }
+            if self.queueUsesWriter120 {
+                // 实时 120：武装 writer 等首帧建文件，样本
+                // PTS 原样写入，不经 MovieFileOutput 重定时
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("video-\(UUID().uuidString).mov")
+                var sampleRate = 48000.0
+                var channels = 2
+                if let mic = self.audioInput?.device,
+                   let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(
+                       mic.activeFormat.formatDescription)?.pointee {
+                    if asbd.mSampleRate > 0 {
+                        sampleRate = asbd.mSampleRate
+                    }
+                    if asbd.mChannelsPerFrame > 0 {
+                        channels = Int(asbd.mChannelsPerFrame)
+                    }
+                }
+                self.armWriter120(
+                    url: url,
+                    metadata: self.movieMetadataItems(
+                        location: recordLocation),
+                    hdrMode: self.queueVideoHDRMode,
+                    withAudio: withAudio && self.audioInput != nil,
+                    audioSampleRate: sampleRate,
+                    audioChannels: channels,
+                    colorSpace: self.device?.activeColorSpace ?? .sRGB)
+                BootLog.write("record start format=\(self.queueVideoFormat.label) writer120=true hdr=\(self.queueVideoHDRActive) audio=\(withAudio)")
+                DispatchQueue.main.async {
+                    self.isRecording = true
+                    self.recordingSeconds = 0
+                    self.recordTimer?.invalidate()
+                    self.recordTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                        self?.recordingSeconds += 1
+                    }
+                    self.onVideoMessage?(withAudio ? "录制中" : "录制中（无麦克风权限，无声）")
+                }
+                return
+            }
             // 编码显式 HEVC（Apple 文档 Recording movies in
             // alternative formats）：commit 后、录制前在连接上
             // 下发，只下发 codec 不带 profile；不拦截不降档，
@@ -3535,20 +3731,6 @@ extension CameraManager {
                 BootLog.write("record settings hdr=\(self.queueVideoHDRActive) mode=\(self.queueVideoHDRMode) keys=\(settings.keys.sorted())")
             }
             BootLog.write("record codecs available=\(self.movieOutput.availableVideoCodecTypes.map(\.rawValue)) subtype=\(self.device.map { CMFormatDescriptionGetMediaSubType($0.activeFormat.formatDescription) } ?? 0)")
-            if !self.session.isRunning {
-                self.session.startRunning()
-            }
-            guard self.session.isRunning,
-                  self.device != nil, !self.session.inputs.isEmpty,
-                  self.session.outputs.contains(self.movieOutput),
-                  self.movieOutput.connection(with: .video)?.isEnabled ?? false else {
-                BootLog.write("record aborted notReady running=\(self.session.isRunning) inputs=\(self.session.inputs.count) movieInSession=\(self.session.outputs.contains(self.movieOutput)) movieConnEnabled=\(self.movieOutput.connection(with: .video)?.isEnabled ?? false)")
-                DispatchQueue.main.async {
-                    self.isRecording = false
-                    self.onVideoMessage?("相机未就绪，请重试")
-                }
-                return
-            }
             // 全量 metadata：创建时间/机型/软件/镜头参数/位置
             self.movieOutput.metadata = self.movieMetadataItems(
                 location: recordLocation)
@@ -4069,46 +4251,6 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
             self.recordTimer = nil
             self.recordingSeconds = 0
         }
-        // 空/缺失文件不进相册：校验失败硬录的残片、磁盘满
-        // 等情况系统给 0 字节文件，存进去只会多一个坏资产
-        let fileSize = (try? outputFileURL.resourceValues(
-            forKeys: [.fileSizeKey]))?.fileSize ?? 0
-        BootLog.write("movie didFinish size=\(fileSize) error=\(String(describing: error)) file=\(outputFileURL.lastPathComponent)")
-        if fileSize <= 0 {
-            BootLog.write("movie record empty file error=\(String(describing: error))")
-            try? FileManager.default.removeItem(at: outputFileURL)
-            DispatchQueue.main.async {
-                self.onVideoMessage?("录制失败，请重试")
-            }
-            return
-        }
-        if let error {
-            BootLog.write("movie record error: \(error)")
-            // 部分文件仍可保存时系统也会带 error，先尝试保存，失败再提示
-            Task {
-                do {
-                    try await PhotoSaver.saveVideo(url: outputFileURL)
-                    await MainActor.run { self.onVideoMessage?("视频已保存到相册") }
-                } catch {
-                    try? FileManager.default.removeItem(at: outputFileURL)
-                    await MainActor.run { self.onVideoMessage?("录制失败，请重试") }
-                }
-            }
-            return
-        }
-        Task {
-            do {
-                guard await PhotoSaver.requestAuthorization() else {
-                    await MainActor.run { self.onVideoMessage?("相册权限未开启，视频未保存") }
-                    try? FileManager.default.removeItem(at: outputFileURL)
-                    return
-                }
-                try await PhotoSaver.saveVideo(url: outputFileURL)
-                await MainActor.run { self.onVideoMessage?("视频已保存到相册") }
-            } catch {
-                try? FileManager.default.removeItem(at: outputFileURL)
-                await MainActor.run { self.onVideoMessage?("视频保存失败，请重试") }
-            }
-        }
+        saveRecordedVideo(url: outputFileURL, error: error)
     }
 }

@@ -9,314 +9,6 @@ import ImageIO
 import Photos
 import CoreLocation
 
-extension Color {
-    /// 落日橙黄：与 App 图标落日同色（RGB 255,140,60），全界面统一选中色
-    static let sunset = Color(red: 255 / 255, green: 140 / 255, blue: 60 / 255)
-}
-
-// MARK: - 统一点选过渡动画（选中态/菜单/预设共用一套手感）
-//
-// 所有点选类状态变化（预设、风格、相机、分段选项、页签、顶栏菜单）
-// 统一走 tapSelect 弹簧：选中底色/描边/文字颜色平滑过渡，不再生硬
-// 跳变；按下时按钮轻微缩放回弹（TapPressButtonStyle）。只作用点选，
-// 不碰滑杆拖动（GuardedSlider 自有液态阻尼）与下滑/横滑手势。
-extension Animation {
-    /// 点选选中态过渡：短弹簧，落定干脆不拖泥带水
-    static var tapSelect: Animation {
-        .spring(response: 0.26, dampingFraction: 0.88)
-    }
-    /// 面板/菜单呼出收起（与玻璃形变同一节奏）
-    static var panelSpring: Animation {
-        .spring(response: 0.34, dampingFraction: 0.86)
-    }
-    /// 整页呈现（相册/编辑/设置/样片）：系统呈现动画之上再叠一层
-    /// 淡入+轻微上浮落定，页面内容不再硬切出现
-    static var pageSpring: Animation {
-        .spring(response: 0.38, dampingFraction: 0.9)
-    }
-}
-
-/// 全 App 统一的出现/消失过渡（面板/菜单/浮层共用，不再各写各的）：
-/// 底部面板上浮、顶栏菜单下坠展开、居中浮层淡入缩放。
-extension AnyTransition {
-    /// 底部面板（胶片抽屉/六点面板）：自底部上浮 + 淡入
-    static var panelRise: AnyTransition {
-        .asymmetric(
-            insertion: .move(edge: .bottom).combined(with: .opacity)
-                .combined(with: .scale(scale: 0.96, anchor: .bottom)),
-            removal: .move(edge: .bottom).combined(with: .opacity))
-    }
-    /// 顶栏二级菜单：自顶栏下方展开 + 淡入，收起反向
-    static var menuDrop: AnyTransition {
-        .asymmetric(
-            insertion: .scale(scale: 0.9, anchor: .top).combined(with: .opacity)
-                .combined(with: .move(edge: .top)),
-            removal: .scale(scale: 0.95, anchor: .top).combined(with: .opacity))
-    }
-    /// 居中浮层（引导/倒计时）：淡入 + 轻缩放
-    static var fadeScale: AnyTransition {
-        .scale(scale: 0.94).combined(with: .opacity)
-    }
-}
-
-/// 整页入场：fullScreenCover/sheet 的系统动画只管容器，内容本身
-/// 原先是硬切出现的；这里给内容叠淡入 + 14pt 上浮 + 0.985 缩放
-/// 的弹簧落定（落定后为恒等变换，不影响布局/手势/键盘）。
-/// 减弱动态效果开启时只做短淡入。重返页面（onAppear 再触发）
-/// 不重播：entered 已为 true。
-struct PageEntranceModifier: ViewModifier {
-    var distance: CGFloat = 16
-    @State private var entered = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    func body(content: Content) -> some View {
-        content
-            .opacity(entered ? 1 : 0)
-            .scaleEffect(entered || reduceMotion ? 1 : 0.985)
-            .offset(y: entered || reduceMotion ? 0 : distance)
-            .onAppear {
-                withAnimation(reduceMotion ? .easeOut(duration: 0.2)
-                                           : .pageSpring) {
-                    entered = true
-                }
-            }
-    }
-}
-
-extension View {
-    /// 页面内容入场过渡（相册/编辑/设置/样片/版本说明统一）
-    func pageEntrance(distance: CGFloat = 16) -> some View {
-        modifier(PageEntranceModifier(distance: distance))
-    }
-}
-
-/// 全 App 点选按压反馈：按下轻缩 + 微淡，松手弹簧弹回。
-/// 挂在根视图 buttonStyle 上统一生效，不改变各按钮自身布局/热区，
-/// 也不拦截长按收藏、横滑、下滑等手势（ButtonStyle 只管按压视觉）。
-struct TapPressButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.96 : 1)
-            .opacity(configuration.isPressed ? 0.82 : 1)
-            .animation(.tapSelect, value: configuration.isPressed)
-    }
-}
-
-/// 锐化开关（带文字状态，Fu 要求一眼看明白）：
-/// 开 = 橙色「锐化开」；关 = 灰色斜杠「无锐化」。
-struct SharpeningToggle: View {
-    @Binding var isOn: Bool
-    var body: some View {
-        Toggle(isOn: $isOn) {
-            HStack(spacing: 6) {
-                ZStack {
-                    Image(systemName: "wand.and.stars")
-                        .font(.subheadline)
-                    if !isOn {
-                        Capsule()
-                            .fill(Color.gray)
-                            .frame(width: 20, height: 2)
-                            .rotationEffect(.degrees(-38))
-                    }
-                }
-                Text(isOn ? "锐化开" : "无锐化")
-                    .font(.subheadline.bold())
-            }
-            .foregroundStyle(isOn ? Color.sunset : Color.gray)
-        }
-        .tint(Color.sunset)
-        .animation(.tapSelect, value: isOn)
-        .accessibilityLabel(isOn ? "锐化开，原生" : "无锐化，油润自然")
-    }
-}
-
-// MARK: - 液态玻璃（全 App 统一：菜单/抽屉/面板/胶囊/弹窗）
-//
-// iOS 26 走原生 glassEffect(.regular[.tint][.interactive])（大玻璃：
-// 面板/菜单/按钮全覆盖，选中落日橙染色；玻璃下绝不垫不透明底色，
-// 否则折射被盖住看不见——续批二十四根因。可交互玻璃带
-// 触摸形变高光）；呼出用 glassEffectID 做按钮 -> 面板的液态形变
-// 动画。续批二十：顶栏/底栏/浮层按钮组用 GlassEffectContainer
-// 分组（spacing 小、只包按钮组不包主界面/取景/快门/相册网格，
-// 防相邻玻璃大面积融合拉变形）；旧系统降级 ultraThinMaterial
-// 磨玻璃 + 高光描边 + 阴影，容器退化为普通分组无视觉差。
-
-struct LiquidGlassModifier: ViewModifier {
-    var cornerRadius: CGFloat = 24
-    /// 可交互玻璃（按钮/胶囊）：触摸时液态形变，iOS 26 原生手感
-    var interactive: Bool = false
-    /// 染色玻璃（选中/主操作）：落日橙 tint 的真玻璃，
-    /// 不再实色填充盖住折射（续批二十四大玻璃）
-    var tint: Color? = nil
-    /// 透明玻璃（拖动放大气泡）：clear 折射最强、几乎不
-    /// 染色不雾化，底下内容被透镜放大（续批二十七）
-    var clearGlass: Bool = false
-    @available(iOS 26.0, *)
-    private func makeGlass() -> Glass {
-        var glass: Glass = clearGlass ? .clear : .regular
-        if let tint { glass = glass.tint(tint) }
-        if interactive { glass = glass.interactive() }
-        return glass
-    }
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            // regular 大玻璃：面板/菜单/按钮统一；tint 只染
-            // 玻璃本体，interactive 触摸形变高光
-            content.glassEffect(makeGlass(),
-                                in: RoundedRectangle(cornerRadius: cornerRadius,
-                                                     style: .continuous))
-        } else {
-            content
-                .background(.ultraThinMaterial,
-                            in: RoundedRectangle(cornerRadius: cornerRadius,
-                                                 style: .continuous))
-                .background((tint ?? Color.clear).opacity(tint == nil ? 0 : 0.72),
-                            in: RoundedRectangle(cornerRadius: cornerRadius,
-                                                 style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(
-                            LinearGradient(colors: [Color.appFill.opacity(0.45), Color.appFill.opacity(0.08),
-                                                    Color.appFill.opacity(0.25)],
-                                           startPoint: .topLeading, endPoint: .bottomTrailing),
-                            lineWidth: 1))
-                .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
-        }
-    }
-}
-
-/// 液态玻璃按钮组容器：iOS 26 GlassEffectContainer 让组内
-/// 玻璃共享采样/形变过渡；只用于顶栏、底栏、相册/编辑
-/// 顶底栏与浮层按钮组。spacing 取小值控制融合距离，
-/// 不包主界面、取景、快门（原生环不变形）与相册网格
-/// 角标（每格套玻璃性能红线）。旧系统原样透传。
-struct LiquidGlassContainer<Content: View>: View {
-    var spacing: CGFloat = 8
-    @ViewBuilder var content: Content
-    var body: some View {
-        if #available(iOS 26.0, *) {
-            GlassEffectContainer(spacing: spacing) { content }
-        } else {
-            content
-        }
-    }
-}
-
-extension View {
-    /// 把已排好的按钮组收进液态玻璃容器（见上）。
-    func liquidGlassContainer(spacing: CGFloat = 8) -> some View {
-        LiquidGlassContainer(spacing: spacing) { self }
-    }
-}
-
-/// 大液态玻璃面（续批二十四）：顶/底 Dock、抽屉、菜单卡、
-/// 编辑面板等大面积表面统一走这里——regular 大玻璃铺满整面，
-/// 拍摄/编辑面恒深色 scheme（玻璃在取景/照片上恒深底白字，
-/// 不随浅色外观变白雾看不清；设置/样片/版本页不走此面）。
-/// 玻璃下绝不垫不透明/半透明底色，折射直接透取景画面。
-struct LiquidGlassSurface<Content: View>: View {
-    var cornerRadius: CGFloat = 32
-    var tint: Color? = nil
-    var interactive: Bool = false
-    @ViewBuilder var content: Content
-    var body: some View {
-        content
-            .environment(\.colorScheme, .dark)
-            .liquidGlass(cornerRadius: cornerRadius,
-                         interactive: interactive, tint: tint)
-    }
-}
-
-extension View {
-    /// 大玻璃面修饰版（Dock/抽屉/面板/菜单卡）
-    func liquidGlassSurface(cornerRadius: CGFloat = 32,
-                            tint: Color? = nil,
-                            interactive: Bool = false) -> some View {
-        LiquidGlassSurface(cornerRadius: cornerRadius, tint: tint,
-                           interactive: interactive) { self }
-    }
-}
-
-/// 玻璃形变标识：同一 id 的按钮与面板之间呼出/收起时液态形变过渡。
-/// id 为 nil 时不参与形变（避免按钮与面板同屏时 id 重复）。
-struct GlassMorphModifier: ViewModifier {
-    var id: String?
-    var namespace: Namespace.ID
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *), let id {
-            content.glassEffectID(id, in: namespace)
-        } else {
-            content
-        }
-    }
-}
-
-/// 条件玻璃：enabled=选中走落日橙染色玻璃，未选中走普通玻璃，
-/// 两态都是真玻璃（旧版选中实色盖玻璃已废）
-struct GlassIfModifier: ViewModifier {
-    var enabled: Bool
-    var cornerRadius: CGFloat = 999
-    func body(content: Content) -> some View {
-        content.liquidGlass(cornerRadius: cornerRadius, interactive: true,
-                            tint: enabled ? Color.sunset : nil)
-    }
-}
-
-extension View {
-    func liquidGlass(cornerRadius: CGFloat = 24, interactive: Bool = false,
-                     tint: Color? = nil, clearGlass: Bool = false) -> some View {
-        modifier(LiquidGlassModifier(cornerRadius: cornerRadius,
-                                     interactive: interactive, tint: tint,
-                                     clearGlass: clearGlass))
-    }
-    func glassMorphID(_ id: String?, in namespace: Namespace.ID) -> some View {
-        modifier(GlassMorphModifier(id: id, namespace: namespace))
-    }
-    func liquidGlassIf(_ enabled: Bool, cornerRadius: CGFloat = 999) -> some View {
-        modifier(GlassIfModifier(enabled: enabled, cornerRadius: cornerRadius))
-    }
-}
-
-/// 拖动放大液态气泡（续批二十七，Fu 截图式）：按下选择器
-/// thumb 展开成大号透明玻璃圆泡，clear 玻璃折射底下胶囊、
-/// 泡内当前档标签放大显示（透镜感），边缘一圈色散高光；
-/// 拖动跟手、松手收缩消失。旧系统降级磨玻璃+描边，
-/// 放大标签仍在。纯视觉层不吃手势。
-struct LiquidDragBubble: View {
-    var diameter: CGFloat
-    var label: String
-    var fontSize: CGFloat
-    var body: some View {
-        ZStack {
-            Color.clear
-                .frame(width: diameter, height: diameter)
-                .liquidGlass(cornerRadius: diameter / 2,
-                             interactive: true, clearGlass: true)
-            // 色散边缘：青/品红/黄低透明角向渐变描边，
-            // 模拟透镜边缘的彩色折射光（截图气泡特征）
-            Circle()
-                .strokeBorder(
-                    AngularGradient(
-                        colors: [Color.cyan.opacity(0.55),
-                                 Color(red:1,green:0,blue:1).opacity(0.35),
-                                 Color.yellow.opacity(0.45),
-                                 Color.cyan.opacity(0.55)],
-                        center: .center),
-                    lineWidth: 1.6)
-                .frame(width: diameter, height: diameter)
-            Circle()
-                .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.8)
-                .frame(width: diameter - 3, height: diameter - 3)
-            Text(label)
-                .font(.system(size: fontSize, weight: .bold))
-                .foregroundStyle(Color.sunset)
-                .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
-        }
-        .frame(width: diameter, height: diameter)
-        .shadow(color: .black.opacity(0.3), radius: 12, y: 5)
-        .allowsHitTesting(false)
-    }
-}
-
 // MARK: - 水印 / 时间戳（样式/位置/自定义文字，拍摄与编辑共用）
 
 extension MarkStyle {
@@ -2121,8 +1813,6 @@ struct NativeEditTabBar: View, Equatable {
         .frame(maxWidth: .infinity)
         // 编辑底 Dock 大玻璃面（恒深色）；圆角取栏高一半
         // （24）：999 超高胶囊两端被裁切（Fu 真机反馈）
-        .liquidGlassSurface(cornerRadius: 24, interactive: true)
-        .liquidGlassContainer(spacing: 6)
         .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .animation(.tapSelect, value: selection)
     }
@@ -2479,7 +2169,6 @@ struct ContentView: View {
         // 只有相邻/同 id 形变（顶栏按钮->菜单卡、六点->
         // 面板、选中模式/变焦）才融合，远距离玻璃互不拉扯；
         // 快门本体不套玻璃外圈不变形。拍摄面恒深色 scheme。
-        LiquidGlassContainer(spacing: 6) {
         ZStack {
                 Color.appBackground.ignoresSafeArea()
                 // 极淡光晕给底部玻璃一点折射底色，不抢取景
@@ -2499,9 +2188,9 @@ struct ContentView: View {
                             .opacity(showFilmDrawer || showControlPanel || showGuide ? 0.3 : 1)
                             .allowsHitTesting(!(showFilmDrawer || showControlPanel || showGuide))
                         preview(width: geo.size.width,
-                                height: max(240, geo.size.height - 72 - 198))
+                                height: max(240, geo.size.height - 58 - 156))
                         bottomControls
-                            .opacity(anyPanelOpen ? 0.18 : 1)
+                            .opacity(anyPanelOpen ? 0 : 1)
                             .allowsHitTesting(!anyPanelOpen)
                     }
                     .animation(glassSpring, value: anyPanelOpen)
@@ -2524,7 +2213,6 @@ struct ContentView: View {
         .animation(glassSpring, value: showGuide)
         .animation(glassSpring, value: toast)
         .animation(glassSpring, value: camera.errorMessage)
-        }
         .environment(\.colorScheme, .dark)
     }
 
@@ -3014,7 +2702,7 @@ struct ContentView: View {
                         ?? LocationTracker.shared.latestLocation,
                     // 滤镜名写 EXIF，相册上滑信息卡快速对比
                     filterName: (currentAdj.originalMode
-                        ? "原片"
+                        ? (currentAdj.sharpeningEnabled ? "原生" : "油润直出")
                         : "\(currentStock.cameraName) · \(currentStock.name)"
                             + " · 强度 \(Int((currentAdj.strength * 100).rounded()))%"),
                     // 相机/镜头/ISO/焦距/EV/快门写回成片 EXIF
@@ -3266,7 +2954,7 @@ struct ContentView: View {
     // MARK: 顶栏（照片闪光/HDR/画幅/格式；Live 帧率/防抖；视频常亮/格式）
 
     private var topBar: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 6) {
             if captureMode == .live {
                 // Live 顶栏：帧率 / 防抖 / 设置，防抖在设置与
                 // 帧率之间（Fu 定版），默认关手动开
@@ -3306,6 +2994,7 @@ struct ContentView: View {
                 flashTopButton
                 aspectTopButton
                 formatTopButton
+                Spacer(minLength: 0)
             }
 
             // 设置齿轮放最后
@@ -3313,11 +3002,7 @@ struct ContentView: View {
         }
         .font(.system(size: 19, weight: .medium))
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 8).padding(.vertical, 5)
-        // 顶部 Dock 大玻璃面：整条顶栏一块 regular 玻璃，
-        // 内嵌按钮玻璃在容器内形变融合（续批二十四）
-        .liquidGlassSurface(cornerRadius: 26)
-        .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 4)
+        .padding(.horizontal, 14).padding(.top, 4).padding(.bottom, 2)
         // 防抖图标显隐时其余按钮平滑补位，不跳不留空；
         // 顶栏各图标状态/打开态统一点选过渡，不生硬跳变
         .animation(.tapSelect, value: camera.liveStabilizationUnavailable)
@@ -3349,8 +3034,8 @@ struct ContentView: View {
                     .lineLimit(1)
             }
             .foregroundStyle(level != .off ? Color.sunset : .gray)
-            .frame(width: 42, height: 48)
-            .liquidGlass(cornerRadius: 14, interactive: true,
+            .frame(width: 42, height: 42)
+            .liquidGlass(cornerRadius: 999, interactive: true,
                          tint: topMenu == .stabilization ? Color.sunset : nil)
             .glassMorphID(topMenu == .stabilization ? nil : TopMenu.stabilization.morphID,
                           in: glassNamespace)
@@ -3365,8 +3050,8 @@ struct ContentView: View {
         } label: {
             Image(systemName: camera.torchOn ? "bolt.fill" : "bolt.slash.fill")
                 .foregroundStyle(camera.torchOn ? Color.sunset : .gray)
-                .frame(width: 42, height: 48)
-                .liquidGlass(cornerRadius: 14, interactive: true,
+                .frame(width: 42, height: 42)
+                .liquidGlass(cornerRadius: 999, interactive: true,
                          tint: topMenu == .torch ? Color.sunset : nil)
             .glassMorphID(topMenu == .torch ? nil : TopMenu.torch.morphID,
                           in: glassNamespace)
@@ -3382,8 +3067,8 @@ struct ContentView: View {
             Text(camera.videoFormat.label)
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(Color.appPrimaryText)
-                .frame(width: 84, height: 48)
-                .liquidGlass(cornerRadius: 14, interactive: true,
+                .frame(width: 84, height: 42)
+                .liquidGlass(cornerRadius: 999, interactive: true,
                          tint: topMenu == .videoFormat ? Color.sunset : nil)
             .glassMorphID(topMenu == .videoFormat ? nil : TopMenu.videoFormat.morphID,
                           in: glassNamespace)
@@ -3403,8 +3088,8 @@ struct ContentView: View {
         } label: {
             Image(systemName: "gearshape.fill")
                 .foregroundStyle(Color.appPrimaryText.opacity(0.85))
-                .frame(width: 38, height: 48)
-                .liquidGlass(cornerRadius: 14, interactive: true)
+                .frame(width: 38, height: 42)
+                .liquidGlass(cornerRadius: 999, interactive: true)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("设置")
@@ -3425,8 +3110,8 @@ struct ContentView: View {
                         .offset(x: 6, y: 4)
                 }
             }
-            .frame(width: 42, height: 48)
-            .liquidGlass(cornerRadius: 14, interactive: true,
+            .frame(width: 42, height: 42)
+            .liquidGlass(cornerRadius: 999, interactive: true,
                          tint: topMenu == .flash ? Color.sunset : nil)
             .glassMorphID(topMenu == .flash ? nil : TopMenu.flash.morphID,
                           in: glassNamespace)
@@ -3506,8 +3191,8 @@ struct ContentView: View {
                     .lineLimit(1).minimumScaleFactor(0.8)
             }
             .foregroundStyle(frontLandscapeActive ? Color.sunset : Color.appPrimaryText)
-            .frame(width: 44, height: 48)
-            .liquidGlass(cornerRadius: 14, interactive: true,
+            .frame(width: 44, height: 42)
+            .liquidGlass(cornerRadius: 999, interactive: true,
                          tint: topMenu == .aspect ? Color.sunset : nil)
             .glassMorphID(topMenu == .aspect ? nil : TopMenu.aspect.morphID,
                           in: glassNamespace)
@@ -3529,8 +3214,8 @@ struct ContentView: View {
                     .foregroundStyle(Color.appPrimaryText.opacity(0.75))
             }
             .foregroundStyle(camera.rawEnabled ? Color.sunset : Color.appPrimaryText)
-            .frame(width: 50, height: 48)
-            .liquidGlass(cornerRadius: 14, interactive: true,
+            .frame(width: 50, height: 42)
+            .liquidGlass(cornerRadius: 999, interactive: true,
                          tint: topMenu == .format ? Color.sunset : nil)
             .glassMorphID(topMenu == .format ? nil : TopMenu.format.morphID,
                           in: glassNamespace)
@@ -3553,8 +3238,8 @@ struct ContentView: View {
                 }
             }
             .foregroundStyle(camera.hdrEnabled ? Color.sunset : .gray)
-            .frame(width: 42, height: 48)
-            .liquidGlass(cornerRadius: 14, interactive: true,
+            .frame(width: 42, height: 42)
+            .liquidGlass(cornerRadius: 999, interactive: true,
                          tint: topMenu == .hdr ? Color.sunset : nil)
             .glassMorphID(topMenu == .hdr ? nil : TopMenu.hdr.morphID,
                           in: glassNamespace)
@@ -4083,36 +3768,37 @@ struct ContentView: View {
             ?? stops.indices.min(by: { abs(stops[$0] - camera.zoom) < abs(stops[$1] - camera.zoom) }) ?? 0
         return ZStack(alignment: .leading) {
             Color.clear.frame(width: width, height: item + 8)
-                .liquidGlassSurface(cornerRadius: 999, interactive: true)
+                .liquidGlass(cornerRadius: 999, interactive: true)
             // 液态 thumb：落日橙染色玻璃，拖动跟手、松手吸附；
             // 按下展开放大气泡时 thumb 退淡，气泡唱主角
-            Color.clear.frame(width: item, height: item)
-                .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
-                .glassMorphID("selectedZoom", in: glassNamespace)
-                .scaleEffect(zoomDragX == nil ? 1.08 : 1.18)
+            Circle().fill(Color.white.opacity(0.28))
+                .frame(width: item - 4, height: item - 4)
+                .scaleEffect(zoomDragX == nil ? 1 : 1.08)
                 .opacity(zoomDragX == nil ? 1 : 0.35)
-                .offset(x: (zoomDragX ?? restX) - item / 2)
+                .offset(x: (zoomDragX ?? restX) - (item - 4) / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(stops.enumerated()), id: \.offset) { i, stop in
                     Text(stop == 0.5 ? ".5" : stop == 1 ? "1×" : "\(Int(stop))")
                         .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(i == activeIndex ? .black : Color.appPrimaryText)
+                        .foregroundStyle(i == activeIndex ? Color.sunset : Color.white)
                         .opacity(zoomDragX != nil && i == activeIndex ? 0.2 : 1)
                         .frame(width: item, height: item)
                 }
             }
             .padding(.horizontal, pad)
+            .zIndex(2)
             // 放大液态气泡：按下展开大号透明玻璃泡折射胶囊，
             // 泡内倍率放大，拖动跟手（续批二十七）
             if let dragX = zoomDragX {
                 LiquidDragBubble(
-                    diameter: 86,
+                    diameter: 64,
                     label: stops[activeIndex] == 0.5 ? ".5"
                         : stops[activeIndex] == 1 ? "1×"
                         : "\(Int(stops[activeIndex]))",
-                    fontSize: 24)
-                    .offset(x: dragX - 43,
-                            y: -(86 - (item + 8)) / 2)
+                    fontSize: 18)
+                    .offset(x: dragX - 32,
+                            y: -(64 - (item + 8)) / 2)
+                    .zIndex(3)
                     .transition(.scale(scale: 0.5).combined(with: .opacity))
             }
         }
@@ -4153,13 +3839,11 @@ struct ContentView: View {
         // 底部 Dock 大玻璃面：快门行+模式行整块 regular
         // 玻璃（快门本体仍原生环不套玻璃），选中模式/
         // 变焦染色玻璃在容器内形变（续批二十四）
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             shutterRow
             modeRow
         }
-        .padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 10)
-        .liquidGlassSurface(cornerRadius: 36)
-        .padding(.horizontal, 10).padding(.bottom, 6)
+        .padding(.top, 4).padding(.bottom, 6)
     }
 
     private var shutterRow: some View {
@@ -4404,10 +4088,9 @@ struct ContentView: View {
         return ZStack(alignment: .leading) {
             Color.clear.frame(width: width, height: height + pad * 2)
                 .liquidGlass(cornerRadius: 999, interactive: true)
-            Color.clear.frame(width: item, height: height)
-                .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
-                .glassMorphID("selectedMode", in: glassNamespace)
-                .scaleEffect(modeDragX == nil ? 1.04 : 1.1)
+            Capsule().fill(Color.white.opacity(0.28))
+                .frame(width: item, height: height)
+                .scaleEffect(modeDragX == nil ? 1 : 1.06)
                 .opacity(modeDragX == nil ? 1 : 0.35)
                 .offset(x: (modeDragX ?? centers[current]) - item / 2)
             HStack(spacing: spacing) {
@@ -4415,20 +4098,22 @@ struct ContentView: View {
                     Text(mode.rawValue)
                         .font(.subheadline.bold())
                         .foregroundStyle(i == activeIndex
-                                         ? .black : Color.appPrimaryText.opacity(0.85))
+                                         ? Color.sunset : Color.white.opacity(0.9))
                         .opacity(modeDragX != nil && i == activeIndex ? 0.2 : 1)
                         .frame(width: item, height: height)
                 }
             }
             .padding(pad)
+            .zIndex(2)
             // 放大液态气泡：按下展开、拖动跟手、松手收缩
             // 吸附切模式；泡心略上抬不压屏幕底（续批二十七）
             if let dragX = modeDragX {
-                LiquidDragBubble(diameter: 94,
+                LiquidDragBubble(diameter: 64,
                                  label: modes[activeIndex].rawValue,
-                                 fontSize: 22)
-                    .offset(x: dragX - 47,
-                            y: -(94 - (height + pad * 2)) / 2 - 8)
+                                 fontSize: 17)
+                    .offset(x: dragX - 32,
+                            y: -(64 - (height + pad * 2)) / 2)
+                    .zIndex(3)
                     .transition(.scale(scale: 0.5).combined(with: .opacity))
             }
         }
@@ -4556,13 +4241,17 @@ struct ContentView: View {
 
     private var filmDrawer: some View {
         VStack {
-            Spacer()
+            Spacer(minLength: 64)
+            ScrollView(showsIndicators: false) {
             VStack(spacing: 14) {
                 Capsule().fill(Color.appFill.opacity(0.35)).frame(width: 44, height: 5)
                 filmDrawerHeader
                 filmDrawerContent
             }
+            .frame(maxWidth: .infinity)
             .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 18)
+            }
+            .frame(maxHeight: 640)
             .liquidGlassSurface(cornerRadius: 34)
             .glassMorphID("filmDrawer", in: glassNamespace)
             .padding(.horizontal, 10).padding(.bottom, 8)
@@ -4654,7 +4343,8 @@ struct ContentView: View {
 
     private var controlPanel: some View {
         VStack {
-            Spacer()
+            Spacer(minLength: 64)
+            ScrollView(showsIndicators: false) {
             VStack(spacing: 10) {
                 // 拖拽把手：上拉展开三级，下拉收回二级/关闭
                 Capsule().fill(Color.appFill.opacity(0.35)).frame(width: 44, height: 5)
@@ -4709,14 +4399,17 @@ struct ContentView: View {
                         .transition(.opacity)
                 }
             }
+            .frame(maxWidth: .infinity)
             .padding(.horizontal, 18).padding(.top, 6).padding(.bottom, 12)
+            }
+            .frame(maxHeight: 640)
             .liquidGlassSurface(cornerRadius: 34)
             .glassMorphID("controlPanel", in: glassNamespace)
             // 预设切换时面板内容平滑过渡（原生/油润 <-> 胶片）
             .animation(.tapSelect, value: adj.originalMode)
             .animation(.tapSelect, value: controlExpanded)
             .padding(.horizontal, 10).padding(.bottom, 8)
-            .gesture(DragGesture(minimumDistance: 40).onEnded { value in
+            .simultaneousGesture(DragGesture(minimumDistance: 40).onEnded { value in
                 // 二级悬停时上拉进三级；三级内滚动优先，只在把手下拉收回
                 if !adj.originalMode && !controlExpanded && value.translation.height < -60 {
                     withAnimation(glassSpring) { controlExpanded = true }
@@ -4787,10 +4480,19 @@ struct ContentView: View {
                 camera.hdrEnabled = true
                 controlExpanded = false
             case "油润":
+                // 油润直出（续批三十）：48MP + 无 LUT/无滤镜旁路
+                // （originalMode 在 FilmProcessor 整段跳过模拟/质感）
+                // + 无锐化（采集恒 .quality 保融合画质，成片后处理
+                // 轻去锐化压边缘峰；降采集档曾致画质差一截不回退）。
+                // 切入清后期曝光残留，状态与胶片隔离。
                 adj.sharpeningEnabled = false
                 adj.originalMode = true
+                adj.exposure = 0
                 camera.hdrEnabled = true
                 controlExpanded = false
+                if camera.availableMaxMP + 6 >= 48 {
+                    camera.setResolution(.mp48)
+                }
             default:   // 胶片：恢复上次模拟风格，锐化默认关（油润）
                 adj.originalMode = false
                 // 切到胶片强制默认关锐化；之后仍可在三级画质手动开，
@@ -4802,7 +4504,7 @@ struct ContentView: View {
         showToast(title == "胶片"
                   ? "胶片：\(stock.cameraName) · \(stock.name)，无锐化"
                   : title == "原生" ? "原生：锐化开，HDR 开"
-                  : "油润：无锐化，HDR 开")
+                  : "油润：48MP 无滤镜直出，无锐化，HDR 开")
     }
 
     /// 页签行：当前预设标题 + 样片 + 关闭。原生/油润/胶片三预设下
@@ -6079,6 +5781,20 @@ struct VersionNotesView: View {
 
     /// 1.0.2：续批十一至二十合并（光圈景深、视频修复、稳定性、液态玻璃）
     private let sections102: [(String, [String])] = [
+        ("续批三十", [
+            "工程护栏：LUT 清单构建前自动校验，参考素材不进仓库",
+            "巨型文件纯结构拆分：玻璃组件与相机类型各抽独立文件，逻辑不变",
+            "油润直出：点油润自动 48MP、无滤镜旁路、无锐化，信息卡标油润直出",
+        ]),
+        ("续批二十九", [
+            "4K120 不再慢动作：改实时写入管线，样本原始时间戳写 120 帧轨道",
+            "HDR 保持杜比口径（10-bit HLG），其余档位仍原生录制不动",
+        ]),
+        ("续批二十八", [
+            "界面回退紧凑原生布局：顶/底栏去掉巨型玻璃 Dock，只保留按钮与胶囊玻璃",
+            "面板限高可滚动且打开时隐藏底栏，不再与快门/模式/导入重叠",
+            "变焦与模式标签恢复可见，选中橙字灰圆，拖动气泡缩小不压快门",
+        ]),
         ("续批二十七", [
             "变焦/模式拖动放大液态气泡：按下展开透明玻璃泡折射胶囊，档位标签放大",
             "气泡跟手拖动、跨档轻震，松手收缩吸附；边缘色散彩边",

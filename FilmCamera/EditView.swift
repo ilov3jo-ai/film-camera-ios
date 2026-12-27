@@ -255,8 +255,6 @@ struct EditView: View {
         }
         .frame(height: 46)
         .padding(.horizontal, 10)
-        .liquidGlassSurface(cornerRadius: 24, interactive: true)
-        .liquidGlassContainer(spacing: 6)
         // 标题/保存态平滑过渡，按钮位置不动
         .animation(.tapSelect, value: showsPalette)
         .animation(.tapSelect, value: panelTab)
@@ -1193,7 +1191,6 @@ struct AlbumView: View {
         }
         .frame(height: 38)
         .padding(.horizontal, 16)
-        .liquidGlassContainer(spacing: 8)
     }
 
     /// 多选底栏：导出到系统相册（黄色胶囊，导出中显示进度），
@@ -1240,9 +1237,7 @@ struct AlbumView: View {
         .accessibilityLabel("导出所选照片到系统相册")
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
-        .liquidGlassSurface(cornerRadius: 30, interactive: true)
         .padding(.horizontal, 10)
-        .liquidGlassContainer(spacing: 6)
     }
 
     private var allSelected: Bool {
@@ -2105,7 +2100,6 @@ private struct PhotoViewerView: View {
             .opacity(dismissOffset > 8 ? 0.25 : 1)
         }
         .padding(.horizontal, 18).padding(.vertical, 14)
-        .liquidGlassContainer(spacing: 8)
     }
 
     /// 导出当前滑到的那张（同名 Live/RAW 配对由 exportToSystem 一并处理）
