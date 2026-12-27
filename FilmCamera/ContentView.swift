@@ -526,11 +526,11 @@ enum Haptics {
             DispatchQueue.main.async { doubleLight() }
             return
         }
-        lightGenerator.prepare()
-        lightGenerator.impactOccurred(intensity: 1.0)
+        mediumGenerator.prepare()
+        mediumGenerator.impactOccurred(intensity: 1.0)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-            lightGenerator.prepare()
-            lightGenerator.impactOccurred(intensity: 1.0)
+            mediumGenerator.prepare()
+            mediumGenerator.impactOccurred(intensity: 1.0)
         }
     }
     static func success() {
@@ -3935,7 +3935,7 @@ struct ContentView: View {
                                 // 按 Live 时长定时（合成中快门
                                 // disabled，松手手势可能被取消，
                                 // 不依赖合成成功与否都震）
-                                Haptics.impact(.light)
+                                Haptics.impact(.medium)
                                 camera.captureLivePhoto()
                                 DispatchQueue.main.asyncAfter(
                                     deadline: .now() + 1.6) {
@@ -5670,6 +5670,12 @@ struct VersionNotesView: View {
 
     /// 1.0.1：本批 18 项（+ 光圈按钮图标居中）
     private let sections101: [(String, [String])] = [
+        ("续批九", [
+            "视频编码修复：只选 420 format 并显式下发 HEVC，不再 ProRes",
+            "4K60 不闪退：纯视频只留原生 movie 管线",
+            "Live 合成音频参数对齐源格式，防偶发闪退",
+            "Live 长按震动加强：开始一下、结束两下",
+        ]),
         ("续批八", [
             "视频纯原生：格式菜单保留，只删防抖与滤镜，预览层直连会话、系统默认编码",
             "视频录制去拦截：编码读回只记录不拦录制，全档位全镜头可录，4K 不闪退",

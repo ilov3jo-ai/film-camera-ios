@@ -872,6 +872,14 @@ final class CameraManager: NSObject, ObservableObject {
             photoOutput.connection(with: .video)?.isEnabled = false
         }
         applyStabilization(effectiveStabilization, notify: false)
+        if queueVideoMode && !queueLiveMode {
+            if session.outputs.contains(photoOutput) {
+                session.removeOutput(photoOutput)
+            }
+            if session.outputs.contains(videoOutput) {
+                session.removeOutput(videoOutput)
+            }
+        }
         session.commitConfiguration()
         // 最终配置（format/maxPhotoDimensions/防抖/质量优先/输出集合
         // 全部定版）下探针 Live，不支持则自动降档搜索真支持配置；
@@ -2521,6 +2529,26 @@ extension CameraManager {
             guard self.isConfigured else { return }
             self.session.beginConfiguration()
             self.session.sessionPreset = video ? .inputPriority : .photo
+            // 纯视频原生管线（AVCam）：只留 movie+预览层，
+            // 拍照/帧输出整组卸下——48MP photoOutput 与
+            // 4K60 movie 同会话超管线带宽是闪退来源。
+            // Live/照片档恢复两输出。
+            if video && !live {
+                if self.session.outputs.contains(self.photoOutput) {
+                    self.session.removeOutput(self.photoOutput)
+                }
+                if self.session.outputs.contains(self.videoOutput) {
+                    self.session.removeOutput(self.videoOutput)
+                }
+            } else {
+                if self.session.canAddOutput(self.videoOutput) {
+                    self.session.addOutput(self.videoOutput)
+                }
+                if self.session.canAddOutput(self.photoOutput) {
+                    self.session.addOutput(self.photoOutput)
+                }
+                self.photoOutput.maxPhotoQualityPrioritization = .quality
+            }
             // Live 全尺寸帧（静图 4K）；照片/视频预览小帧省管线。
             // 顺序硬约束：先关 automatically 再改 delivers。
             self.videoOutput.automaticallyConfiguresOutputBufferDimensions = false
@@ -2568,10 +2596,6 @@ extension CameraManager {
                 self.applyConnectionSettings()
             }
             self.photoOutput.isLivePhotoCaptureEnabled = false
-            // 视频管线停用拍照连接释放管线带宽（4K120 时
-            // photo+videoData+movie 三输出同抢是闪退/掉帧
-            // 来源之一）；回照片档恢复。
-            self.photoOutput.connection(with: .video)?.isEnabled = !video
             self.applyStabilization(self.effectiveStabilization,
                                     notify: live)
             self.session.commitConfiguration()
@@ -2641,26 +2665,23 @@ extension CameraManager {
         var hdr: Bool
     }
 
-    /// format 是否为 ProRes 系（422/422HQ/LT/Proxy/4444/
-    /// 4444XQ/RAW）：4K120 档 ProRes format 与 HEVC format
-    /// 同尺寸同帧率并存，旧评分不查 media subtype，ProRes
-    /// format 靠 HLG/防抖 tiebreak 胜出后，movie 输出被设
-    /// HEVC settings（或清设置走默认 ProRes），与 format
-    /// 编码不一致，startRecording 抛 ObjC 异常闪退（且
-    /// ProRes 4K120 需外置存储，内录本就不可用）。本管线
-    /// 恒 HEVC，ProRes format 一律不选，任何档位都不例外。
-    private static func isProResFormat(
+    /// format 是否为 420 系（HEVC 管线）：capture format 的
+    /// media subtype 是像素格式不是编码——旧版拿 ProRes
+    /// codec fourcc 比对永不命中，422 10-bit format（ProRes
+    /// 专用）靠 HLG tiebreak 胜出，movie 默认编码即 ProRes，
+    /// 4K60 还与 HEVC 预期冲突闪退。只选 420 8/10-bit。
+    private static func is420Format(
         _ format: AVCaptureDevice.Format) -> Bool {
         let subtype = CMFormatDescriptionGetMediaSubType(
             format.formatDescription)
-        return subtype == kCMVideoCodecType_AppleProRes422
-            || subtype == kCMVideoCodecType_AppleProRes422HQ
-            || subtype == kCMVideoCodecType_AppleProRes422LT
-            || subtype == kCMVideoCodecType_AppleProRes422Proxy
-            || subtype == kCMVideoCodecType_AppleProRes4444
-            || subtype == kCMVideoCodecType_AppleProRes4444XQ
-            || subtype == kCMVideoCodecType_AppleProResRAW
-            || subtype == kCMVideoCodecType_AppleProResRAWHQ
+        return subtype
+            == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            || subtype
+            == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            || subtype
+            == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || subtype
+            == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
     }
 
     /// format 中包含目标 fps 的帧率区间：必须 min<=fps<=max，
@@ -2702,7 +2723,7 @@ extension CameraManager {
             var best: (format: AVCaptureDevice.Format,
                        score: Double)?
             for format in device.formats {
-                guard !Self.isProResFormat(format) else { continue }
+                guard Self.is420Format(format) else { continue }
                 let dims = CMVideoFormatDescriptionGetDimensions(
                     format.formatDescription)
                 guard dims.width > 0, dims.height > 0 else { continue }
@@ -3101,8 +3122,18 @@ extension CameraManager {
             // 录制方向=按下录制时设备方向（横拍录横视频），镜像与预览一致
             if let recordAngle { self.queueCaptureRotationAngle = recordAngle }
             self.applyConnectionSettings()
-            // 编码系统默认（原生管线），不手动下发不拦截；
-            // 防抖已在进入视频/切档/换镜头时恒关，录制不碰。
+            // 编码显式 HEVC（Apple 文档 Recording movies in
+            // alternative formats）：commit 后、录制前在连接上
+            // 下发，只下发 codec 不带 profile；不拦截不降档，
+            // available 不含 hevc 时走系统默认并记日志。
+            if let conn = self.movieOutput.connection(with: .video),
+               self.movieOutput.availableVideoCodecTypes
+                   .contains(.hevc) {
+                self.movieOutput.setOutputSettings(
+                    [AVVideoCodecKey: AVVideoCodecType.hevc],
+                    for: conn)
+            }
+            BootLog.write("record codecs available=\(self.movieOutput.availableVideoCodecTypes.map(\.rawValue)) subtype=\(self.device.map { CMFormatDescriptionGetMediaSubType($0.activeFormat.formatDescription) } ?? 0)")
             if !self.session.isRunning {
                 self.session.startRunning()
             }
@@ -3374,9 +3405,21 @@ extension CameraManager {
         writer.add(videoInput)
         var audioInput: AVAssetWriterInput?
         if !audio.isEmpty {
+            // 音频参数取源样本真实格式（写死 44.1k/单声道与
+            // 48k 源不匹配时 append 抛异常偶发闪退）
+            var sampleRate = 48000.0
+            var channels = 1
+            if let desc = CMSampleBufferGetFormatDescription(audio[0].buffer),
+               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee {
+                if asbd.mSampleRate > 0 { sampleRate = asbd.mSampleRate }
+                if asbd.mChannelsPerFrame > 0 {
+                    channels = Int(asbd.mChannelsPerFrame)
+                }
+            }
             let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: 44100, AVNumberOfChannelsKey: 1])
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: channels])
             input.expectsMediaDataInRealTime = false
             if writer.canAdd(input) {
                 writer.add(input)
@@ -3407,6 +3450,7 @@ extension CameraManager {
             kCVPixelBufferWidthKey as String: width,
             kCVPixelBufferHeightKey as String: height] as CFDictionary, &pool)
         var appended = 0
+        var lastPTS = -1.0
         for (index, frame) in frames.enumerated() {
           autoreleasepool {
             guard let raw = CIImage(data: frame.data) else { return }
@@ -3426,7 +3470,11 @@ extension CameraManager {
                 placed, to: pixelBuffer,
                 bounds: CGRect(x: 0, y: 0, width: width, height: height),
                 colorSpace: FilmProcessor.sRGBSpace)
-            let pts = CMTime(seconds: max(0, frame.time - startTime),
+            // pts 严格递增（重复/倒退 pts writer 报错）
+            let rawPTS = max(0, frame.time - startTime)
+            let ptsSeconds = max(rawPTS, lastPTS + 1.0 / 60.0)
+            lastPTS = ptsSeconds
+            let pts = CMTime(seconds: ptsSeconds,
                              preferredTimescale: 600)
             var waited = 0
             while !videoInput.isReadyForMoreMediaData, waited < 200 {
