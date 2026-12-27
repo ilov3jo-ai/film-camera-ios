@@ -147,14 +147,18 @@ struct LiquidGlassModifier: ViewModifier {
     /// 染色玻璃（选中/主操作）：落日橙 tint 的真玻璃，
     /// 不再实色填充盖住折射（续批二十四大玻璃）
     var tint: Color? = nil
+    @available(iOS 26.0, *)
+    private func makeGlass() -> Glass {
+        var glass: Glass = .regular
+        if let tint { glass = glass.tint(tint) }
+        if interactive { glass = glass.interactive() }
+        return glass
+    }
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             // regular 大玻璃：面板/菜单/按钮统一；tint 只染
             // 玻璃本体，interactive 触摸形变高光
-            var glass: Glass = .regular
-            if let tint { glass = glass.tint(tint) }
-            if interactive { glass = glass.interactive() }
-            content.glassEffect(glass,
+            content.glassEffect(makeGlass(),
                                 in: RoundedRectangle(cornerRadius: cornerRadius,
                                                      style: .continuous))
         } else {
@@ -2217,9 +2221,13 @@ struct ContentView: View {
     @State private var histogramStore = HistogramStore()
     @State private var toastToken = 0
     @State private var showAperture = false
-    /// 对焦后曝光小太阳（Fu 恢复）：点按对焦短暂出现竖滑杆
+    /// 对焦后曝光小太阳（原生式）：焦点框右侧小黄太阳，
+    /// 上下拖动调曝光，无竖条胶囊滑杆
     @State private var showFocusExposure = false
     @State private var focusExposureToken = 0
+    /// 小太阳拖动起点曝光值与跟手偏移（松手回中，曝光保留）
+    @State private var focusExposureDragStart: Float?
+    @State private var focusExposureSunOffset: CGFloat = 0
     @State private var apertureHideToken = 0
     /// 上次排曝光条隐藏的时间（引用盒子，赋值不触发重渲染）：
     /// 滑杆每帧都排一个 asyncAfter 是无谓的定时器堆积
@@ -2242,6 +2250,12 @@ struct ContentView: View {
     @State private var showLUTImporter = false
     /// 玻璃形变命名空间（按钮 <-> 面板液态形变）
     @Namespace private var glassNamespace
+    /// 可拖液态选择器（续批二十六）：拖动中 thumb 中心 x 与
+    /// 最近档 index；nil=未拖，thumb 停在当前选中档
+    @State private var zoomDragX: CGFloat?
+    @State private var zoomDragIndex: Int?
+    @State private var modeDragX: CGFloat?
+    @State private var modeDragIndex: Int?
     /// 按住看原图：取景长按期间预览直通原图，松手恢复模拟
     @State private var holdOriginal = false
     /// 定时拍摄：0=关 / 3 / 10 秒（顶栏按钮循环，视频模式不显示）
@@ -3671,12 +3685,24 @@ struct ContentView: View {
                 .transition(.opacity)
             }
             if let focusPoint {
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(Color.sunset, lineWidth: 1.5)
-                    .frame(width: 64, height: 64)
-                    .position(focusPoint)
-                    .allowsHitTesting(false)
-                    .transition(.scale(scale: 1.25).combined(with: .opacity))
+                // 原生对焦框：黄色方框 + 四边中点内 tick
+                ZStack {
+                    Rectangle()
+                        .stroke(Color.yellow, lineWidth: 1.2)
+                        .frame(width: 68, height: 68)
+                    ForEach(0..<4, id: \.self) { i in
+                        Rectangle()
+                            .fill(Color.yellow)
+                            .frame(width: i % 2 == 0 ? 1.2 : 7,
+                                   height: i % 2 == 0 ? 7 : 1.2)
+                            .offset(x: i == 1 ? -30.5 : (i == 3 ? 30.5 : 0),
+                                    y: i == 0 ? -30.5 : (i == 2 ? 30.5 : 0))
+                    }
+                }
+                .shadow(color: .black.opacity(0.35), radius: 1)
+                .position(focusPoint)
+                .allowsHitTesting(false)
+                .transition(.scale(scale: 1.25).combined(with: .opacity))
             }
             if showAperture && camera.state == .running {
                 apertureOverlay
@@ -3770,17 +3796,10 @@ struct ContentView: View {
                 y: 0.5 + (ny - 0.5) * visibleH)
             focusImagePoint = imagePoint
             camera.focus(at: imagePoint)
-            // 对焦后曝光小太阳短暂出现（Fu 恢复），3.5s 自动藏
+            // 对焦后曝光小太阳短暂出现（原生式），3.5s 自动藏
             withAnimation(.tapSelect) { showFocusExposure = true }
-            focusExposureToken += 1
-            let token = focusExposureToken
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
-                if focusExposureToken == token {
-                    withAnimation(.tapSelect) {
-                        showFocusExposure = false
-                    }
-                }
-            }
+            focusExposureSunOffset = 0
+            scheduleFocusExposureHide()
         }
         .gesture(MagnificationGesture()
             .onChanged { value in
@@ -3832,44 +3851,68 @@ struct ContentView: View {
     }
 
 
-    /// 对焦曝光小太阳：焦点框右侧竖滑杆调曝光补偿
-    /// （原生相机式），双击归零；不抢对焦点按（滑杆区外
-    /// 点按仍走取景对焦）。
+    /// 曝光小太阳自动隐藏（拖动续时；拖动中不藏）
+    private func scheduleFocusExposureHide() {
+        focusExposureToken += 1
+        let token = focusExposureToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+            if focusExposureToken == token,
+               focusExposureDragStart == nil {
+                withAnimation(.tapSelect) {
+                    showFocusExposure = false
+                }
+            }
+        }
+    }
+
+    /// 对焦曝光小太阳（原生式）：焦点框右侧小黄太阳，
+    /// 上下拖动（任意行程、无轨道胶囊）调曝光补偿，
+    /// 太阳跟手移动、松手回中；双击太阳归零。
+    /// 命中区透明放大好拖，视觉只有小太阳本身。
     private func focusExposureSun(at point: CGPoint,
                                   width: CGFloat) -> some View {
-        let x = min(point.x + 52, width - 28)
-        return VStack(spacing: 4) {
-            Image(systemName: "sun.max.fill")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Color.sunset)
-            GuardedSlider(value: Binding(
-                get: { Double(camera.exposureBias) },
-                set: { v in
-                    camera.setExposureBias(Float(v))
-                    focusExposureToken += 1
-                    let token = focusExposureToken
-                    DispatchQueue.main.asyncAfter(
-                        deadline: .now() + 3.5) {
-                        if focusExposureToken == token {
-                            withAnimation(.tapSelect) {
-                                showFocusExposure = false
-                            }
-                        }
+        let x = min(point.x + 56, width - 24)
+        return Image(systemName: "sun.max.fill")
+            .font(.system(size: 20, weight: .semibold))
+            .foregroundStyle(Color.yellow)
+            .shadow(color: .black.opacity(0.45), radius: 2)
+            .frame(width: 52, height: 72)
+            .contentShape(Rectangle())
+            .position(x: x, y: point.y + focusExposureSunOffset)
+            // 全局坐标：太阳跟手移动时本地坐标会漂移反馈
+            .gesture(DragGesture(minimumDistance: 0,
+                                 coordinateSpace: .global)
+                .onChanged { value in
+                    if focusExposureDragStart == nil {
+                        focusExposureDragStart = camera.exposureBias
                     }
-                }),
-                range: (Double(camera.exposureBiasLimits.lowerBound)
-                        ... Double(camera.exposureBiasLimits.upperBound)))
-                .rotationEffect(.degrees(-90))
-                .frame(width: 110, height: 28)
-        }
-        .frame(width: 44, height: 150)
-        .liquidGlassSurface(cornerRadius: 22, interactive: true)
-        .position(x: x, y: point.y)
-        .simultaneousGesture(TapGesture(count: 2).onEnded {
-            camera.setExposureBias(0)
-            Haptics.impact(.medium)
-        })
-        .accessibilityLabel("曝光补偿")
+                    let start = focusExposureDragStart
+                        ?? camera.exposureBias
+                    // 上拖变亮、下拖变暗；约 160pt 走满全程
+                    let limits = camera.exposureBiasLimits
+                    let span = max(limits.upperBound
+                                   - limits.lowerBound, 0.1)
+                    let delta = Float(-value.translation.height
+                                      / 160) * span
+                    camera.setExposureBias(
+                        min(max(start + delta, limits.lowerBound),
+                            limits.upperBound))
+                    focusExposureSunOffset = min(
+                        max(value.translation.height, -72), 72)
+                }
+                .onEnded { _ in
+                    focusExposureDragStart = nil
+                    withAnimation(.tapSelect) {
+                        focusExposureSunOffset = 0
+                    }
+                    scheduleFocusExposureHide()
+                })
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                camera.setExposureBias(0)
+                Haptics.impact(.medium)
+                scheduleFocusExposureHide()
+            })
+            .accessibilityLabel("曝光补偿，上下拖动调整，双击归零")
     }
 
     /// 光圈面板自动收起（按钮呼出给 6s 慢慢调；
@@ -3974,33 +4017,66 @@ struct ContentView: View {
     }
 
     private var backZoomCapsule: some View {
+        // 可拖液态选择器（Fu 红圈：按道理都可以拖动）：
+        // thumb 染色玻璃跟手横移，跨档轻震+即时切倍率，
+        // 松手吸附最近档；点按任意档同样生效（minimumDistance 0）
         let stops: [CGFloat] = camera.hasUltraWide ? [0.5, 1, 2, 5] : [1, 2, 5]
-        return HStack(spacing: 2) {
-            ForEach(stops, id: \.self) { stop in
-                let selected = abs(camera.zoom - stop) < 0.26
-                Button {
-                    Haptics.impact(.light)
-                    withAnimation(.tapSelect) { camera.setDisplayZoom(stop) }
-                } label: {
+        let item: CGFloat = 42, spacing: CGFloat = 2, pad: CGFloat = 6
+        let step = item + spacing
+        let width = item * CGFloat(stops.count) + spacing * CGFloat(stops.count - 1) + pad * 2
+        let centers = stops.indices.map { pad + item / 2 + CGFloat($0) * step }
+        // 未拖时 thumb 按当前倍率对数插值（捏合连续变焦也跟随）
+        let restX: CGFloat = {
+            let z = min(max(camera.zoom, stops.first ?? 1), stops.last ?? 5)
+            for i in 1..<stops.count where z <= stops[i] {
+                let t = CGFloat((log(Double(z)) - log(Double(stops[i - 1]))) / (log(Double(stops[i])) - log(Double(stops[i - 1]))))
+                return centers[i - 1] + (centers[i] - centers[i - 1]) * t
+            }
+            return centers.last ?? pad + item / 2
+        }()
+        let activeIndex = zoomDragIndex
+            ?? stops.indices.min(by: { abs(stops[$0] - camera.zoom) < abs(stops[$1] - camera.zoom) }) ?? 0
+        return ZStack(alignment: .leading) {
+            Color.clear.frame(width: width, height: item + 8)
+                .liquidGlassSurface(cornerRadius: 999, interactive: true)
+            // 液态 thumb：落日橙染色玻璃，拖动跟手、松手吸附
+            Color.clear.frame(width: item, height: item)
+                .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
+                .glassMorphID("selectedZoom", in: glassNamespace)
+                .scaleEffect(zoomDragX == nil ? 1.08 : 1.18)
+                .offset(x: (zoomDragX ?? restX) - item / 2)
+            HStack(spacing: spacing) {
+                ForEach(Array(stops.enumerated()), id: \.offset) { i, stop in
                     Text(stop == 0.5 ? ".5" : stop == 1 ? "1×" : "\(Int(stop))")
                         .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(selected ? .black : Color.appPrimaryText)
-                        .frame(width: 42, height: 42)
-                        .liquidGlass(cornerRadius: 999, interactive: true, tint: selected ? Color.sunset : nil)
-                        .glassMorphID(selected ? "selectedZoom" : nil, in: glassNamespace)
-                        .contentShape(Circle())
-                        .scaleEffect(selected ? 1.08 : 1)
+                        .foregroundStyle(i == activeIndex ? .black : Color.appPrimaryText)
+                        .frame(width: item, height: item)
                 }
-                .animation(.tapSelect, value: selected)
-                .accessibilityLabel("变焦 \(stop) 倍")
-                .accessibilityValue(selected ? "当前" : "")
             }
+            .padding(.horizontal, pad)
         }
-        .padding(.horizontal, 6).padding(.vertical, 4)
-        .liquidGlassSurface(cornerRadius: 999, interactive: true)
-        .fixedSize()
+        .frame(width: width, height: item + 8)
+        .contentShape(Capsule())
+        .gesture(DragGesture(minimumDistance: 0)
+            .onChanged { v in
+                guard camera.state == .running else { return }
+                let x = min(max(v.location.x, centers.first ?? 0), centers.last ?? width)
+                zoomDragX = x
+                let idx = centers.indices.min(by: { abs(centers[$0] - x) < abs(centers[$1] - x) }) ?? 0
+                if idx != zoomDragIndex {
+                    zoomDragIndex = idx
+                    Haptics.impact(.light)
+                    camera.setDisplayZoom(stops[idx])
+                }
+            }
+            .onEnded { _ in
+                withAnimation(.tapSelect) { zoomDragX = nil; zoomDragIndex = nil }
+            })
         .disabled(camera.state != .running)
         .opacity(camera.state == .running ? 1 : 0.45)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("变焦选择器，可拖动或点按")
+        .accessibilityValue("\(camera.zoom) 倍")
     }
 
     // MARK: 底部（曝光补偿 / 大快门 / 六点面板 + 相册 / 模式胶囊 / 翻转）
@@ -4226,30 +4302,10 @@ struct ContentView: View {
             }
             .accessibilityLabel("相册")
 
-            // 模式胶囊：视频 / 照片 / Live
-            HStack(spacing: 2) {
-                ForEach(CaptureMode.allCases, id: \.self) { mode in
-                    Button {
-                        switchMode(mode)
-                    } label: {
-                        Text(mode.rawValue)
-                            .font(.subheadline.bold())
-                            .foregroundStyle(captureMode == mode
-                                             ? .black : Color.appPrimaryText.opacity(0.85))
-                            .padding(.horizontal, 20).padding(.vertical, 10)
-                            .liquidGlass(cornerRadius: 999, interactive: true,
-                                        tint: captureMode == mode ? Color.sunset : nil)
-                            .glassMorphID(captureMode == mode ? "selectedMode" : nil,
-                                          in: glassNamespace)
-                            .scaleEffect(captureMode == mode ? 1.04 : 1)
-                    }
-                    .animation(.tapSelect, value: captureMode)
-                    .disabled((camera.isRecording && mode != .video) || camera.isLiveSynthesizing)
-                }
-            }
-            .padding(4)
-            .liquidGlass(cornerRadius: 999, interactive: true)
-            .fixedSize()
+            // 模式胶囊：视频 / 照片 / Live（可拖液态选择器，
+            // Fu 红圈：thumb 跟手、跨档轻震、松手吸附并切换，
+            // 点按同样切换；录制/合成中拖到别档松手明示拦截）
+            modeCapsule
 
             // 翻转摄像头圆钮
             Button {
@@ -4267,6 +4323,57 @@ struct ContentView: View {
             .accessibilityLabel("翻转摄像头")
         }
         .padding(.horizontal, 22)
+    }
+
+    private var modeCapsule: some View {
+        let modes = CaptureMode.allCases
+        let item: CGFloat = 70, height: CGFloat = 40, spacing: CGFloat = 2, pad: CGFloat = 4
+        let step = item + spacing
+        let width = item * CGFloat(modes.count) + spacing * CGFloat(modes.count - 1) + pad * 2
+        let centers = modes.indices.map { pad + item / 2 + CGFloat($0) * step }
+        let current = modes.firstIndex(of: captureMode) ?? 1
+        let activeIndex = modeDragIndex ?? current
+        return ZStack(alignment: .leading) {
+            Color.clear.frame(width: width, height: height + pad * 2)
+                .liquidGlass(cornerRadius: 999, interactive: true)
+            Color.clear.frame(width: item, height: height)
+                .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
+                .glassMorphID("selectedMode", in: glassNamespace)
+                .scaleEffect(modeDragX == nil ? 1.04 : 1.1)
+                .offset(x: (modeDragX ?? centers[current]) - item / 2)
+            HStack(spacing: spacing) {
+                ForEach(Array(modes.enumerated()), id: \.offset) { i, mode in
+                    Text(mode.rawValue)
+                        .font(.subheadline.bold())
+                        .foregroundStyle(i == activeIndex
+                                         ? .black : Color.appPrimaryText.opacity(0.85))
+                        .frame(width: item, height: height)
+                }
+            }
+            .padding(pad)
+        }
+        .frame(width: width, height: height + pad * 2)
+        .contentShape(Capsule())
+        .gesture(DragGesture(minimumDistance: 0)
+            .onChanged { v in
+                let x = min(max(v.location.x, centers.first ?? 0), centers.last ?? width)
+                modeDragX = x
+                let idx = centers.indices.min(by: { abs(centers[$0] - x) < abs(centers[$1] - x) }) ?? current
+                if idx != modeDragIndex {
+                    modeDragIndex = idx
+                    Haptics.impact(.light)
+                }
+            }
+            .onEnded { _ in
+                let idx = modeDragIndex ?? current
+                withAnimation(.tapSelect) { modeDragX = nil; modeDragIndex = nil }
+                // 松手吸附后才切管线（拖动中不反复重配会话）；
+                // 录制/合成拦截与提示走 switchMode 原逻辑
+                if modes[idx] != captureMode { switchMode(modes[idx]) }
+            })
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("拍摄模式选择器，可拖动或点按")
+        .accessibilityValue(captureMode.rawValue)
     }
 
     private func switchMode(_ mode: CaptureMode) {
@@ -5885,6 +5992,14 @@ struct VersionNotesView: View {
 
     /// 1.0.2：续批十一至二十合并（光圈景深、视频修复、稳定性、液态玻璃）
     private let sections102: [(String, [String])] = [
+        ("续批二十六", [
+            "变焦与模式胶囊可拖：液态 thumb 跟手横移，跨档轻震",
+            "松手吸附最近档，点按照常；捏合变焦 thumb 同步跟随",
+        ]),
+        ("续批二十五", [
+            "对焦曝光改原生式：黄色对焦框四边 tick，框右小黄太阳上下拖调明暗",
+            "去掉大竖条胶囊滑杆，太阳跟手移动松手回中，双击归零",
+        ]),
         ("续批二十四", [
             "液态大玻璃：顶/底 Dock、抽屉、菜单、编辑面板整块玻璃面，折射透取景",
             "选中态落日橙染色玻璃，按钮到面板、选中胶囊液态形变",
