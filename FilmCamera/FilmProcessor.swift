@@ -38,7 +38,129 @@ final class FilmProcessor {
         }
     }
 
+    // MARK: - HDR gain map 注册表 / 处理前后配对
+
+    /// 最近一次拍摄/打开相册图的 gain map（编辑保存链路靠它把
+    /// HDR 带回成片：EditView 保存只调 renderJPEG，不传 gain map，
+    /// 故拍摄回调与相册打开时先登记，renderJPEG 按 extent 匹配
+    /// 取用；无 gain map 时登记 nil 清除，防上一张串到下一张）。
+    private struct HDRGainRegistration {
+        let gainMap: CIImage
+        /// gain map 对应的 SDR 基底 extent（未裁切）
+        let baseExtent: CGRect
+        /// 原始 content headroom（0 = 未知），仅日志/诊断用
+        let headroom: Float
+    }
+    private let hdrLock = NSLock()
+    private var hdrRegistration: HDRGainRegistration?
+    /// 最近一次成片 process 的输入/输出配对：renderHEIF 靠对象
+    /// 身份确认「这张成片的原基底是哪张」，逐像素算胶片压暗
+    /// 高光的亮度比补偿 gain map（见 compensatedGainMap）。
+    private var lastProcessPair: (input: CIImage, output: CIImage)?
+
+    /// 登记/清除当前照片的 gain map。拍摄回调（CameraManager）
+    /// 与相册图打开（PhotoSaver.imageProperties）调用；gainMap
+    /// 为 nil 表示当前照片无 HDR，必须清除旧登记防串图。
+    func registerHDRGainMap(_ gainMap: CIImage?, baseExtent: CGRect,
+                            headroom: Float) {
+        hdrLock.lock(); defer { hdrLock.unlock() }
+        if let gainMap, gainMap.extent.width > 0,
+           gainMap.extent.height > 0, baseExtent.width > 0,
+           baseExtent.height > 0 {
+            hdrRegistration = HDRGainRegistration(
+                gainMap: gainMap, baseExtent: baseExtent,
+                headroom: headroom)
+        } else {
+            hdrRegistration = nil
+        }
+    }
+
+    /// 从图片数据读原始 content headroom（Apple WWDC24：
+    /// expandToHDR 解码后读 CIImage.contentHeadroom，iPhone
+    /// HDR 照片 >1 可达 8，未知为 0）。iOS 17 无此属性返回 0。
+    static func hdrHeadroom(from data: Data) -> Float {
+        guard #available(iOS 18.0, *),
+              let hdr = CIImage(data: data, options: [
+                .applyOrientationProperty: true,
+                .expandToHDR: true]) else { return 0 }
+        let headroom = hdr.contentHeadroom
+        return headroom.isFinite ? headroom : 0
+    }
+
+    /// 取与成片 extent 匹配的登记 gain map：尺寸相同直接用；
+    /// 成片是基底的中心裁切（一边等长、另一边更短）时按比例
+    /// 同步中心裁 gain map，保持对齐；其余情况返回 nil，
+    /// 宁可不带 HDR 也不错位贴别人的 gain map。
+    /// 另要求成片正是最近一次 process 的输出（对象身份），
+    /// 防样本对比/缩略图等无关渲染误带 gain map。
+    private func registeredGainMap(forProcessed image: CIImage) -> CIImage? {
+        hdrLock.lock(); defer { hdrLock.unlock() }
+        guard let registration = hdrRegistration,
+              let pair = lastProcessPair, pair.output === image
+        else { return nil }
+        let extent = image.extent
+        let base = registration.baseExtent
+        let gain = registration.gainMap
+        if abs(extent.width - base.width) <= 2,
+           abs(extent.height - base.height) <= 2 {
+            return gain
+        }
+        let centerCrop = (abs(extent.width - base.width) <= 2
+                            && extent.height < base.height)
+            || (abs(extent.height - base.height) <= 2
+                && extent.width < base.width)
+        guard centerCrop, base.width > 0, base.height > 0 else {
+            return nil
+        }
+        let sx = gain.extent.width / base.width
+        let sy = gain.extent.height / base.height
+        let size = CGSize(width: extent.width * sx,
+                          height: extent.height * sy)
+        return gain.cropped(to: CGRect(
+            x: gain.extent.midX - size.width / 2,
+            y: gain.extent.midY - size.height / 2,
+            width: size.width, height: size.height))
+            .settingStringProperties(gain.properties)
+    }
+
+    /// 查成片对应的原基底（process 输入），身份不符返回 nil；
+    /// clear=true 时无论是否匹配都清掉配对（渲染成功后释放
+    /// 对整张配方的强引用）。
+    private func processInput(matching image: CIImage,
+                              clear: Bool) -> CIImage? {
+        hdrLock.lock(); defer { hdrLock.unlock() }
+        guard let pair = lastProcessPair else { return nil }
+        if clear || pair.output !== image { lastProcessPair = nil }
+        return pair.output === image ? pair.input : nil
+    }
+
     // MARK: - 主管线
+
+    /// 主管线入口：成片渲染（非预览、大图）时登记输入/输出
+    /// 配对，供 renderHEIF 做 gain map 亮度补偿；其余行为
+    /// 与 processImpl 完全一致。
+    func process(_ input: CIImage, stock: FilmStock, adj: FilmAdjustments,
+                 cubeLUT: CubeLUT? = nil, seed: CGFloat = 0,
+                 zebra: Bool = false, preview: Bool = false,
+                 depth: CIImage? = nil,
+                 portraitMatte: CIImage? = nil,
+                 hairMatte: CIImage? = nil,
+                 glassesMatte: CIImage? = nil) -> CIImage {
+        let output = processImpl(input, stock: stock, adj: adj,
+                                 cubeLUT: cubeLUT, seed: seed,
+                                 zebra: zebra, preview: preview,
+                                 depth: depth,
+                                 portraitMatte: portraitMatte,
+                                 hairMatte: hairMatte,
+                                 glassesMatte: glassesMatte)
+        if !preview, input.extent.width >= 1000,
+           input.extent.width.isFinite {
+            hdrLock.lock()
+            lastProcessPair = (input: input, output: output)
+            hdrLock.unlock()
+        }
+        return output
+    }
 
     /// preview=true（取景）：只做曝光 + LUT/矩阵/曲线/饱和等色彩步 +
     /// 强度混合 + 光圈虚化 + 斑马纹；跳过颗粒/halation/暗角/漏光/
@@ -48,11 +170,14 @@ final class FilmProcessor {
     /// 同方向，见 CapturedPhoto.depthImage）。光圈 <7.9 且有深度
     /// 时用真深度虚化；无深度回退人像分割/径向。旧调用不传
     /// depth 行为不变（预览无深度）。
-    func process(_ input: CIImage, stock: FilmStock, adj: FilmAdjustments,
+    private func processImpl(_ input: CIImage, stock: FilmStock,
+                             adj: FilmAdjustments,
                  cubeLUT: CubeLUT? = nil, seed: CGFloat = 0,
                  zebra: Bool = false, preview: Bool = false,
                  depth: CIImage? = nil,
-                 portraitMatte: CIImage? = nil) -> CIImage {
+                 portraitMatte: CIImage? = nil,
+                 hairMatte: CIImage? = nil,
+                 glassesMatte: CIImage? = nil) -> CIImage {
         var img = input
         let extent = img.extent
         guard extent.width > 0, extent.height > 0,
@@ -69,7 +194,7 @@ final class FilmProcessor {
                     kCIInputRadiusKey: max(1.5, extent.width / 900.0),
                     kCIInputIntensityKey: 0.65])
             }
-            out = applyAperture(out, adj: adj, extent: extent, preview: preview, depth: depth, portraitMatte: portraitMatte)
+            out = applyAperture(out, adj: adj, extent: extent, preview: preview, depth: depth, portraitMatte: portraitMatte, hairMatte: hairMatte, glassesMatte: glassesMatte)
             if zebra { out = applyZebra(out, extent: extent) }
             return checkedSize(out, extent: extent, stage: "original")
         }
@@ -219,7 +344,7 @@ final class FilmProcessor {
 
         // 9.6) 模拟光圈（ƒ 按钮，仿原生景深控制）：f 值越小边缘虚化越强，
         // 中心保持清晰；f/8 及以上不处理（最自然全清晰）
-        img = applyAperture(img, adj: adj, extent: extent, preview: preview, depth: depth, portraitMatte: portraitMatte)
+        img = applyAperture(img, adj: adj, extent: extent, preview: preview, depth: depth, portraitMatte: portraitMatte, hairMatte: hairMatte, glassesMatte: glassesMatte)
 
         // 10) 颗粒（独立开关，可叠加任意质感；强度沿用参数面板数值）：随机噪声 → 单色 → 按亮度加权（中间调最明显，模拟卤化银统计）
         let grainAmount = (!preview && adj.grainEnabled && adj.texture == .grain)
@@ -401,7 +526,9 @@ final class FilmProcessor {
     private func applyAperture(_ img: CIImage, adj: FilmAdjustments,
                                extent: CGRect, preview: Bool = false,
                                depth: CIImage? = nil,
-                               portraitMatte: CIImage? = nil) -> CIImage {
+                               portraitMatte: CIImage? = nil,
+                               hairMatte: CIImage? = nil,
+                               glassesMatte: CIImage? = nil) -> CIImage {
         let f = min(max(adj.aperture, 1.4), 16)
         guard f < 7.9 else { return img }
         let amount = CGFloat((log2(8.0) - log2(f)) / (log2(8.0) - log2(1.4)))
@@ -410,19 +537,14 @@ final class FilmProcessor {
         // 真深度优先（成片路径；预览无深度自然走回退）
         if let depth, let blurred = depthBlur(img, depth: depth,
                                               aperture: f, amount: amount,
-                                              extent: extent) {
-            // 系统人像抠图把主体原样贴回，边缘不糊成一坨
-            if let portraitMatte,
-               let alignedMatte = alignedDepth(portraitMatte, extent: extent) {
-                let feather = max(1.5, minSide * 0.004)
-                let softMatte = alignedMatte.clampedToExtent()
-                    .applyingFilter("CIGaussianBlur",
-                                    parameters: [kCIInputRadiusKey: feather])
-                    .cropped(to: extent)
-                return img.applyingFilter("CIBlendWithMask", parameters: [
-                    kCIInputBackgroundImageKey: blurred,
-                    kCIInputMaskImageKey: softMatte]).cropped(to: extent)
-            }
+                                              extent: extent,
+                                              portraitMatte: portraitMatte,
+                                              hairMatte: hairMatte,
+                                              glassesMatte: glassesMatte) {
+            // 抠图已喂给 CIDepthBlurEffect 内部做边缘分离。
+            // 旧版把 matte 大羽化（minSide*0.004，12MP 约 12px）
+            // 后把主体贴回，头发丝被羽化抹平、轮廓外一圈
+            // 半透明原图形成光晕——正是「一坨」的来源，不再贴回。
             return blurred
         }
         // 回退半径收敛：旧 0.004+0.020*amount^1.2 边缘虚化过假
@@ -432,12 +554,19 @@ final class FilmProcessor {
         // （中心清、四角虚，清晰区放大、峰值收敛）
         let blurMask: CIImage
         if let person = personMask(for: img, extent: extent, fast: preview) {
-            let feather = max(2, minSide * 0.010)
-            let soft = person.clampedToExtent()
+            // mask 先微腐蚀再小羽化：虚化贴到主体轮廓，
+            // 不留一圈锐利背景边；旧羽化 minSide*0.010
+            // （约 30px）把边缘糊成光晕带。
+            let eroded = person.clampedToExtent().applyingFilter(
+                "CIMorphologyMinimum",
+                parameters: [kCIInputRadiusKey: max(1, minSide * 0.0012)])
+                .cropped(to: extent)
+            let feather = max(1.5, minSide * 0.003)
+            let soft = eroded.clampedToExtent()
                 .applyingFilter("CIGaussianBlur",
                                 parameters: [kCIInputRadiusKey: feather])
                 .cropped(to: extent)
-            let peak = amount * 0.72
+            let peak = amount * 0.92
             blurMask = soft.applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: -peak, y: 0, z: 0, w: 0),
                 "inputGVector": CIVector(x: 0, y: -peak, z: 0, w: 0),
@@ -511,7 +640,10 @@ final class FilmProcessor {
     /// （约 1.8m 主体），mask 羽化防深度边缘硬切。
     private func depthBlur(_ img: CIImage, depth: CIImage,
                            aperture f: Double, amount: CGFloat,
-                           extent: CGRect) -> CIImage? {
+                           extent: CGRect,
+                           portraitMatte: CIImage? = nil,
+                           hairMatte: CIImage? = nil,
+                           glassesMatte: CIImage? = nil) -> CIImage? {
         guard let aligned = alignedDepth(depth, extent: extent) else {
             return nil
         }
@@ -519,9 +651,22 @@ final class FilmProcessor {
         // 中心裁，不放大到成片尺寸，系统人像管线即如此）；
         // 放大到 12MP 只会拖慢且可能超出滤镜预期。
         let nativeDepth = aspectCroppedDepth(depth, extent: extent) ?? aligned
+        // portrait/hair/glasses matte 必须喂给工厂（Apple AVCam
+        // 同款）：系统靠它们在发丝/眼镜边缘做前景分离，
+        // 传 nil 只剩低分辨率 disparity，边缘必糊。
+        // matte 同样只按画幅中心裁、保持原生分辨率。
+        let nativeMatte = portraitMatte.flatMap {
+            aspectCroppedDepth($0, extent: extent) }
+        let nativeHair = hairMatte.flatMap {
+            aspectCroppedDepth($0, extent: extent) }
+        let nativeGlasses = glassesMatte.flatMap {
+            aspectCroppedDepth($0, extent: extent) }
         if let filter = context.depthBlurEffectFilter(
             for: img, disparityImage: nativeDepth,
-            portraitEffectsMatte: nil, orientation: .up, options: nil) {
+            portraitEffectsMatte: nativeMatte,
+            hairSemanticSegmentation: nativeHair,
+            glassesMatte: nativeGlasses, gainMap: nil,
+            orientation: .up, options: nil) {
             if filter.inputKeys.contains("inputAperture") {
                 filter.setValue(CGFloat(f), forKey: "inputAperture")
             }
@@ -534,14 +679,30 @@ final class FilmProcessor {
         // 回退：mask = amount * clamp((0.55 - disparity) / 0.55)
         // CIColorMatrix 线性映射后由 masked blur 按 mask 比例虚化；
         // 负值/超 1 由滤镜钳制，NaN 空洞已由采集端 filtered 填补。
-        let slope = -amount / 0.55
-        var mask = aligned.applyingFilter("CIColorMatrix", parameters: [
-            "inputRVector": CIVector(x: slope, y: 0, z: 0, w: 0),
-            "inputGVector": CIVector(x: 0, y: slope, z: 0, w: 0),
-            "inputBVector": CIVector(x: 0, y: 0, z: slope, w: 0),
-            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
-            "inputBiasVector": CIVector(x: amount, y: amount, z: amount, w: 1)])
-        let feather = max(2, min(extent.width, extent.height) * 0.006)
+        // 双侧散景：远于焦点与近于焦点都虚（旧版只虚背景，
+        // 近景前景锐利穿帮）。焦点 disparity 0.55（约 1.8m），
+        // 焦点附近留清晰平台，tone curve 做 smoothstep 过渡，
+        // 避免线性 mask 在主体边缘硬切出深度台阶。
+        func sideMask(slope: CGFloat, bias: CGFloat) -> CIImage {
+            aligned.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: slope, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: slope, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: slope, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputBiasVector": CIVector(x: bias, y: bias, z: bias, w: 1)])
+            .applyingFilter("CIToneCurve", parameters: [
+                "inputPoint0": CIVector(x: 0, y: 0),
+                "inputPoint1": CIVector(x: 0.25, y: 0.06),
+                "inputPoint2": CIVector(x: 0.5, y: 0.5),
+                "inputPoint3": CIVector(x: 0.75, y: 0.94),
+                "inputPoint4": CIVector(x: 1, y: 1)])
+        }
+        let farMask = sideMask(slope: -amount / 0.45, bias: amount * 0.55 / 0.45)
+        let nearMask = sideMask(slope: amount / 0.9, bias: -amount * 0.85 / 0.9)
+        var mask = farMask.applyingFilter("CIMaximumCompositing",
+            parameters: [kCIInputBackgroundImageKey: nearMask])
+            .cropped(to: extent)
+        let feather = max(1.5, min(extent.width, extent.height) * 0.003)
         mask = mask.clampedToExtent()
             .applyingFilter("CIGaussianBlur",
                             parameters: [kCIInputRadiusKey: feather])
@@ -558,16 +719,26 @@ final class FilmProcessor {
     /// Vision 人像分割 mask（白=人物），缩放对齐 extent；
     /// 无人物或失败返回 nil（调用方回退径向）。分割在降采样图上跑，
     /// 预览/成片都不拖慢。
+    private var cachedPersonMask: (mask: CIImage, extent: CGRect, at: Date)?
     private func personMask(for img: CIImage, extent: CGRect,
                             fast: Bool) -> CIImage? {
+        // 预览每帧跑 Vision 分割既卡顿又抖动：250ms 内复用
+        // 上一帧 mask（主体移动慢于此尺度，边缘不跳）。
+        if fast, let cached = cachedPersonMask,
+           cached.extent == extent,
+           Date().timeIntervalSince(cached.at) < 0.25 {
+            return cached.mask
+        }
         let request = VNGeneratePersonSegmentationRequest()
-        request.qualityLevel = fast ? .fast : .balanced
+        // 成片用 accurate（发丝边缘），预览 fast 保帧率
+        request.qualityLevel = fast ? .fast : .accurate
         request.outputPixelFormat = kCVPixelFormatType_OneComponent8
-        // 降采样到长边 640 再分割，mask 本就低频
+        // 降采样分割：预览 640 保帧率，成片 1280 保发丝
+        let limit: CGFloat = fast ? 640 : 1280
         var small = img
         let maxSide = max(extent.width, extent.height)
-        if maxSide > 640 {
-            let s = 640 / maxSide
+        if maxSide > limit {
+            let s = limit / maxSide
             small = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
         }
         let handler = VNImageRequestHandler(ciImage: small, orientation: .up)
@@ -589,7 +760,9 @@ final class FilmProcessor {
             .transformed(by: CGAffineTransform(
                 translationX: extent.minX - mask.extent.minX,
                 y: extent.minY - mask.extent.minY))
-        return mask.cropped(to: extent)
+        let result = mask.cropped(to: extent)
+        if fast { cachedPersonMask = (result, extent, Date()) }
+        return result
     }
 
     private func blend(_ top: CIImage, over base: CIImage,
@@ -608,8 +781,17 @@ final class FilmProcessor {
     /// 渲染为 JPEG Data（新模型：按 adj.markStyle/markPosition/
     /// customDateText 绘制水印/时间戳；原片模式不画，与旧调用方一致）。
     /// 输出像素尺寸恒等于输入 extent（见 checkedSize / drawMarks）。
+    /// 例外：当前照片登记有 gain map 且成片正是刚 process 的
+    /// 输出时（编辑保存链路只走这里、不传 gain map），改渲染
+    /// 带 gain map 的 HEIF 数据返回——调用方按数据魔数识别
+    /// HEIC 存 .HEIC，像素尺寸不变，HDR 不再在编辑保存时丢失。
     func renderJPEG(_ image: CIImage, quality: CGFloat = 0.92,
                     adj: FilmAdjustments) -> Data? {
+        if let gainMap = registeredGainMap(forProcessed: image),
+           let data = renderHEIFData(image: image, gainMap: gainMap,
+                                     quality: quality, adj: adj) {
+            return data
+        }
         if adj.originalMode || adj.markStyle == .off {
             return renderJPEG(image, quality: quality, draw: nil)
         }
@@ -618,38 +800,175 @@ final class FilmProcessor {
         }
     }
 
-    /// 渲染 Adaptive HDR HEIF：SDR 基底（胶片处理后）+ 原始 gain map
+    /// 渲染 Adaptive HDR HEIF：SDR 基底（胶片处理后）+ gain map
     /// 写回同一 HEIF，系统相册按 gain map 重建高亮（屏幕高亮）。
-    /// gain map 缺失/水印开启（绘制走 UIImage 会丢辅助图）/系统
-    /// 不支持时返回 nil，调用方回退 renderJPEG。
+    /// gain map 缺失/编码失败时返回 nil，调用方回退 renderJPEG。
+    /// 水印开启也走这里：先把水印画进 SDR 基底再带 gain map
+    /// 编码，不再因水印整张丢 HDR。
     func renderHEIF(_ image: CIImage, gainMap: CIImage?,
                     quality: CGFloat = 0.92,
                     adj: FilmAdjustments) -> Data? {
-        guard let gainMap, adj.originalMode || adj.markStyle == .off else {
-            return nil
-        }
+        guard let gainMap else { return nil }
+        return renderHEIFData(image: image, gainMap: gainMap,
+                              quality: quality, adj: adj)
+    }
+
+    /// HEIF+gain map 编码核（拍摄保存/编辑保存/归一化共用）。
+    /// adj 为 nil 时不做胶片补偿、不画水印（纯转码保 HDR）。
+    ///
+    /// 胶片模式 HDR 减弱的根源与补偿：HDR 重建 = SDR 基底 ×
+    /// (1+(headroom-1)×gain)，胶片特性曲线/LUT 的肩部把高光
+    /// 基底压暗后，原样贴回原 gain map，重建峰值按基底压暗
+    /// 比例同步降低（原片基底未压暗故不减弱）。Apple WWDC24
+    /// 的 SDR+Gain 策略只适合裁切/旋转等几何编辑，强改亮度
+    /// 需同步调整 gain map——这里按处理前后逐像素亮度比
+    /// r=原基底/胶片基底 把 gain 放大 r 倍（封顶 1）：
+    /// 重建 = 胶片基底 + 原基底×(headroom-1)×gain，
+    /// 高光峰值基本恢复到原 HDR，gain≈0 的中间调/暗部
+    /// 不受影响、胶片影调保留，且 gain≤1 保证不超原 headroom。
+    func renderHEIFData(image: CIImage, gainMap: CIImage,
+                        quality: CGFloat,
+                        adj: FilmAdjustments?) -> Data? {
         let extent = image.extent
         guard extent.width > 0, extent.height > 0,
+              extent.width.isFinite, extent.height.isFinite,
               gainMap.extent.width > 0, gainMap.extent.height > 0
         else { return nil }
-        // gain map 约为基底半分辨率，几何已在拍摄回调对齐；
-        // 这里只把原点归零，避免裁切后 origin 偏移错位
-        let gain = gainMap.transformed(by: CGAffineTransform(
-            translationX: -gainMap.extent.origin.x,
-            y: -gainMap.extent.origin.y))
-        var options: [CIImageRepresentationOption: Any] = [
-            CIImageRepresentationOption(
-                rawValue: kCGImageDestinationLossyCompressionQuality as String):
-                quality]
-        if #available(iOS 18.0, *) {
-            options[.hdrGainMapImage] = gain
-        } else {
-            return nil
+        // 胶片补偿（原片不补偿：基底未改，原 gain 即满强度）
+        var gain = gainMap
+        var compensated = false
+        if let adj, !adj.originalMode,
+           let originalBase = processInput(matching: image,
+                                           clear: false),
+           originalBase.extent.size == extent.size {
+            gain = compensatedGainMap(gainMap, processed: image,
+                                      originalBase: originalBase,
+                                      adj: adj)
+            compensated = true
         }
+        // 基底与 gain map 原点必须一起归零：旧版只归零 gain、
+        // 基底保留裁切 origin，编码器按 origin 对齐时 gain
+        // 相对基底错位（画幅裁切后高光增益落到邻近像素，
+        // 峰值被摊薄）。两者同归零后几何严格对齐。
+        var base = image.cropped(to: extent).transformed(
+            by: CGAffineTransform(translationX: -extent.origin.x,
+                                  y: -extent.origin.y))
+        gain = gain.transformed(by: CGAffineTransform(
+            translationX: -gain.extent.origin.x,
+            y: -gain.extent.origin.y))
+        // 水印画进 SDR 基底（像素尺寸不变），gain map 不动
+        if let adj, !adj.originalMode, adj.markStyle != .off {
+            guard let marked = imageWithMarks(base, adj: adj) else {
+                return nil
+            }
+            base = marked
+        }
+        // gain map 的原始 properties 含 headroom/增益元数据，
+        // Apple 明确：带原始 properties 保存时编码器才沿用
+        // 原 headroom；裁切/补偿等变换后显式回填，防元数据
+        // 在变换链中丢失导致 headroom 被重置而减弱。
+        gain = gain.settingStringProperties(gainMap.properties)
+        let options: [CIImageRepresentationOption: Any] = [
+            CIImageRepresentationOption(
+                rawValue: kCGImageDestinationLossyCompressionQuality
+                    as String): quality,
+            // hdrGainMapImage 自 iOS 14.1 可用（部署目标 17，
+            // 无需版本门控；旧版误门控 iOS 18）
+            .hdrGainMapImage: gain]
         let data = try? context.heifRepresentation(
-            of: image.cropped(to: extent), format: .RGBA8,
+            of: base, format: .RGBA8,
             colorSpace: Self.sRGBSpace, options: options)
-        return (data?.isEmpty == false) ? data : nil
+        guard let data, !data.isEmpty else { return nil }
+        _ = processInput(matching: image, clear: true)
+        NSLog("[LumenFilm] renderHEIF base=%dx%d gain=%dx%d "
+              + "compensated=%@ bytes=%d",
+              Int(extent.width), Int(extent.height),
+              Int(gain.extent.width), Int(gain.extent.height),
+              compensated ? "yes" : "no", data.count)
+        return data
+    }
+
+    /// 逐像素亮度比补偿 gain map：g' = min(1, r×g)，
+    /// r = clamp(原基底亮度/胶片基底亮度, 1, 1.5)。
+    /// 只放大不缩小（胶片提亮高光时保持原 gain，不减弱）；
+    /// 用户曝光 EV 是主动调整，先从比值里扣除，补偿只针对
+    /// 胶片影调本身的压暗，不与用户曝光对着干。
+    /// 亮度在 gain map 分辨率上算并模糊，颗粒/质感噪声不
+    /// 进比值；gamma 2 近似线性化（工作空间 sRGB 编码值
+    /// 直接相比会低估线性压暗比例约一半）。
+    private func compensatedGainMap(_ gainMap: CIImage,
+                                    processed: CIImage,
+                                    originalBase: CIImage,
+                                    adj: FilmAdjustments) -> CIImage {
+        let gainExtent = gainMap.extent
+        func luminance(_ image: CIImage) -> CIImage {
+            var lum = image.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
+                "inputGVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
+                "inputBVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)])
+            lum = lum.applyingFilter("CIGammaAdjust", parameters: [
+                "inputPower": 2.0])
+            // +epsilon 防暗部除零/NaN 污染 gain map 黑位
+            lum = lum.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: 1, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: 1, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 1, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+                "inputBiasVector": CIVector(x: 0.02, y: 0.02, z: 0.02, w: 0)])
+            let e = lum.extent
+            guard e.width > 0, e.height > 0 else { return lum }
+            lum = lum.transformed(by: CGAffineTransform(
+                scaleX: gainExtent.width / e.width,
+                y: gainExtent.height / e.height))
+            lum = lum.transformed(by: CGAffineTransform(
+                translationX: gainExtent.minX - lum.extent.minX,
+                y: gainExtent.minY - lum.extent.minY))
+            let radius = max(1.5, gainExtent.width * 0.004)
+            return lum.clampedToExtent()
+                .applyingFilter("CIGaussianBlur", parameters: [
+                    kCIInputRadiusKey: radius])
+                .cropped(to: gainExtent)
+        }
+        // CIDivideBlendMode = background / input
+        var ratio = luminance(processed).applyingFilter(
+            "CIDivideBlendMode", parameters: [
+                kCIInputBackgroundImageKey: luminance(originalBase)])
+            .cropped(to: gainExtent)
+        let evScale = min(max(pow(2.0, adj.exposure), 0.25), 4.0)
+        if abs(evScale - 1) > 0.01 {
+            ratio = ratio.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: evScale, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: evScale, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: evScale, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)])
+        }
+        ratio = ratio.applyingFilter("CIColorClamp", parameters: [
+            "inputMinComponents": CIVector(x: 1, y: 1, z: 1, w: 1),
+            "inputMaxComponents": CIVector(x: 1.5, y: 1.5, z: 1.5, w: 1)])
+            .cropped(to: gainExtent)
+        let boosted = ratio.applyingFilter("CIMultiplyBlendMode",
+            parameters: [kCIInputBackgroundImageKey: gainMap])
+            .cropped(to: gainExtent)
+            .applyingFilter("CIColorClamp", parameters: [
+                "inputMinComponents": CIVector(x: 0, y: 0, z: 0, w: 1),
+                "inputMaxComponents": CIVector(x: 1, y: 1, z: 1, w: 1)])
+            .cropped(to: gainExtent)
+        return boosted.settingStringProperties(gainMap.properties)
+    }
+
+    /// 把水印/时间戳画进基底图并转回 CIImage（extent 原点
+    /// 归零、像素尺寸不变）；失败返回 nil 让调用方回退。
+    private func imageWithMarks(_ image: CIImage,
+                                adj: FilmAdjustments) -> CIImage? {
+        let extent = image.extent
+        guard let cg = context.createCGImage(image, from: extent)
+        else { return nil }
+        let marked = Self.drawMarks(on: UIImage(cgImage: cg), adj: adj)
+        guard let markedCG = marked.cgImage,
+              markedCG.width == cg.width,
+              markedCG.height == cg.height else { return nil }
+        return CIImage(cgImage: markedCG)
     }
 
     /// 渲染为 JPEG Data（旧签名兼容：日期右下、水印左下，位置与旧版
@@ -863,5 +1182,15 @@ struct CubeLUT {
             rgba.append(values[i]); rgba.append(values[i + 1]); rgba.append(values[i + 2]); rgba.append(1)
         }
         return CubeLUT(dimension: size, data: Data(bytes: rgba, count: rgba.count * 4))
+    }
+}
+
+extension CIImage {
+    /// settingProperties 的 [String: Any] 便捷版：gain map
+    /// 原始 properties（headroom 元数据）回填用，显式转换
+    /// 键类型避免字典类型转换歧义。
+    func settingStringProperties(_ properties: [String: Any]) -> CIImage {
+        settingProperties(Dictionary(uniqueKeysWithValues:
+            properties.map { (AnyHashable($0.key), $0.value) }))
     }
 }

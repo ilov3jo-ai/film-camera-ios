@@ -14,6 +14,35 @@ extension Color {
     static let sunset = Color(red: 255 / 255, green: 140 / 255, blue: 60 / 255)
 }
 
+// MARK: - 统一点选过渡动画（选中态/菜单/预设共用一套手感）
+//
+// 所有点选类状态变化（预设、风格、相机、分段选项、页签、顶栏菜单）
+// 统一走 tapSelect 弹簧：选中底色/描边/文字颜色平滑过渡，不再生硬
+// 跳变；按下时按钮轻微缩放回弹（TapPressButtonStyle）。只作用点选，
+// 不碰滑杆拖动（GuardedSlider 自有液态阻尼）与下滑/横滑手势。
+extension Animation {
+    /// 点选选中态过渡：短弹簧，落定干脆不拖泥带水
+    static var tapSelect: Animation {
+        .spring(response: 0.32, dampingFraction: 0.86)
+    }
+    /// 面板/菜单呼出收起（与玻璃形变同一节奏）
+    static var panelSpring: Animation {
+        .spring(response: 0.45, dampingFraction: 0.82)
+    }
+}
+
+/// 全 App 点选按压反馈：按下轻缩 + 微淡，松手弹簧弹回。
+/// 挂在根视图 buttonStyle 上统一生效，不改变各按钮自身布局/热区，
+/// 也不拦截长按收藏、横滑、下滑等手势（ButtonStyle 只管按压视觉）。
+struct TapPressButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .opacity(configuration.isPressed ? 0.82 : 1)
+            .animation(.tapSelect, value: configuration.isPressed)
+    }
+}
+
 /// 锐化开关（带文字状态，Fu 要求一眼看明白）：
 /// 开 = 橙色「锐化开」；关 = 灰色斜杠「无锐化」。
 struct SharpeningToggle: View {
@@ -37,6 +66,7 @@ struct SharpeningToggle: View {
             .foregroundStyle(isOn ? Color.sunset : Color.gray)
         }
         .tint(Color.sunset)
+        .animation(.tapSelect, value: isOn)
         .accessibilityLabel(isOn ? "锐化开，原生" : "无锐化，油润自然")
     }
 }
@@ -166,11 +196,14 @@ func defaultDateStampText() -> String {
 /// 取景/编辑预览叠层与导出绘制都读同一 adj，所见即所得。
 struct MarkControlsView: View {
     @Binding var adj: FilmAdjustments
+    @Environment(\.colorScheme) private var colorScheme
+    /// 设置页浅色模式下文字转深色（深色模式保持原白字）
+    private var primaryText: Color { colorScheme == .dark ? .white : .black }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text("水印 / 日期").font(.subheadline.bold()).foregroundStyle(.white)
+                Text("水印 / 日期").font(.subheadline.bold()).foregroundStyle(primaryText)
                     .lineLimit(1).minimumScaleFactor(0.8)
                 Spacer(minLength: 4)
                 HStack(spacing: 6) {
@@ -183,7 +216,7 @@ struct MarkControlsView: View {
             }
             if adj.markStyle != .off {
                 HStack(spacing: 8) {
-                    Text("位置").font(.footnote).foregroundStyle(.white.opacity(0.75))
+                    Text("位置").font(.footnote).foregroundStyle(primaryText.opacity(0.75))
                         .frame(width: 36, alignment: .leading)
                     HStack(spacing: 6) {
                         ForEach([MarkPosition.bottomRight, .bottomLeft,
@@ -200,11 +233,11 @@ struct MarkControlsView: View {
             }
             if adj.markStyle.uiShowsDate {
                 HStack(spacing: 8) {
-                    Text("文字").font(.footnote).foregroundStyle(.white.opacity(0.75))
+                    Text("文字").font(.footnote).foregroundStyle(primaryText.opacity(0.75))
                         .frame(width: 36, alignment: .leading)
                     TextField(defaultDateStampText(), text: $adj.customDateText)
                         .font(.footnote.monospacedDigit())
-                        .foregroundStyle(.white)
+                        .foregroundStyle(primaryText)
                         .tint(Color.sunset)
                         .submitLabel(.done)
                         .autocorrectionDisabled()
@@ -216,33 +249,35 @@ struct MarkControlsView: View {
                             Haptics.impact(.light)
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.white.opacity(0.55))
+                                .foregroundStyle(primaryText.opacity(0.55))
                         }
                         .accessibilityLabel("恢复默认日期")
                     }
                 }
                 Text("留空用当天日期；预览与成片同位置同文字")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.45))
+                    .font(.caption2).foregroundStyle(primaryText.opacity(0.45))
             }
         }
-        .animation(.spring(response: 0.4, dampingFraction: 0.86), value: adj.markStyle)
+        .animation(.tapSelect, value: adj.markStyle)
+        .animation(.tapSelect, value: adj.markPosition)
     }
 
     private func markSegment(_ title: String, selected: Bool,
                              action: @escaping () -> Void) -> some View {
         Button {
             Haptics.impact(.light)
-            action()
+            withAnimation(.tapSelect) { action() }
         } label: {
             Text(title)
                 .font(.footnote.bold())
-                .foregroundStyle(selected ? .black : .white.opacity(0.85))
+                .foregroundStyle(selected ? .black : primaryText.opacity(0.85))
                 .lineLimit(1).minimumScaleFactor(0.8)
                 .padding(.horizontal, 11).padding(.vertical, 7)
-                .background(selected ? Color.sunset : Color.white.opacity(0.10),
+                .background(selected ? Color.sunset : primaryText.opacity(0.10),
                             in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
+        .animation(.tapSelect, value: selected)
         .accessibilityLabel(title)
         .accessibilityValue(selected ? "已选" : "")
     }
@@ -479,7 +514,7 @@ struct TextureControlsView: View {
         HStack(spacing: 8) {
             ForEach(TextureStyle.allCases) { style in
                 Button {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                    withAnimation(.tapSelect) {
                         // 颗粒档即颗粒开关：选颗粒开颗粒（滑杆调强度），
                         // 从颗粒切走关颗粒，不再有独立颗粒按钮
                         if style == .grain {
@@ -508,9 +543,12 @@ struct TextureControlsView: View {
                                 in: Capsule())
                     .contentShape(Capsule())
                 }
+                .animation(.tapSelect, value: adj.texture)
                 .accessibilityLabel(style.label)
+                .accessibilityValue(adj.texture == style ? "已选" : "")
             }
         }
+        .animation(.tapSelect, value: adj.texture)
     }
 
     /// 强度滑杆：柔肤/光晕 0...65% 封顶（UI 显示 0...100），
@@ -762,6 +800,10 @@ struct StyleThumbnailStrip: View {
     var onCustomize: (() -> Void)? = nil
     /// 拍摄页预缓存模式：直接取 StyleThumbnailCache，不现算（编辑页关）
     var precache: Bool = false
+    /// 编辑页紧凑模式：标题/缩略图/圆点整体收缩，面板不压图片
+    var compact: Bool = false
+    /// 大标题写模拟机型名（编辑页：方框下已有风格类型名，不重复）
+    var bigTitleUsesCameraName: Bool = false
 
     @State private var thumbnails: [String: UIImage] = [:]
     /// 收藏状态源（与相机条/三级菜单共用同一实例，改动即时全界面刷新）
@@ -797,24 +839,35 @@ struct StyleThumbnailStrip: View {
             : "\(refreshToken)-\(Int(adj.paletteTone))-\(Int(adj.paletteColor))-\(Int(adj.paletteIntensity))"
     }
 
+    /// 大标题：编辑页写模拟机型名（类型名在方框下已有）；
+    /// 拍摄页写风格名（相机名已在相机条出现，不重复）
+    private var bigTitle: String {
+        bigTitleUsesCameraName ? stock.cameraName : stock.name
+    }
+
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: compact ? 6 : 10) {
             // 名称在上方（原生式），固定高度防跳动/重合
             VStack(spacing: 2) {
-                // 只留风格名：相机名已在相机条/大标题出现，下方不重复
-                Text(stock.name)
-                    .font(.headline).foregroundStyle(.white)
+                Text(bigTitle)
+                    .font(compact ? .subheadline.bold() : .headline)
+                    .foregroundStyle(.white)
                     .lineLimit(1).minimumScaleFactor(0.85)
+                    .id(bigTitle)
+                    .transition(.opacity)
                 Text(stock.noteWithoutCameraPrefix.isEmpty
                      ? " " : stock.noteWithoutCameraPrefix)
                     .font(.caption2).foregroundStyle(.white.opacity(0.55))
                     .lineLimit(1).minimumScaleFactor(0.8)
+                    .id(stock.id)
+                    .transition(.opacity)
             }
-            .frame(height: 38)
+            .frame(height: compact ? 32 : 38)
+            .animation(.tapSelect, value: stock.id)
 
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 12) {
+                    LazyHStack(spacing: compact ? 9 : 12) {
                         ForEach(orderedStocks) { item in
                             thumbnail(for: item, proxy: proxy)
                                 .id(item.id)
@@ -827,9 +880,9 @@ struct StyleThumbnailStrip: View {
                     proxy.scrollTo(stock.id, anchor: .center)
                 }
             }
-            .frame(height: 92)
+            .frame(height: compact ? 76 : 92)
 
-            // 底部圆点指示
+            // 底部圆点指示（选中点平滑放大/变亮）
             HStack(spacing: 6) {
                 ForEach(orderedStocks) { item in
                     Circle()
@@ -838,7 +891,8 @@ struct StyleThumbnailStrip: View {
                                height: stock.id == item.id ? 7 : 5)
                 }
             }
-            .frame(height: 8)
+            .frame(height: compact ? 7 : 8)
+            .animation(.tapSelect, value: stock.id)
 
             if let onCustomize {
                 Button {
@@ -846,8 +900,10 @@ struct StyleThumbnailStrip: View {
                     onCustomize()
                 } label: {
                     Text("自定义")
-                        .font(.subheadline.bold()).foregroundStyle(.white)
-                        .padding(.horizontal, 22).padding(.vertical, 8)
+                        .font(compact ? .footnote.bold() : .subheadline.bold())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, compact ? 18 : 22)
+                        .padding(.vertical, compact ? 6 : 8)
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
             }
@@ -862,13 +918,13 @@ struct StyleThumbnailStrip: View {
             Button {
                 // 点选即生效：直接写 stock，取景预览下一帧就换影调；
                 // 不再用滚动位置反推选中，避免滑动吸附把选择顶回去（看似没作用）
-                stock = item
+                withAnimation(.tapSelect) { stock = item }
                 Haptics.impact(.light)
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                withAnimation(.tapSelect) {
                     proxy.scrollTo(item.id, anchor: .center)
                 }
             } label: {
-                VStack(spacing: 5) {
+                VStack(spacing: compact ? 4 : 5) {
                     ZStack(alignment: .topTrailing) {
                         Group {
                             if let image = thumbnails[item.id] {
@@ -882,26 +938,32 @@ struct StyleThumbnailStrip: View {
                                     startPoint: .topLeading, endPoint: .bottomTrailing)
                             }
                         }
-                        .frame(width: 60, height: 60)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .frame(width: compact ? 50 : 60,
+                               height: compact ? 50 : 60)
+                        .clipShape(RoundedRectangle(cornerRadius: compact ? 12 : 14,
+                                                    style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            RoundedRectangle(cornerRadius: compact ? 12 : 14,
+                                             style: .continuous)
                                 .strokeBorder(selected ? Color.white : .white.opacity(0.25),
                                               lineWidth: selected ? 2.5 : 1))
                         if selected {
                             Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 17, weight: .bold))
+                                .font(.system(size: compact ? 15 : 17, weight: .bold))
                                 .foregroundStyle(.black, Color.white)
                                 .offset(x: 5, y: -5)
+                                .transition(.scale(scale: 0.5).combined(with: .opacity))
                         }
                     }
                     Text(item.name)
                         .font(.caption2.weight(selected ? .bold : .regular))
                         .foregroundStyle(selected ? Color.white : .white.opacity(0.65))
                         .lineLimit(1).minimumScaleFactor(0.75)
-                        .frame(width: 68, height: 14)
+                        .frame(width: compact ? 58 : 68, height: 14)
                 }
                 .opacity(selected ? 1 : 0.8)
+                .scaleEffect(selected ? 1 : 0.97)
+                .animation(.tapSelect, value: selected)
             }
             .accessibilityLabel(item.name)
             .accessibilityValue(selected ? "已选" : "")
@@ -919,6 +981,7 @@ struct StyleThumbnailStrip: View {
                     .background(.black.opacity(0.45), in: Circle())
                     .offset(x: -5, y: -5)
                     .allowsHitTesting(false)
+                    .transition(.scale(scale: 0.4).combined(with: .opacity))
                     .accessibilityLabel("已收藏 \(item.name)，长按取消")
             }
         }
@@ -959,11 +1022,14 @@ struct StyleThumbnailStrip: View {
     }
 }
 
-// MARK: - 样片对比（整页上原始 / 下当前滤镜）
+// MARK: - 样片对比（整页上原始 / 下效果，三预设对应全）
 
 /// 六点面板「样片」整页：固定样片图（SampleA，Fu 指定图）上半页
-/// 原始图、下半页当前滤镜渲染图，上下对比；图片按比例完整显示，
-/// 放不满时在各自半页内居中。横滑切相机跟随当前滤镜。
+/// 原始图、下半页效果图，上下等高、图片完整显示居中、留空均衡。
+/// 三预设对应全：原生 = 原始图对原生效果（原片 + 锐化）；
+/// 油润 = 原始图对无锐化油润（原片不加锐化）；胶片 = 原始图对
+/// 当前相机当前风格，相机条 + 风格条补全，全部风格可达。页内可切三预设预览对应效果，不改变当前拍摄预设；
+/// 胶片页选相机/风格回写拍摄页（与此前一致）。
 struct CameraSampleSheet: View {
     @Binding var stock: FilmStock
     var adj: FilmAdjustments
@@ -971,10 +1037,60 @@ struct CameraSampleSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var filteredImage: UIImage?
     @State private var isRendering = true
+    /// 页内预览的预设（打开时 = 当前拍摄预设，页内切换只预览）
+    @State private var sampleMode: SampleMode
 
-    /// 切相机/风格/强度变化/LUT 后到时重新渲染下半页
+    enum SampleMode: String, CaseIterable, Identifiable {
+        case native = "原生", oily = "油润", film = "胶片"
+        var id: String { rawValue }
+        var icon: String {
+            switch self {
+            case .native: return "sun.max.fill"
+            case .oily: return "drop.fill"
+            case .film: return "film"
+            }
+        }
+    }
+
+    init(stock: Binding<FilmStock>, adj: FilmAdjustments,
+         cubeCache: [String: CubeLUT]) {
+        _stock = stock
+        self.adj = adj
+        self.cubeCache = cubeCache
+        // 打开即对应当前预设：原片+锐化=原生，原片无锐化=油润，
+        // 非原片=胶片（当前相机当前风格）
+        _sampleMode = State(initialValue: adj.originalMode
+            ? (adj.sharpeningEnabled ? .native : .oily) : .film)
+    }
+
+    /// 切预设/相机/风格/强度/锐化/LUT 后重新渲染下半页
     private var renderKey: String {
-        "\(stock.id)|\(cubeCache.count)|fixed|\(Int(adj.strength * 100))"
+        "\(sampleMode.rawValue)|\(stock.id)|\(cubeCache.count)|fixed"
+            + "|\(Int(adj.strength * 100))|\(adj.sharpeningEnabled)"
+    }
+
+    private var headerTitle: String {
+        switch sampleMode {
+        case .native: return "原生样片"
+        case .oily: return "油润样片"
+        case .film: return "\(stock.cameraName) 样片"
+        }
+    }
+
+    private var headerSubtitle: String {
+        switch sampleMode {
+        case .native: return "上原始 · 下原生效果（原片 + 锐化，HDR 直出）"
+        case .oily: return "上原始 · 下油润效果（无锐化，油润自然）"
+        case .film: return "上原始 · 下\(stock.cameraName) · \(stock.name)，强度跟随当前模拟强度"
+        }
+    }
+
+    private var effectTitle: String {
+        switch sampleMode {
+        case .native: return "原生效果"
+        case .oily: return "油润效果（无锐化）"
+        case .film: return "\(stock.cameraName) · \(stock.name)"
+        }
     }
 
     var body: some View {
@@ -982,21 +1098,27 @@ struct CameraSampleSheet: View {
             Color.black.ignoresSafeArea()
             VStack(spacing: 10) {
                 header
-                cameraStrip
-                // 整页上下对比：上原始、下当前滤镜，各占一半，
-                // 图片完整显示，放不满时居中
+                presetStrip
+                if sampleMode == .film {
+                    cameraStrip
+                    styleStrip
+                }
+                // 整页上下对比：上原始、下效果，各占一半等高，
+                // 图片完整显示居中，上下留空均衡
                 VStack(spacing: 10) {
                     samplePane(title: "原始",
                                image: UIImage(named: "SampleA"))
-                    samplePane(title: "\(stock.cameraName) · \(stock.name)",
+                    samplePane(title: effectTitle,
                                image: filteredImage)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal, 16)
-                .padding(.bottom, 12)
             }
-            .padding(.top, 18)
+            .padding(.top, 14)
+            .padding(.bottom, 14)
+            .animation(.tapSelect, value: sampleMode)
         }
+        .appAppearance()
         .task(id: renderKey) { await renderSamples() }
     }
 
@@ -1006,6 +1128,9 @@ struct CameraSampleSheet: View {
             Text(title)
                 .font(.subheadline.bold()).foregroundStyle(.white)
                 .lineLimit(1).minimumScaleFactor(0.8)
+                .frame(height: 20, alignment: .leading)
+                .id(title)
+                .transition(.opacity)
             ZStack {
                 Color.white.opacity(0.06)
                 if let image {
@@ -1014,6 +1139,7 @@ struct CameraSampleSheet: View {
                         .scaledToFit()
                         .frame(maxWidth: .infinity, maxHeight: .infinity,
                                alignment: .center)
+                        .transition(.opacity)
                 } else if isRendering {
                     ProgressView().tint(.white)
                 } else {
@@ -1025,20 +1151,25 @@ struct CameraSampleSheet: View {
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(.tapSelect, value: title)
         .accessibilityLabel("样片 \(title)")
     }
 
-    /// 大标题保留相机名，下方样片标签只写风格名
     private var header: some View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("\(stock.cameraName) 样片")
+                Text(headerTitle)
                     .font(.title2.bold()).foregroundStyle(.white)
                     .lineLimit(1).minimumScaleFactor(0.8)
-                Text("上原始 · 下当前滤镜，强度跟随当前模拟强度")
+                    .id(headerTitle)
+                    .transition(.opacity)
+                Text(headerSubtitle)
                     .font(.caption).foregroundStyle(.white.opacity(0.6))
                     .lineLimit(1).minimumScaleFactor(0.8)
+                    .id(headerSubtitle)
+                    .transition(.opacity)
             }
+            .animation(.tapSelect, value: headerTitle)
             Spacer(minLength: 8)
             Button { dismiss() } label: {
                 Image(systemName: "xmark")
@@ -1052,49 +1183,163 @@ struct CameraSampleSheet: View {
         .padding(.horizontal, 16)
     }
 
-    /// 相机横滑条：切相机样片跟随（与六点面板相机条同一阵容）
-    private var cameraStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(FilmStock.cameras) { cameraItem in
-                    let selected = stock.cameraID == cameraItem.id
-                    Button {
-                        if let first = FilmStock.stocks(
-                            forCamera: cameraItem.id).first {
-                            stock = first
-                        }
-                        Haptics.impact(.light)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "camera.fill")
-                                .font(.system(size: 13, weight: .medium))
-                            Text(cameraItem.name)
-                                .font(.subheadline.bold())
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(selected ? .black : .white)
-                        .padding(.horizontal, 14).padding(.vertical, 9)
-                        .background(selected ? Color.white
-                                        : Color.white.opacity(0.10),
-                                    in: Capsule())
-                        .contentShape(Capsule())
+    /// 三预设切换（页内预览对应效果，不改变当前拍摄预设）
+    private var presetStrip: some View {
+        HStack(spacing: 8) {
+            ForEach(SampleMode.allCases) { mode in
+                let selected = sampleMode == mode
+                Button {
+                    withAnimation(.tapSelect) { sampleMode = mode }
+                    Haptics.impact(.light)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: mode.icon)
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(mode.rawValue).font(.subheadline.bold())
                     }
-                    .accessibilityLabel(cameraItem.name)
-                    .accessibilityValue(selected ? "当前" : "")
+                    .foregroundStyle(selected ? .black : .white)
+                    .frame(maxWidth: .infinity).padding(.vertical, 9)
+                    .background(selected ? Color.white
+                                    : Color.white.opacity(0.10),
+                                in: Capsule())
+                    .overlay(Capsule().strokeBorder(
+                        selected ? Color.white : .white.opacity(0.2),
+                        lineWidth: 1))
+                    .contentShape(Capsule())
                 }
+                .animation(.tapSelect, value: selected)
+                .accessibilityLabel("样片预设 \(mode.rawValue)")
+                .accessibilityValue(selected ? "当前" : "")
             }
-            .padding(.horizontal, 16).padding(.vertical, 2)
         }
+        .padding(.horizontal, 16)
     }
 
-    /// 当前滤镜渲染：关原片/颗粒/暗角/漏光/水印，曝光对比饱和
-    /// 归零，只留当前模拟强度，风格之间公平对比
+    /// 相机横滑条：切相机样片跟随（与六点面板相机条同一阵容）
+    private var cameraStrip: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(FilmStock.cameras) { cameraItem in
+                        let selected = stock.cameraID == cameraItem.id
+                        Button {
+                            withAnimation(.tapSelect) {
+                                if let first = FilmStock.stocks(
+                                    forCamera: cameraItem.id).first {
+                                    stock = first
+                                }
+                            }
+                            Haptics.impact(.light)
+                            withAnimation(.tapSelect) {
+                                proxy.scrollTo(cameraItem.id, anchor: .center)
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "camera.fill")
+                                    .font(.system(size: 13, weight: .medium))
+                                Text(cameraItem.name)
+                                    .font(.subheadline.bold())
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(selected ? .black : .white)
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .background(selected ? Color.white
+                                            : Color.white.opacity(0.10),
+                                        in: Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .id(cameraItem.id)
+                        .animation(.tapSelect, value: selected)
+                        .accessibilityLabel(cameraItem.name)
+                        .accessibilityValue(selected ? "当前" : "")
+                    }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 2)
+            }
+            .onAppear { proxy.scrollTo(stock.cameraID, anchor: .center) }
+        }
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+
+    /// 风格横滑条：当前相机全部风格可达（阵容跟随 FilmStock，
+    /// 不硬编码），点选即渲染对应风格并回写拍摄页
+    private var styleStrip: some View {
+        let styles = FilmStock.stocks(forCamera: stock.cameraID)
+        return ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if styles.isEmpty {
+                        // 导入 LUT：无内置风格条，显示当前导入名占位
+                        Text(stock.name)
+                            .font(.subheadline.bold()).foregroundStyle(.black)
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .background(Color.white, in: Capsule())
+                    }
+                    ForEach(styles) { item in
+                        let selected = stock.id == item.id
+                        Button {
+                            withAnimation(.tapSelect) { stock = item }
+                            Haptics.impact(.light)
+                            withAnimation(.tapSelect) {
+                                proxy.scrollTo(item.id, anchor: .center)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if selected {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .transition(.scale(scale: 0.4)
+                                            .combined(with: .opacity))
+                                }
+                                Text(item.name)
+                                    .font(.subheadline.bold())
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(selected ? .black : .white)
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .background(selected ? Color.sunset
+                                            : Color.white.opacity(0.10),
+                                        in: Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .id(item.id)
+                        .animation(.tapSelect, value: selected)
+                        .accessibilityLabel(item.name)
+                        .accessibilityValue(selected ? "当前" : "")
+                    }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 2)
+            }
+            .onAppear { proxy.scrollTo(stock.id, anchor: .center) }
+            .onChange(of: stock.cameraID) { _, _ in
+                withAnimation(.tapSelect) {
+                    proxy.scrollTo(stock.id, anchor: .center)
+                }
+            }
+        }
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+
+    /// 效果渲染：原生 = 原片 + 锐化；油润 = 原片无锐化；
+    /// 胶片 = 当前相机当前风格（锐化跟随当前开关，默认关）。
+    /// 颗粒/暗角/漏光/水印关，曝光对比饱和归零，公平对比。
     private func renderSamples() async {
         let stocks = [stock]
         let cache = cubeCache
         let base = FixedSample.primary
         var sampleAdj = adj
-        sampleAdj.originalMode = false
+        switch sampleMode {
+        case .native:
+            sampleAdj.originalMode = true
+            sampleAdj.sharpeningEnabled = true
+        case .oily:
+            sampleAdj.originalMode = true
+            sampleAdj.sharpeningEnabled = false
+        case .film:
+            sampleAdj.originalMode = false
+            // 锐化跟随当前开关（胶片默认关，用户手动开则样片同步）
+            sampleAdj.sharpeningEnabled = adj.sharpeningEnabled
+        }
         sampleAdj.grainEnabled = false
         sampleAdj.vignette = 0
         sampleAdj.lightLeak = 0
@@ -1114,7 +1359,9 @@ struct CameraSampleSheet: View {
                         adj: sampleAdj, cubeCache: cache)
         }.value
         guard !Task.isCancelled else { return }
-        if let image = rendered[stocks[0].id] { filteredImage = image }
+        if let image = rendered[stocks[0].id] {
+            withAnimation(.tapSelect) { filteredImage = image }
+        }
         isRendering = false
     }
 
@@ -1261,7 +1508,7 @@ struct PalettePadView: View {
                 valueLabel("颜色", adj.paletteColor)
                 valueLabel("调色板", adj.paletteIntensity)
                 Button {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                    withAnimation(.tapSelect) {
                         adj.paletteTone = 0
                         adj.paletteColor = 0
                         adj.paletteIntensity = 100
@@ -1287,7 +1534,7 @@ struct PalettePadView: View {
             // 底部 - 刻度 + 调强度（黄色刻度，原生式）
             HStack(spacing: 10) {
                 Button {
-                    adj.paletteIntensity = max(0, adj.paletteIntensity - 5)
+                    withAnimation(.tapSelect) { adj.paletteIntensity = max(0, adj.paletteIntensity - 5) }
                 } label: {
                     Image(systemName: "minus").font(.subheadline.bold())
                         .foregroundStyle(.white)
@@ -1313,7 +1560,7 @@ struct PalettePadView: View {
                 }
                 .frame(height: 20)
                 Button {
-                    adj.paletteIntensity = min(100, adj.paletteIntensity + 5)
+                    withAnimation(.tapSelect) { adj.paletteIntensity = min(100, adj.paletteIntensity + 5) }
                 } label: {
                     Image(systemName: "plus").font(.subheadline.bold())
                         .foregroundStyle(.white)
@@ -1415,7 +1662,8 @@ enum EditPanelTab: String, CaseIterable, Identifiable {
     }
 }
 
-/// 液态玻璃胶囊底栏，选中项上方黄色小三角 + 高亮（参考原生截图）
+/// 液态玻璃胶囊底栏，选中项上方黄色小三角 + 高亮（参考原生截图）。
+/// 编辑页整体收缩：图标/文字/内边距一并缩小，高度让给图片。
 struct NativeEditTabBar: View {
     @Binding var selection: EditPanelTab
 
@@ -1423,33 +1671,37 @@ struct NativeEditTabBar: View {
         HStack(spacing: 0) {
             ForEach(EditPanelTab.allCases) { tab in
                 Button {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
-                        selection = tab
-                    }
+                    withAnimation(.tapSelect) { selection = tab }
                     Haptics.impact(.light)
                 } label: {
-                    VStack(spacing: 2) {
+                    VStack(spacing: 0) {
                         Image(systemName: "arrowtriangle.down.fill")
-                            .font(.system(size: 7))
-                            .frame(height: 8)
+                            .font(.system(size: 6))
+                            .frame(height: 6)
                             .foregroundStyle(Color.sunset)
                             .opacity(selection == tab ? 1 : 0)
+                            .scaleEffect(selection == tab ? 1 : 0.5)
                         Image(systemName: tab.icon)
-                            .font(.system(size: 20, weight: .medium))
-                            .frame(height: 24)
+                            .font(.system(size: 17, weight: .medium))
+                            .frame(height: 19)
+                            .scaleEffect(selection == tab ? 1.08 : 1)
                         Text(tab.label).font(.caption2)
                             .lineLimit(1).minimumScaleFactor(0.8)
-                            .frame(height: 14)
+                            .frame(height: 12)
                     }
                     .foregroundStyle(selection == tab ? .white : .white.opacity(0.55))
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
                 }
+                .animation(.tapSelect, value: selection)
                 .accessibilityLabel(tab.label)
+                .accessibilityValue(selection == tab ? "当前" : "")
             }
         }
-        .padding(.horizontal, 14).padding(.vertical, 4)
+        .padding(.horizontal, 10).padding(.vertical, 2)
         .liquidGlass(cornerRadius: 999, interactive: true)
+        .animation(.tapSelect, value: selection)
     }
 }
 
@@ -1497,9 +1749,10 @@ enum TopMenu: Equatable {
     /// 卡片始终在顶栏下方，不压顶栏、不与底部控件重叠
     var alignment: Alignment {
         switch self {
-        case .stabilization, .flash, .torch: return .leading
+        // HDR 紧跟闪光灯后（顶栏靠左），选择卡同样靠左展开
+        case .stabilization, .flash, .torch, .hdr: return .leading
         case .live, .aspect: return .center
-        case .format, .hdr, .videoFormat: return .trailing
+        case .format, .videoFormat: return .trailing
         }
     }
     var cardWidth: CGFloat {
@@ -1578,7 +1831,7 @@ struct ContentView: View {
     @AppStorage("setSound") private var shutterSound = true
     @AppStorage("hasSeenGuide") private var hasSeenGuide = false
     @State private var showSettings = false
-    /// 样片对比浮层（六点面板原片开关旁「样片」按钮呼出）
+    /// 样片对比浮层（六点面板「样片」按钮呼出，三预设对应）
     @State private var showSampleSheet = false
     @State private var showGuide = false
     @State private var guidePage = 0
@@ -1624,12 +1877,14 @@ struct ContentView: View {
     }
 
     /// 面板呼出统一液态弹簧（玻璃形变/融合感）
-    private var glassSpring: Animation {
-        .spring(response: 0.45, dampingFraction: 0.82)
-    }
+    private var glassSpring: Animation { .panelSpring }
 
     var body: some View {
         observedView
+            // 全 App 点选按压反馈统一（选中态过渡见 Animation.tapSelect）
+            .buttonStyle(TapPressButtonStyle())
+            // 外观（跟随系统/浅色/深色）全 App 生效，设置页可改
+            .appAppearance()
     }
 
     /// 修饰符链拆分（避免编译器类型检查超时）：每段不超过约 6 个修饰符。
@@ -1726,8 +1981,8 @@ struct ContentView: View {
             EditView(capture: capture, cubeCache: cubeCache, stock: stock, adj: adj)
         }
         .sheet(isPresented: $showSampleSheet) {
-            // 传 stock 绑定：浮层内切相机样片跟随，选风格也回写拍摄页；
-            // 原片模式同样可看（渲染时强制关原片套模拟对比）
+            // 传 stock 绑定：浮层内切相机/风格样片跟随，选风格回写拍摄页；
+            // 打开即对应当前预设（原生/油润/胶片），页内可切预览
             CameraSampleSheet(stock: $stock, adj: adj, cubeCache: cubeCache)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
@@ -2043,7 +2298,7 @@ struct ContentView: View {
     private var guideOverlay: some View {
         let pages: [(String, String, String)] = [
             ("ƒ", "光圈与风格", "点 ƒ 调模拟光圈（仿原生景深）；取景上滑选模拟相机，横滑缩略图换风格"),
-            ("camera.aperture", "六点选相机和质感", "点右下六点选模拟相机/质感，上拉展开三级详情；原片开关一键关模拟直拍"),
+            ("camera.aperture", "六点选相机和质感", "点右下六点选原生/油润/胶片预设与模拟相机/质感，上拉展开三级详情"),
             ("doc.on.doc", "RAW 双存", "顶栏 HEIF 胶囊切普通/RAW 与 12/24/48MP；RAW 存模拟成片 + 原片两张"),
             ("gearshape", "设置", "顶栏齿轮里有网格、水平仪、直方图、斑马纹、镜像前置等，都会记住"),
         ]
@@ -2147,7 +2402,7 @@ struct ContentView: View {
             }
             let processed = FilmProcessor.shared.process(
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
-                seed: CGFloat.random(in: 0...100), depth: capture.depthImage, portraitMatte: capture.portraitMatteImage)
+                seed: CGFloat.random(in: 0...100), depth: capture.depthImage, portraitMatte: capture.portraitMatteImage, hairMatte: capture.hairMatteImage, glassesMatte: capture.glassesMatteImage)
             // gain map 按基底裁切比例同步裁切，保持与成片对齐
             var gainMap = capture.hdrGainMapImage
             if let gain = gainMap, base.extent != capture.orientedImage.extent,
@@ -2457,7 +2712,7 @@ struct ContentView: View {
             .fill(topMenu == menu ? Color.white.opacity(0.16) : Color.clear)
     }
 
-    // MARK: 顶栏（原生小图标一排：闪光 / Live / 画幅 / 格式像素 / HDR）
+    // MARK: 顶栏（原生小图标一排：闪光 / HDR / Live / 防抖 / 画幅 / 格式像素）
 
     private var topBar: some View {
         HStack(spacing: 0) {
@@ -2478,16 +2733,19 @@ struct ContentView: View {
                 videoFormatTopButton
             } else {
                 flashTopButton
+                // HDR 图标紧跟闪光灯后边（Fu 2026-12-27）
+                hdrTopButton
                 liveTopButton
                 // 防抖紧跟 Live 图标后边（Fu 2026-12-27）：Live 开
                 // 才显示，Live 关防抖关且隐藏，隐藏处不留空位、
                 // 后边按钮自动补位（HStack 条件视图不占宽）
                 if camera.livePhotoEnabled {
                     stabilizationTopButton
+                        .transition(.opacity.combined(
+                            with: .scale(scale: 0.7)))
                 }
                 aspectTopButton
                 formatTopButton
-                hdrTopButton
             }
 
             // 设置齿轮放最后
@@ -2496,8 +2754,13 @@ struct ContentView: View {
         .font(.system(size: 19, weight: .medium))
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 6).padding(.top, 6).padding(.bottom, 4)
-        // 防抖图标显隐时其余按钮平滑补位，不跳不留空
-        .animation(glassSpring, value: camera.livePhotoEnabled)
+        // 防抖图标显隐时其余按钮平滑补位，不跳不留空；
+        // 顶栏各图标状态/打开态统一点选过渡，不生硬跳变
+        .animation(.tapSelect, value: camera.livePhotoEnabled)
+        .animation(.tapSelect, value: topMenu)
+        .animation(.tapSelect, value: camera.hdrEnabled)
+        .animation(.tapSelect, value: camera.flashMode)
+        .animation(.tapSelect, value: captureMode)
     }
 
     /// 防抖按钮：点开二级菜单选 关闭/一级/二级/三级。
@@ -2823,9 +3086,15 @@ struct ContentView: View {
             }
         }
 
-        Text("\(stock.name) · 当前 \(camera.maxPhotoSizeText)"
+        // 脚注跟随实际预设/风格：选原生显示「原生」、油润显示「油润」，
+        // 胶片显示当前相机 · 风格，不再残留上次风格名（如浓郁直出）
+        Text("\(currentLookName) · 当前 \(camera.maxPhotoSizeText)"
              + (camera.lastCaptureInfo.isEmpty ? "" : " · \(camera.lastCaptureInfo)"))
             .font(.caption2).foregroundStyle(.white.opacity(0.55))
+            .lineLimit(1).minimumScaleFactor(0.8)
+            .id(currentLookName)
+            .transition(.opacity)
+            .animation(.tapSelect, value: currentLookName)
         }
         .padding(18)
         .frame(width: 292)
@@ -2844,7 +3113,7 @@ struct ContentView: View {
                                action: @escaping () -> Void) -> some View {
         Button {
             Haptics.impact(.light)
-            action()
+            withAnimation(.tapSelect) { action() }
         } label: {
             Text(title)
                 .font(.subheadline.bold())
@@ -2855,7 +3124,9 @@ struct ContentView: View {
                 .background(selected ? tint : Color.white.opacity(0.10),
                             in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .scaleEffect(selected ? 1 : 0.98)
         }
+        .animation(.tapSelect, value: selected)
         .accessibilityLabel(title)
         .accessibilityValue(selected ? "已选" : "")
     }
@@ -2947,7 +3218,9 @@ struct ContentView: View {
                 && camera.state == .running && !anyPanelOpen && !showAperturePanel {
                 HStack(spacing: 14) {
                     Button {
-                        camera.setFrontWide(!camera.frontWide)
+                        withAnimation(.tapSelect) {
+                            camera.setFrontWide(!camera.frontWide)
+                        }
                         Haptics.impact(.light)
                         showToast(camera.frontWide
                                   ? "扩大视野 · 广角全幅"
@@ -2995,14 +3268,7 @@ struct ContentView: View {
                                      y: (location.y - topInset) / max(previewHeight, 1)))
             // 点按对焦后短暂出现曝光滑杆（原生式），3.5 秒自动收起
             withAnimation(glassSpring) { showExposure = true }
-            exposureHideToken += 1
-            let token = exposureHideToken
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
-                if exposureHideToken == token {
-                    withAnimation(glassSpring) { showExposure = false }
-                    focusPoint = nil
-                }
-            }
+            scheduleExposureHide()
         }
         .gesture(MagnificationGesture()
             .onChanged { value in
@@ -3064,7 +3330,27 @@ struct ContentView: View {
         .animation(.easeOut(duration: 0.12), value: levelMonitor.rollDegrees)
     }
 
-    /// 曝光竖滑杆（玻璃胶囊，点按对焦后出现）
+    /// 曝光条 3.5 秒自动收起（点按对焦/双击恢复默认都重新计时）
+    private func scheduleExposureHide() {
+        exposureHideToken += 1
+        let token = exposureHideToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+            if exposureHideToken == token {
+                withAnimation(glassSpring) { showExposure = false }
+                focusPoint = nil
+            }
+        }
+    }
+
+    /// 双击曝光条恢复默认 0（Fu 2026-12-27）
+    private func resetExposureBias() {
+        withAnimation(.tapSelect) { camera.setExposureBias(0) }
+        Haptics.impact(.medium)
+        showToast("曝光已恢复默认 0")
+        scheduleExposureHide()
+    }
+
+    /// 曝光竖滑杆（玻璃胶囊，点按对焦后出现；双击恢复默认 0）
     private var exposureOverlay: some View {
         HStack {
             Spacer()
@@ -3082,7 +3368,13 @@ struct ContentView: View {
             }
             .padding(.vertical, 14).padding(.horizontal, 6)
             .liquidGlass(cornerRadius: 999, interactive: true)
+            .contentShape(Capsule())
+            // 双击整条恢复默认 0；与滑杆拖动共存（拖动不触发双击，
+            // 双击不抢拖动），不影响点按对焦/捏合/上滑手势
+            .gesture(TapGesture(count: 2).onEnded { resetExposureBias() })
             .padding(.trailing, 14)
+            .accessibilityElement(children: .contain)
+            .accessibilityHint("双击恢复默认曝光 0")
         }
     }
 
@@ -3103,7 +3395,7 @@ struct ContentView: View {
                 let selected = abs(camera.zoom - stop) < 0.26
                 Button {
                     Haptics.impact(.light)
-                    camera.setDisplayZoom(stop)
+                    withAnimation(.tapSelect) { camera.setDisplayZoom(stop) }
                 } label: {
                     Text(stop == 0.5 ? ".5" : stop == 1 ? "1×" : "\(Int(stop))")
                         .font(.system(size: 14, weight: .bold))
@@ -3112,8 +3404,11 @@ struct ContentView: View {
                         .background(selected ? Color.white.opacity(0.18) : Color.clear,
                                     in: Circle())
                         .contentShape(Circle())
+                        .scaleEffect(selected ? 1.08 : 1)
                 }
+                .animation(.tapSelect, value: selected)
                 .accessibilityLabel("变焦 \(stop) 倍")
+                .accessibilityValue(selected ? "当前" : "")
             }
         }
         .padding(.horizontal, 6).padding(.vertical, 4)
@@ -3151,7 +3446,9 @@ struct ContentView: View {
                     .italic()
                     .foregroundStyle(showAperturePanel || adj.aperture < 7.9
                                      ? Color.sunset : .white)
-                    .frame(width: 58, height: 58)
+                    // 斜体 ƒ 顶部右倾、墨迹超出排版框，显式居中并光学左移 1pt 对齐圆心
+                    .offset(x: -1)
+                    .frame(width: 58, height: 58, alignment: .center)
                     .liquidGlass(cornerRadius: 999, interactive: true)
             }
             .accessibilityLabel("光圈 \(String(format: "ƒ/%.1f", adj.aperture))")
@@ -3275,7 +3572,9 @@ struct ContentView: View {
                             .background(captureMode == mode
                                         ? Color.white.opacity(0.16) : Color.clear,
                                         in: Capsule())
+                            .scaleEffect(captureMode == mode ? 1.04 : 1)
                     }
+                    .animation(.tapSelect, value: captureMode)
                     .disabled(camera.isRecording && mode != .video)
                 }
             }
@@ -3448,7 +3747,7 @@ struct ContentView: View {
 
     @ViewBuilder private var filmDrawerContent: some View {
         if adj.originalMode {
-            Text("原片开启中：相机模拟不生效，关原片后恢复")
+            Text("\(currentLookName)预设中：相机模拟不生效，切胶片预设后恢复")
                 .font(.subheadline).foregroundStyle(Color.sunset)
                 .padding(.vertical, 24)
         } else if drawerShowsPalette {
@@ -3477,7 +3776,7 @@ struct ContentView: View {
         }
     }
 
-    // MARK: 六点面板（二级悬停：胶片/质感连体 + 原片单独开关；上拉三级详情）
+    // MARK: 六点面板（二级悬停：原生/油润/胶片预设 + 胶片/质感；上拉三级详情）
 
     private func closeControlPanel() {
         withAnimation(glassSpring) {
@@ -3514,8 +3813,8 @@ struct ContentView: View {
                     .opacity(controlExpanded ? 0.45 : 1)
 
                 if adj.originalMode {
-                    // 原片开启后只留最少项（锐化），防抖/HDR/Live/像素/画幅
-                    // 都在主界面顶部调整，菜单里不再重复出现多余选项
+                    // 原生/油润预设只留最少项（锐化），防抖/HDR/Live/
+                    // 像素/画幅都在主界面顶部调整，不重复堆选项
                     originalPanel
                 } else {
                     // 模拟相机栏在最上（胶片/质感、原图下方），先选相机再调参数
@@ -3544,6 +3843,9 @@ struct ContentView: View {
                         in: RoundedRectangle(cornerRadius: 34, style: .continuous))
             .liquidGlass(cornerRadius: 34)
             .glassMorphID("controlPanel", in: glassNamespace)
+            // 预设切换时面板内容平滑过渡（原生/油润 <-> 胶片）
+            .animation(.tapSelect, value: adj.originalMode)
+            .animation(.tapSelect, value: controlExpanded)
             .padding(.horizontal, 10).padding(.bottom, 8)
             .gesture(DragGesture(minimumDistance: 40).onEnded { value in
                 // 二级悬停时上拉进三级；三级内滚动优先，只在把手下拉收回
@@ -3564,6 +3866,15 @@ struct ContentView: View {
         if !adj.originalMode { return "胶片" }
         guard camera.hdrEnabled else { return nil }
         return adj.sharpeningEnabled ? "原生" : "油润"
+    }
+
+    /// 当前实际影调名（格式脚注/提示共用）：原生/油润按预设，
+    /// 胶片按当前相机 · 风格；HDR 关时原片仍按锐化分原生/油润
+    private var currentLookName: String {
+        if adj.originalMode {
+            return adj.sharpeningEnabled ? "原生" : "油润"
+        }
+        return "\(stock.cameraName) · \(stock.name)"
     }
 
     private var presetRow: some View {
@@ -3590,7 +3901,9 @@ struct ContentView: View {
             .overlay(Capsule().strokeBorder(
                 selected ? Color.white : .white.opacity(0.2), lineWidth: 1))
             .contentShape(Capsule())
+            .scaleEffect(selected ? 1.03 : 1)
         }
+        .animation(.tapSelect, value: selected)
         .accessibilityLabel("预设 \(title)")
         .accessibilityValue(selected ? "当前" : "")
     }
@@ -3598,7 +3911,7 @@ struct ContentView: View {
     /// 点按预设即生效：只写 adj/camera 现有状态，同步走现有 onChange
     /// （originalMode/sharpeningEnabled -> setOriginalMode，hdrEnabled -> 偏好回写）
     private func applyPreset(_ title: String) {
-        withAnimation(glassSpring) {
+        withAnimation(.tapSelect) {
             switch title {
             case "原生":
                 adj.sharpeningEnabled = true
@@ -3610,55 +3923,38 @@ struct ContentView: View {
                 adj.originalMode = true
                 camera.hdrEnabled = true
                 controlExpanded = false
-            default:   // 胶片：关原片，恢复上次模拟风格
+            default:   // 胶片：恢复上次模拟风格，锐化默认关（油润）
                 adj.originalMode = false
+                // 切到胶片强制默认关锐化；之后仍可在三级画质手动开，
+                // 下次再点胶片预设会再次回到默认关
+                adj.sharpeningEnabled = false
             }
         }
         Haptics.impact(.medium)
         showToast(title == "胶片"
-                  ? "胶片：\(stock.cameraName) · \(stock.name)"
-                  : "\(title)：原片直拍，HDR 开")
+                  ? "胶片：\(stock.cameraName) · \(stock.name)，无锐化"
+                  : title == "原生" ? "原生：锐化开，HDR 开"
+                  : "油润：无锐化，HDR 开")
     }
 
-    /// 页签行：胶片/质感连体胶囊（原布局不变）+ 原片单独开关 + 关闭。
-    /// 原片开时胶片/质感变灰加斜杠（与主界面 HDR 关闭同风格：灰+斜杠），
-    /// 一眼看出不生效；斜杠用落日色系外的灰白，不抢选中色。
+    /// 页签行：当前预设标题 + 样片 + 关闭。原生/油润/胶片三预设下
+    /// 都不出现原片开关/按钮（Fu 2026-12-27）：切换只走上方三预设，
+    /// 胶片里也不要原片开关。
     private var controlPanelHeader: some View {
         HStack(spacing: 8) {
-            Text(adj.originalMode ? "原片" : "胶片 · 质感")
+            Text(adj.originalMode
+                 ? (adj.sharpeningEnabled ? "原生" : "油润")
+                 : "胶片 · 质感")
                 .font(.headline).foregroundStyle(.white)
                 .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-
-            // 原片单独开关（不与胶片/质感连体）
-            HStack(spacing: 6) {
-                Text("原片").font(.subheadline.bold())
-                    .foregroundStyle(adj.originalMode ? Color.white : .white.opacity(0.85))
-                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                Toggle("", isOn: Binding(
-                    get: { adj.originalMode },
-                    set: { on in
-                        withAnimation(glassSpring) {
-                            adj.originalMode = on
-                            if on { controlExpanded = false }
-                        }
-                        Haptics.impact(.light)
-                        showToast(on ? "原片开：关模拟直拍，无锐化"
-                                     : "原片关：相机模拟生效")
-                    }))
-                    .labelsHidden()
-                    .tint(Color.sunset)
-                    .scaleEffect(0.82)
-                    .frame(width: 44)
-            }
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .fixedSize(horizontal: true, vertical: false)
-            .liquidGlass(cornerRadius: 999, interactive: true)
-            .accessibilityLabel("原片开关")
+                .id(currentLookName)
+                .transition(.opacity)
+                .animation(.tapSelect, value: currentLookName)
 
             Spacer(minLength: 0)
 
-            // 样片：当前相机全部风格同图对比（原片模式也可看），
-            // 打开前抓一帧取景作对比底图，抓不到用合成彩色测试图
+            // 样片：三预设对应全（原生/油润/胶片当前相机当前风格，
+            // 胶片全部风格可达），打开即对应当前预设
             Button {
                 Haptics.impact(.light)
                 showSampleSheet = true
@@ -3674,7 +3970,7 @@ struct ContentView: View {
                 .liquidGlass(cornerRadius: 999, interactive: true)
                 .contentShape(Capsule())
             }
-            .accessibilityLabel("样片对比，上原始下当前滤镜")
+            .accessibilityLabel("样片对比，上原始下效果")
 
             Button { closeControlPanel() } label: {
                 Image(systemName: "xmark")
@@ -3685,6 +3981,7 @@ struct ContentView: View {
             }
             .accessibilityLabel("关闭面板")
         }
+        .animation(.tapSelect, value: adj.originalMode)
     }
 
     /// 胶片与质感合并一页：风格/强度/质感/颗粒/导入 LUT
@@ -3721,7 +4018,9 @@ struct ContentView: View {
                 ForEach(importedLUTNames, id: \.self) { name in
                     HStack(spacing: 10) {
                         Button {
-                            stock = FilmStock.importedLUT(name: name)
+                            withAnimation(.tapSelect) {
+                                stock = FilmStock.importedLUT(name: name)
+                            }
                             Haptics.impact(.light)
                         } label: {
                             HStack(spacing: 8) {
@@ -3815,11 +4114,11 @@ struct ContentView: View {
         }
     }
 
-    /// 原片页（最少项）：只留锐化开关；关原片走页签行原片开关/胶片预设，
-    /// 恢复模拟路径不变。防抖/HDR/Live/像素/画幅在主界面顶部调整。
+    /// 原生/油润页（最少项）：只留锐化开关（开=原生，关=油润）；
+    /// 恢复模拟走上方胶片预设。防抖/HDR/Live/像素/画幅在顶部调整。
     private var originalPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("原片直拍：胶片与质感不生效。防抖 / HDR / Live / 像素 / 画幅在主界面顶部调整")
+            Text("\(currentLookName)直拍：胶片与质感不生效，切胶片预设恢复模拟。防抖 / HDR / Live / 像素 / 画幅在主界面顶部调整")
                 .font(.caption).foregroundStyle(.white.opacity(0.6))
                 .fixedSize(horizontal: false, vertical: true)
             SharpeningToggle(isOn: $adj.sharpeningEnabled)
@@ -3876,7 +4175,7 @@ struct ContentView: View {
                     FilmStock.stocks(forCamera: stock.cameraID))) { item in
                     let selected = stock.id == item.id
                     Button {
-                        stock = item
+                        withAnimation(.tapSelect) { stock = item }
                         Haptics.impact(.light)
                     } label: {
                         VStack(spacing: 8) {
@@ -3895,6 +4194,8 @@ struct ContentView: View {
                                     Image(systemName: "checkmark.circle.fill")
                                         .foregroundStyle(.black, Color.sunset)
                                         .offset(x: 6, y: 6)
+                                        .transition(.scale(scale: 0.5)
+                                            .combined(with: .opacity))
                                 }
                             }
                             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -3908,11 +4209,14 @@ struct ContentView: View {
                         }
                         .frame(maxWidth: .infinity)
                     }
+                    .animation(.tapSelect, value: selected)
                     .disabled(adj.originalMode)
                     .opacity(adj.originalMode ? 0.4 : 1)
                     .accessibilityLabel(item.name)
+                    .accessibilityValue(selected ? "已选" : "")
                 }
             }
+            .animation(.tapSelect, value: stock.id)
             strengthRow
                 .disabled(adj.originalMode)
                 .opacity(adj.originalMode ? 0.4 : 1)
@@ -3922,7 +4226,8 @@ struct ContentView: View {
     private var qualitySection: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("画质").font(.headline).foregroundStyle(.white)
-            // 清晰与锐化合并：只有一个锐化开关（默认关=无锐化油润）
+            // 清晰与锐化合并：只有一个锐化开关。胶片默认关（切胶片
+            // 预设强制回关），这里可手动开，下次切胶片再回默认关
             SharpeningToggle(isOn: $adj.sharpeningEnabled)
         }
         .disabled(adj.originalMode)
@@ -3961,8 +4266,11 @@ struct ContentView: View {
                                                       style: .continuous)
                                 .strokeBorder(selected ? Color.sunset
                                               : .white.opacity(0.2), lineWidth: 1))
+                            .scaleEffect(selected ? 1.03 : 1)
                     }
+                    .animation(.tapSelect, value: selected)
                     .accessibilityLabel("画幅 \(option.label)")
+                    .accessibilityValue(selected ? "已选" : "")
                 }
             }
             // 横屏前置选项只在前置摄像头时出现在画幅处，后置不出现
@@ -4021,9 +4329,11 @@ struct ContentView: View {
                     let selected = stock.cameraID == cameraItem.id
                     Button {
                         // 点相机优先落到该相机收藏的风格（置顶的意义所在）
-                        if let first = favorites.ordered(
-                            FilmStock.stocks(forCamera: cameraItem.id)).first {
-                            stock = first
+                        withAnimation(.tapSelect) {
+                            if let first = favorites.ordered(
+                                FilmStock.stocks(forCamera: cameraItem.id)).first {
+                                stock = first
+                            }
                         }
                         Haptics.impact(.light)
                     } label: {
@@ -4046,9 +4356,11 @@ struct ContentView: View {
                         .overlay(Capsule().strokeBorder(
                             selected ? Color.white : .white.opacity(0.2), lineWidth: 1))
                     }
+                    .animation(.tapSelect, value: selected)
                     .disabled(adj.originalMode)
                     .opacity(adj.originalMode ? 0.4 : 1)
                     .accessibilityLabel(cameraItem.name)
+                    .accessibilityValue(selected ? "当前" : "")
                 }
             }
             .padding(.vertical, 2)
@@ -4273,6 +4585,9 @@ struct SettingsView: View {
     @AppStorage("setSound") private var sound = true
     @AppStorage("setLocation") private var location = true
     @AppStorage("setHaptics") private var haptics = true
+    /// 外观：0 跟随系统 / 1 浅色 / 2 深色（App 根视图同 key 生效）
+    @AppStorage(AppAppearance.storageKey) private var appearanceRaw = 0
+    @Environment(\.colorScheme) private var colorScheme
     @State private var cacheMessage: String?
     @State private var showVersionNotes = false
     // 权限开关与系统授权状态同步（进设置页/从系统设置回来时刷新）
@@ -4307,15 +4622,24 @@ struct SettingsView: View {
                 set: { on in handleLocationToggle(on) })
     }
 
+    /// 浅色模式文字转深色，深色保持原白字（取景/编辑照片面仍深色）
+    private var primaryText: Color { colorScheme == .dark ? .white : .black }
+    private var pageGradient: [Color] {
+        colorScheme == .dark
+            ? [Color(red: 0.05, green: 0.05, blue: 0.09), .black]
+            : [Color(red: 0.97, green: 0.96, blue: 0.95),
+               Color(red: 0.92, green: 0.91, blue: 0.90)]
+    }
+
     private var versionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.3"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.1"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return "版本 \(version)（\(build)）"
     }
 
     var body: some View {
             ZStack {
-                LinearGradient(colors: [Color(red: 0.05, green: 0.05, blue: 0.09), .black],
+                LinearGradient(colors: pageGradient,
                                startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea()
                 Circle().fill(Color.sunset.opacity(0.13)).frame(width: 300, height: 300)
@@ -4324,7 +4648,8 @@ struct SettingsView: View {
 
                 VStack(spacing: 14) {
                     HStack {
-                        Text("设置").font(.title3.bold()).foregroundStyle(.white)
+                        Text("设置").font(.title3.bold())
+                            .foregroundStyle(primaryText)
                         Spacer()
                         Button { dismiss() } label: {
                             Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
@@ -4336,6 +4661,7 @@ struct SettingsView: View {
 
                     ScrollView {
                         VStack(spacing: 16) {
+                            appearanceSettingsCard
                             viewfinderSettingsCard
                             markSettingsCard
                             permissionSettingsCard
@@ -4349,7 +4675,10 @@ struct SettingsView: View {
                 }
             }
         .presentationDetents([.large])
-        .presentationBackground(.black)
+        .presentationBackground(colorScheme == .dark ? .black : .white)
+        .appAppearance()
+        .buttonStyle(TapPressButtonStyle())
+        .animation(.tapSelect, value: appearanceRaw)
         .sheet(isPresented: $showVersionNotes) {
             VersionNotesView()
         }
@@ -4437,12 +4766,50 @@ struct SettingsView: View {
         }
     }
 
+    /// 外观：跟随系统 / 浅色 / 深色，持久化并全 App 生效
+    /// （App 根 + 各 sheet/全屏页同走 appAppearance 修饰符）
+    private var appearanceSettingsCard: some View {
+        card("外观") {
+            HStack(spacing: 8) {
+                ForEach(AppAppearance.allCases) { mode in
+                    let selected = appearanceRaw == mode.rawValue
+                    Button {
+                        withAnimation(.tapSelect) {
+                            appearanceRaw = mode.rawValue
+                        }
+                        Haptics.impact(.light)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: mode.icon)
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(mode.label).font(.subheadline.bold())
+                                .lineLimit(1).minimumScaleFactor(0.8)
+                        }
+                        .foregroundStyle(selected ? .black : primaryText)
+                        .frame(maxWidth: .infinity).padding(.vertical, 10)
+                        .background(selected ? Color.sunset
+                                        : primaryText.opacity(0.08),
+                                    in: Capsule())
+                        .contentShape(Capsule())
+                        .scaleEffect(selected ? 1.03 : 1)
+                    }
+                    .animation(.tapSelect, value: selected)
+                    .accessibilityLabel("外观 \(mode.label)")
+                    .accessibilityValue(selected ? "当前" : "")
+                }
+            }
+            Text("跟随系统随 iPhone 外观自动切换；取景与照片编辑面保持深色，方便看图。")
+                .font(.caption2).foregroundStyle(primaryText.opacity(0.5))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     /// 水印/时间戳唯一入口（默认关闭）：样式/位置/自定义文字
     private var markSettingsCard: some View {
         card("水印 / 时间戳") {
             MarkControlsView(adj: $adj)
             Text("默认关闭。开启后拍摄预览与成片同位置显示。")
-                .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                .font(.caption2).foregroundStyle(primaryText.opacity(0.5))
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -4451,11 +4818,11 @@ struct SettingsView: View {
         card("权限") {
             toggleRow("相册权限", "photo.on.rectangle", photoBinding)
             Text(photoStatusText)
-                .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                .font(.caption2).foregroundStyle(primaryText.opacity(0.5))
                 .frame(maxWidth: .infinity, alignment: .leading)
             toggleRow("地理位置", "location.fill", locationBinding)
             Text(locationStatusText)
-                .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                .font(.caption2).foregroundStyle(primaryText.opacity(0.5))
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -4476,7 +4843,7 @@ struct SettingsView: View {
             // 地理位置在上方「权限」卡（与系统授权同步）
             toggleRow("保留设置", "pin.fill", $retain)
             Text("保留设置关：每次打开回到默认格式/像素/影调开关")
-                .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                .font(.caption2).foregroundStyle(primaryText.opacity(0.5))
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -4504,7 +4871,7 @@ struct SettingsView: View {
             }
             if let cacheMessage {
                 Text(cacheMessage)
-                    .font(.caption2).foregroundStyle(.white.opacity(0.55))
+                    .font(.caption2).foregroundStyle(primaryText.opacity(0.55))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -4514,23 +4881,23 @@ struct SettingsView: View {
         card("关于") {
             HStack {
                 Label("Lumen Film", systemImage: "camera.aperture")
-                    .foregroundStyle(.white)
+                    .foregroundStyle(primaryText)
                 Spacer()
                 Text(versionText)
-                    .font(.subheadline).foregroundStyle(.white.opacity(0.6))
+                    .font(.subheadline).foregroundStyle(primaryText.opacity(0.6))
             }
             HStack {
                 Label("作者", systemImage: "person.fill")
-                    .foregroundStyle(.white)
+                    .foregroundStyle(primaryText)
                 Spacer()
                 Text("Fu × Muse")
-                    .font(.subheadline).foregroundStyle(.white.opacity(0.6))
+                    .font(.subheadline).foregroundStyle(primaryText.opacity(0.6))
             }
             buttonRow("版本更新", "arrow.down.circle") {
                 showVersionNotes = true
             }
-            Text("Lumen Film 是一款胶片模拟相机：诺基亚 808、哈苏 X2D、iPhone 5s、理光 GR、富士经典四款、华为 P9 徕卡，自然不锐化、油润直出，支持 RAW 双存与导入 LUT。")
-                .font(.caption2).foregroundStyle(.white.opacity(0.5))
+            Text("Lumen Film 是一款胶片模拟相机：诺基亚 808、哈苏 X2D、iPhone 5s、理光 GR、富士经典、华为 P9 徕卡，自然不锐化、油润直出，支持 RAW 双存与导入 LUT。")
+                .font(.caption2).foregroundStyle(primaryText.opacity(0.5))
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -4538,7 +4905,7 @@ struct SettingsView: View {
     private func card<Content: View>(_ title: String,
                                      @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 13) {
-            Text(title).font(.subheadline.bold()).foregroundStyle(.white.opacity(0.85))
+            Text(title).font(.subheadline.bold()).foregroundStyle(primaryText.opacity(0.85))
             content()
         }
         .padding(18)
@@ -4549,7 +4916,7 @@ struct SettingsView: View {
     private func toggleRow(_ title: String, _ icon: String,
                            _ binding: Binding<Bool>) -> some View {
         Toggle(isOn: binding) {
-            Label(title, systemImage: icon).foregroundStyle(.white)
+            Label(title, systemImage: icon).foregroundStyle(primaryText)
         }
         .tint(Color.sunset)
     }
@@ -4561,10 +4928,10 @@ struct SettingsView: View {
             action()
         } label: {
             HStack {
-                Label(title, systemImage: icon).foregroundStyle(.white)
+                Label(title, systemImage: icon).foregroundStyle(primaryText)
                 Spacer()
                 Image(systemName: "chevron.right")
-                    .font(.caption.bold()).foregroundStyle(.white.opacity(0.45))
+                    .font(.caption.bold()).foregroundStyle(primaryText.opacity(0.45))
             }
             .contentShape(Rectangle())
         }
@@ -4574,142 +4941,94 @@ struct SettingsView: View {
 /// 版本更新：每版一个可折叠 DisclosureGroup，最新版默认展开（与 VERSION.md 一致）
 struct VersionNotesView: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var expanded103 = true
-    @State private var expanded102 = false
-    @State private var expanded101 = false
+    @Environment(\.colorScheme) private var colorScheme
+    private var primaryText: Color { colorScheme == .dark ? .white : .black }
+    @State private var expanded101 = true
     @State private var expanded100 = false
 
-    private let sections103: [(String, [String])] = [
-        ("界面", [
-            "调色盘等比例缩小为正方形居中，不再横向拉长",
-            "编辑页取消/保存下移避开刘海，按钮加大好点",
-            "一键预设「亮堂」改名「原生」（原生 / 油润 / 胶片）",
-            "顶部定时按钮取消，顶栏更宽松",
-            "前置取消 1×：双箭头扩/收视野 + 旋转取景框双钮，画幅 4:3 不带「横」字",
-            "编辑取消/保存再下移，图片下移一点，顺手好点",
-            "取景框顶部按钮都有二级菜单：防抖/闪光/Live/画幅/格式像素/HDR/常亮灯/视频格式点开选择，统一液态玻璃，一次只开一个不重叠",
-            "二级菜单单层简化，不再胶囊套胶囊；视频防抖收进视频格式菜单",
-            "相册大图左右滑动看图，空白处下拉返回拍摄",
-            "胶片选择不重复相机名；六点菜单图标横向一排",
-            "样片换指定图整页对比：上原始、下当前滤镜，放不满居中；原片横向、样片靠右，面板选中收橙改白",
-            "六点按钮六个点横向两行三列；照片 Live 关时防抖图标隐藏、Live 开才显示",
-        ]),
-        ("设置", [
-            "水印/时间戳只在设置里出现，默认关闭",
-            "颗粒调节只在质感「颗粒」按钮点亮时出现，只留一个调节",
-            "Live 生效修复：格式优先选支持 Live 的，导出配对标识齐全；照片防抖 Live 开才生效、关则关闭，视频防抖不变",
-            "原片照片进编辑选滤镜即套用",
-            "光圈虚化升级：人像分割景深，主体清晰背景虚化；光圈调节加一键恢复默认（ƒ/8）",
-            "Live 按系统拍照管线重配：原生拍照格式优先、提交后探针，自动切真支持档位",
-            "光圈系统深度 + 人像抠图贴回主体，无深度不再径向糊",
-        ]),
-        ("色彩", [
-            "新增模拟相机：华为 P9 徕卡（徕卡标准 / 徕卡鲜艳），照成品图分析烘焙，满格不过艳",
-            "收藏风格置顶修复：星标后风格条/相机条即时同步，自动滚到最前可见",
-            "滤镜星标不常显，长按收藏才加星标置顶",
-            "六点菜单胶片页收紧，不再留空缺",
-            "色彩默认强度拉高（各款 72-92%），相机差异一眼可辨，满格封顶不变不过艳",
-            "色彩管线统一显式 sRGB（烘焙/预览/成片/导出同一声明，成片不再覆盖内嵌色彩配置）；14 款按色相方向重烘拉开差异，满格封顶不变",
-            "色彩差异再拉一点：14 款 LUT 偏离放大 15% 重烘，满格封顶不变不过艳",
-        ]),
-        ("打磨", [
-            "Live 咔嚓声不再录入：Live 开时不播快门声，环境声照常",
-            "照片命名与系统一致 IMG_XXXX，APP 相册与导出同名",
-            "相册大图上滑信息卡：滤镜名置顶 + 尺寸/时间/拍摄参数，左右滑跟随刷新快速对比",
-            "丝滑跟手：预览 60 帧、相册滚动不卡、缩略图大图缓存",
-            "视频防抖整体减弱、三级差距拉开；防抖图标紧跟 Live 后边，Live 关隐藏不留空",
-            "Live 防抖真生效：预览不再抢管线，照片 Live 连接保所选档位",
-        ]),
-    ]
-
-    private let sections102: [(String, [String])] = [
-        ("界面", [
-            "一键预设：六点菜单顶部「亮堂 / 油润 / 胶片」三等宽，点一下切换",
-            "原片菜单瘦身：原片开启后不再堆选项，防抖/HDR 等只在主界面顶部调",
-            "调色盘改小：宽板占满、钮变小、拖动范围拉满，比例协调",
-            "编辑页取消/保存回到系统位置（贴安全区顶部），图片占满",
-            "调整面板去掉水印、时间、原片无锐化选项",
-            "胶片缩略图预缓存：打开菜单即显示，不再现算",
-            "版本更新页每版可折叠展开",
-            "权限开关修复：设置新增相册/地理位置权限开关，与系统授权同步，未授权弹授权、已拒绝提示去系统设置",
-        ]),
-        ("色彩", [
-            "滤镜色彩往回收：默认强度降低，拉到满格也封顶在好看上限，不再过艳发红",
-            "取景框雾蒙蒙发白修复：黑位压实、光晕颗粒不再发白",
-        ]),
-        ("拍摄", [
-            "前置取景框内选画幅，横屏前置改 4:3，双箭头按钮切换竖/横构图，横屏前置选项只在前置出现",
-            "照片方向彻底修复：保存像素转正、元数据不冲突",
-            "按住取景框看原图，松手恢复模拟",
-            "取景只套色彩，颗粒暗角拍后加：更顺、少发热",
-        ]),
-        ("相册", [
-            "批量导出：APP 相册多选，一键导出到系统相册（含 Live/RAW 配对）",
-            "收藏风格置顶：星标收藏，常用风格排最前",
-        ]),
-    ]
-
-    private let sections100: [(String, [String])] = [
-        ("初版", ["胶片模拟相机诞生：原生取景、模拟相机风格、HDR/48MP/Live、原片模式、APP内相册与编辑"]),
-    ]
-
+    /// 1.0.1：本批 18 项（+ 光圈按钮图标居中）
     private let sections101: [(String, [String])] = [
         ("界面", [
-            "液态阻尼滑杆：光圈/曝光/强度/颗粒全换，拖动拉长形变、阻尼跟随、松手弹簧落定、防误触",
-            "编辑调整图固定在上、面板在下内部滚动不遮挡，滑杆做小",
-            "菜单层级淡化：二级出顶栏/底部淡，三级出二级页签/相机栏淡",
-            "模拟相机栏移到最上（胶片·质感与原图下方）",
-            "菜单精简：胶片质感合并一页、颗粒单滑杆大小联动、清晰与锐化合并为锐化开关、设置页与菜单重复项删除",
+            "点选按钮统一过渡动画：选中态/菜单/预设/风格平滑切换，按下轻缩回弹，不再生硬",
+            "App 图标图形缩小一点，留白更协调（浅色/深色两张同步）",
+            "编辑页整体收缩协调：图片下移，取消/保存/风格标题下移不压状态栏，滤镜框与底部导航缩小，图片仍大",
+            "拍照顶栏 HDR 图标紧跟闪光灯后边",
+            "编辑风格大标题改模拟机型名，类型名在方框下",
+            "原生/油润预设下不出现原片按钮",
+            "胶片预设下也不出现原片开关",
+            "样片三预设对应全：原生对原生效果、油润对无锐化油润、胶片对当前相机当前风格且全部风格可达，整页上原始下效果、等高居中留空均衡",
+            "格式菜单脚注跟随实际预设/风格，选原生就显示原生",
+            "光圈按钮 ƒ 图标居中对齐圆心",
         ]),
         ("色彩", [
-            "全部烘焙 33 格 .cube LUT 进包（LUTs 文件夹注册进 Resources，此前未注册是理光 LUT 没生效的原因）",
-            "诺基亚 808「浓」加强版回调 15%、哈苏 X2D「净」、iPhone 5s「暖旧」含光晕噪点层",
-            "富士四经典 Provia/CC/CN/NN 照原厂四宫格借鉴（去佳能、去 Velvia），理光正负真 LUT",
-            "默认强度 90%，差异可辨",
-            "导入 .cube LUT：文件选择、列表可选可删，存 Documents/LUTs",
+            "删除富士 Provia，富士留 CC/CN/NN 三款",
+            "色彩力度再加：13 款 LUT 重烘、默认强度抬高，相机差异更明显，满格仍封顶不过艳",
+            "iPhone 5s 古早暖黄减弱，不再发黄",
+            "华为 P9 徕卡德味加强：红扎实深沉、绿沉、蓝青冷、影蓝紫高光橙黄、暗部更深",
         ]),
         ("拍摄", [
-            "视频 HDR 优先（不支持降级提示）",
-            "取景框原生：原片/视频直通，锐化只作用成片",
-            "HDR 开 = quality 多帧、关 = speed；原片无锐化走 speed 绕开 Deep Fusion，油润出图",
-            "地理位置权限 + EXIF GPS 写入 + 设置开关",
-            "照片方向全查修复：竖/横拍、前置镜像、RAW 解码、保存方向",
+            "光圈深度虚化改进：系统深度 + 人像/发丝/眼镜抠图喂虚化滤镜做边缘分离，无深度回退贴轮廓小羽化，近景前景也虚",
+            "胶片下 HDR 不再减弱：胶片基底压暗高光后逐像素补偿 gain map，高光峰值恢复原 HDR，编辑保存/水印/导出也保留",
+            "胶片预设锐化默认关、油润出图，切到胶片自动回关（可手动开）",
+            "曝光条对焦时出现、自动收起；调整后双击调节按钮恢复默认 0",
         ]),
         ("设置", [
-            "作者 Fu × Muse + 简单介绍",
+            "外观设置：跟随系统 / 浅色 / 深色，记住选择并全 App 生效",
         ]),
-        ("编辑页", [
-            "图片占页面 2/3",
-            "保存先入 APP 相册，查看页点保存才导出系统相册",
-            "风格/质感/调整三面板统一高度、内部滚动",
-            "自定义调色盘缩小与面板统一",
-            "恢复默认错位修复",
-            "取消/保存固定位置，不被刘海遮挡",
+    ]
+
+    /// 1.0.0：此前全部修改合并去重（原 1.0.1 大批次 / 1.0.2 全批优化 / 1.0.3 界面收尾及各续批）
+    private let sections100: [(String, [String])] = [
+        ("模拟相机与色彩", [
+            "模拟相机：诺基亚 808、哈苏 X2D、iPhone 5s、理光 GR 正负片、富士 Provia/CC/CN/NN、华为 P9 徕卡标准/鲜艳，照成品图分析烘焙 33 格 .cube LUT 进包",
+            "每款相机有自己的色彩性格：色相方向、选择性饱和、曲线、分离色调拉开差异（808 绿往青、5s 绿往黄、CN 影青、NN 高光琥珀、P9 影蓝紫高光橙黄、CC 选择性去饱和、哈苏亮净）",
+            "色彩管线统一显式 sRGB：烘焙/预览/成片/导出同一声明，对比图与相机里一致，差异不再被洗掉",
+            "模拟强度默认克制偏高、满格封顶在好看上限，拉满也不过艳发红；第二风格是独立性格不是缩放版",
+            "导入 .cube LUT：文件选择、列表可选可删；收藏风格长按星标置顶，风格条/相机条即时同步",
+            "样片固定图整页对比：上原始、下当前滤镜，放不满居中，横滑切相机跟随；缩略图固定样片预缓存打开即显",
         ]),
-        ("本轮修复", [
-            "视频 HDR 编译错误修复（HLG_BT2020 正确枚举）",
-            "防抖真生效：预览/照片/Live/视频连接全应用，实际档位提示",
-            "APP 内置相册：拍摄先存 APP 内，点保存才导出系统相册",
-            "编辑导出 439MP 尺寸 bug 修复：导出 = 原图尺寸",
-            "水印/时间戳重做：样式/位置可选，时间戳文字可自定义，预览可见",
-            "相册查看放大拖动平移 + 下滑返回",
-            "光圈模拟景深虚化真有效：预览 + 成片",
-            "前置画幅对齐原生多画幅 + iPhone 17 前置横构图模拟（竖握裁横图）",
-            "液态玻璃真用 iOS 26 交互式玻璃：点选形变高光，低版本磨玻璃兜底",
+        ("拍摄", [
+            "原生取景不套处理；一键预设「原生 / 油润 / 胶片」，原片模式独立开关",
+            "HDR 默认开且真生效：成片保留 gain map 高光（Adaptive HDR HEIF），视频 HLG/Dolby Vision、预览 EDR 显示高亮",
+            "锐化开关真有效：开=原生亮堂，关=绕开 Deep Fusion 油润出图；按钮文字标明「锐化开/无锐化」",
+            "Live 真生效：原生拍照格式优先、自动切真支持档位、导出配对标识齐全，Live 咔嚓声不录入；照片防抖 Live 开才生效，防抖图标紧跟 Live 后、关时隐藏不留空",
+            "防抖分级真生效并提示实际档位；视频防抖收进视频格式菜单，整体减弱、三级差距拉开",
+            "光圈模拟景深：拍摄时系统深度采集 + 人像抠图虚化，调节一键恢复默认 ƒ/8；液态阻尼滑杆全套（光圈/曝光/强度/颗粒）",
+            "12/24/48MP 与普通/RAW 格式菜单，照片命名与系统一致 IMG_XXXX；地理位置权限 + EXIF GPS，相机/镜头/ISO/焦距/EV/光圈/快门写回成片",
+            "前置多画幅 + 竖握横构图模拟，双箭头扩/收视野与旋转取景框；照片方向彻底修复（竖/横拍、前置镜像、RAW）",
+            "视频原始录制不套滤镜，格式 1080P 30/60、4K 30/60；取景只套色彩、预览 60 帧，少发热不卡顿",
+            "按住取景看原图；定时拍摄；水印/时间戳样式位置可选、文字可自定义，只在设置里出现且默认关闭",
+        ]),
+        ("界面与交互", [
+            "液态玻璃真用 iOS 26 交互式玻璃，点选形变高光；菜单隐藏呼出、互不重叠，层级淡化，任何菜单下滑返回上一级或隐藏",
+            "取景框顶部按钮都有二级菜单（防抖/闪光/Live/画幅/格式像素/HDR/常亮灯/视频格式），单层简化不套胶囊，一次只开一个",
+            "六点菜单：胶片·质感合并一页、模拟相机栏在最上、颗粒只留一个调节、六点图标横向两行三列、页面按内容收紧无空缺",
+            "胶片选择不重复相机名；原片横向、样片靠右，面板选中收橙改白；落日橙黄统一界面色",
+            "编辑页：图片占大头、取消/保存固定好点、风格/质感/调整三面板统一高度内部滚动不遮图、调色盘正方形缩小居中、滑杆防误触",
+            "版本更新页每版可折叠展开；设置作者 Fu × Muse + 简单介绍",
+        ]),
+        ("相册与权限", [
+            "APP 内置相册：拍摄先存 APP 内，点保存才导出系统相册，保存目的地自选；编辑导出尺寸与原图一致",
+            "大图左右滑动看图、放大拖动平移、空白下拉返回；上滑信息卡：滤镜名置顶 + 尺寸/时间/拍摄参数，左右滑跟随刷新快速对比",
+            "批量多选导出系统相册（含 Live/RAW 配对）；原片照片进编辑选滤镜即套用",
+            "权限开关与系统授权同步：相册/地理位置未授权弹授权、已拒绝提示去系统设置，回来自动刷新",
         ]),
     ]
 
     var body: some View {
         ZStack {
-            LinearGradient(colors: [Color(red: 0.05, green: 0.05, blue: 0.09), .black],
+            LinearGradient(colors: colorScheme == .dark
+                               ? [Color(red: 0.05, green: 0.05, blue: 0.09), .black]
+                               : [Color(red: 0.97, green: 0.96, blue: 0.95),
+                                  Color(red: 0.92, green: 0.91, blue: 0.90)],
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
             VStack(spacing: 14) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("版本更新").font(.title3.bold()).foregroundStyle(.white)
+                        Text("版本更新").font(.title3.bold()).foregroundStyle(primaryText)
                         Text("点版本号展开 / 收起")
-                            .font(.caption).foregroundStyle(.white.opacity(0.55))
+                            .font(.caption).foregroundStyle(primaryText.opacity(0.55))
                     }
                     Spacer()
                     Button { dismiss() } label: {
@@ -4722,16 +5041,12 @@ struct VersionNotesView: View {
 
                 ScrollView {
                     VStack(spacing: 16) {
-                        versionGroup(title: "1.0.3 · 2026-12-27 界面收尾 + P9 徕卡",
-                                     sections: sections103, expanded: $expanded103)
-                        versionGroup(title: "1.0.2 · 2026-12-27 全批优化",
-                                     sections: sections102, expanded: $expanded102)
-                        versionGroup(title: "1.0.1 · 2026-12-27 大批次",
+                        versionGroup(title: "1.0.1 · 2026-12-27 打磨批",
                                      sections: sections101, expanded: $expanded101)
-                        versionGroup(title: "1.0.0 · 初版",
+                        versionGroup(title: "1.0.0 · 初版（此前全部修改合并）",
                                      sections: sections100, expanded: $expanded100)
                         Text("Fu × Muse")
-                            .font(.caption).foregroundStyle(.white.opacity(0.45))
+                            .font(.caption).foregroundStyle(primaryText.opacity(0.45))
                             .padding(.top, 2)
                     }
                     .padding(.horizontal, 16).padding(.bottom, 28)
@@ -4739,7 +5054,9 @@ struct VersionNotesView: View {
             }
         }
         .presentationDetents([.large])
-        .presentationBackground(.black)
+        .presentationBackground(colorScheme == .dark ? .black : .white)
+        .appAppearance()
+        .buttonStyle(TapPressButtonStyle())
     }
 
     private func versionGroup(title: String, sections: [(String, [String])],
@@ -4758,7 +5075,7 @@ struct VersionNotesView: View {
                                     .padding(.top, 6)
                                 Text(item)
                                     .font(.footnote)
-                                    .foregroundStyle(.white.opacity(0.85))
+                                    .foregroundStyle(primaryText.opacity(0.85))
                                     .fixedSize(horizontal: false, vertical: true)
                                 Spacer(minLength: 0)
                             }
@@ -4771,7 +5088,7 @@ struct VersionNotesView: View {
         } label: {
             Text(title)
                 .font(.headline)
-                .foregroundStyle(.white)
+                .foregroundStyle(primaryText)
         }
         .tint(Color.sunset)
         .padding(18)

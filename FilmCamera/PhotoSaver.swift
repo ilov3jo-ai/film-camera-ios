@@ -41,7 +41,10 @@ enum PhotoSaver {
                             as? [String: Any]) ?? [:]
             maker["17"] = id
             props[kCGImagePropertyMakerAppleDictionary] = maker
-            props[kCGImageDestinationLossyCompressionQuality] = 0.92
+            // 带 gain map 时提高重编码质量：基底+gain map 每
+            // 重编码一代都损耗一分 HDR 峰值，0.95 减小代际损耗
+            props[kCGImageDestinationLossyCompressionQuality] =
+                hasGainMap(source) ? 0.95 : 0.92
             // 重编码默认丢 gain map（HDR 高亮随之消失），显式保留
             props[kCGImageDestinationPreserveGainMap] = true
             CGImageDestinationAddImageFromSource(dest, source, index,
@@ -84,6 +87,20 @@ enum PhotoSaver {
         return url
     }
 
+    /// 图片是否带 HDR gain map（legacy Apple 或 ISO 21496-1
+    /// 辅助图任一存在）。重编码质量/保 HDR 决策用。
+    static func hasGainMap(_ source: CGImageSource) -> Bool {
+        if CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+            source, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil {
+            return true
+        }
+        if #available(iOS 18.0, *) {
+            return CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+                source, 0, kCGImageAuxiliaryDataTypeISOGainMap) != nil
+        }
+        return false
+    }
+
     static func options(filename: String) -> PHAssetResourceCreationOptions {
         let options = PHAssetResourceCreationOptions()
         options.originalFilename = filename
@@ -121,6 +138,20 @@ enum PhotoSaver {
                 .applyOrientationProperty: true]),
               image.extent.width > 0, image.extent.height > 0 else {
             return (data, "JPG")
+        }
+        // 带 gain map 的图（HEIF 方向需转正 / Adaptive HDR
+        // JPEG）转码时必须把 gain map 一并写回，否则归一化
+        // 一步就把 HDR 剥掉。基底与 gain 同步应用方向后
+        // 走 FilmProcessor 的 HEIF+gain 编码核（不补偿、
+        // 不画水印，纯保 HDR 转码）。
+        if let gain = CIImage(data: data, options: [
+                .applyOrientationProperty: true,
+                .auxiliaryHDRGainMap: true]),
+           gain.extent.width > 0, gain.extent.height > 0,
+           let heif = FilmProcessor.shared.renderHEIFData(
+                image: image, gainMap: gain, quality: 0.95,
+                adj: nil) {
+            return (heif, "HEIC")
         }
         let quality: [CIImageRepresentationOption: Any] = [
             CIImageRepresentationOption(
@@ -171,10 +202,14 @@ enum PhotoSaver {
     /// 一次重编码同时写 GPS + 滤镜名（EXIF UserComment +
     /// TIFF ImageDescription）：相册上滑信息卡靠它显示
     /// 「哪个滤镜拍的」快速对比，导出系统相册也随文件走。
-    /// 两者都无/编码失败原样返回，绝不因写元数据丢照片。
+    /// liveIdentifier 非 nil 时同一次重编码写 Live 配对标识
+    /// （MakerApple 17），避免为写标识再重编码一代损耗
+    /// 基底与 gain map。都无/编码失败原样返回，绝不因写
+    /// 元数据丢照片。
     static func embeddingMetadata(location: CLLocation?,
                                   userComment: String?,
                                   captureMetadata: [String: Any]? = nil,
+                                  liveIdentifier: String? = nil,
                                   into data: Data) -> Data {
         let validLocation = location.flatMap {
             CLLocationCoordinate2DIsValid($0.coordinate)
@@ -183,7 +218,8 @@ enum PhotoSaver {
         let comment = userComment?.trimmingCharacters(
             in: .whitespacesAndNewlines)
         guard validLocation != nil || !(comment?.isEmpty ?? true)
-                || !(captureMetadata?.isEmpty ?? true),
+                || !(captureMetadata?.isEmpty ?? true)
+                || liveIdentifier != nil,
               let source = CGImageSourceCreateWithData(data as CFData, nil),
               let type = CGImageSourceGetType(source) else { return data }
         let count = CGImageSourceGetCount(source)
@@ -288,7 +324,15 @@ enum PhotoSaver {
             if let gps {
                 props[kCGImagePropertyGPSDictionary] = gps
             }
-            props[kCGImageDestinationLossyCompressionQuality] = 0.92
+            if let liveIdentifier {
+                var maker = (props[kCGImagePropertyMakerAppleDictionary]
+                                as? [String: Any]) ?? [:]
+                maker["17"] = liveIdentifier
+                props[kCGImagePropertyMakerAppleDictionary] = maker
+            }
+            // 带 gain map 时提高重编码质量，减小 HDR 代际损耗
+            props[kCGImageDestinationLossyCompressionQuality] =
+                hasGainMap(source) ? 0.95 : 0.92
             // 重编码默认丢 gain map（HDR 高亮随之消失），显式保留
             props[kCGImageDestinationPreserveGainMap] = true
             CGImageDestinationAddImageFromSource(dest, source, index,
@@ -328,7 +372,12 @@ enum PhotoSaver {
 
     /// 读图片全部属性为 [String: Any]（含 EXIF/TIFF 子字典），
     /// 相册图进编辑/导出归一化后靠它把相机镜头参数写回新成片。
+    /// 副作用：HEIF/JPEG 图的 gain map 登记到 FilmProcessor
+    /// 注册表——相册图进编辑页时靠它在编辑保存时把 HDR 带回
+    /// 新成片（编辑保存链路本身不传 gain map）；无 gain map
+    /// 时登记清除，防上一张串图。DNG 不触碰注册表。
     static func imageProperties(from data: Data) -> [String: Any]? {
+        registerHDRGainMap(from: data)
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
                 as? [CFString: Any] else { return nil }
@@ -341,6 +390,30 @@ enum PhotoSaver {
             }
         }
         return out
+    }
+
+    /// 把图片数据里的 gain map 登记到 FilmProcessor（见
+    /// imageProperties 说明）。基底 extent 以方向应用后的
+    /// 解码尺寸为准，与编辑页底图 extent 对齐匹配。
+    private static func registerHDRGainMap(from data: Data) {
+        let isJPEG = data.count > 2 && data[0] == 0xFF && data[1] == 0xD8
+        guard isHEIF(data) || isJPEG else { return }
+        let base = CIImage(data: data, options: [
+            .applyOrientationProperty: true])
+        let gain = CIImage(data: data, options: [
+            .applyOrientationProperty: true,
+            .auxiliaryHDRGainMap: true])
+        if let base, let gain,
+           base.extent.width > 0, base.extent.height > 0,
+           gain.extent.width > 0, gain.extent.height > 0 {
+            FilmProcessor.shared.registerHDRGainMap(
+                gain.settingStringProperties(gain.properties),
+                baseExtent: base.extent,
+                headroom: FilmProcessor.hdrHeadroom(from: data))
+        } else {
+            FilmProcessor.shared.registerHDRGainMap(
+                nil, baseExtent: .zero, headroom: 0)
+        }
     }
 
     /// 从图片数据（JPEG/HEIC/DNG）的 EXIF GPS IFD 读回位置；
@@ -416,11 +489,6 @@ enum PhotoSaver {
         // 成片归一化（方向转正 + HEIF 优先）；RAW 原片不转码、EXIF 原样
         let still = normalizedStill(stillJPEG)
         let saveLocation = effectiveLocation(location)
-        // 归一化重编码剥 EXIF：相机/镜头/ISO/焦距/EV/光圈/快门写回
-        let stillData = embeddingMetadata(location: saveLocation,
-                                          userComment: nil,
-                                          captureMetadata: metadata,
-                                          into: still.data)
         var processedMovie: URL? = nil
         if let liveMovieURL {
             processedMovie = try? await processMovie(url: liveMovieURL, stock: stock,
@@ -434,6 +502,13 @@ enum PhotoSaver {
         if let movie = processedMovie ?? liveMovieURL {
             pairedMovie = await movieWithLiveIdentifier(movie, id: liveID)
         }
+        // 归一化重编码剥 EXIF：相机/镜头/ISO/焦距/EV/光圈/快门
+        // 写回；Live 标识同一次重编码写入，少一代损耗 HDR
+        let stillData = embeddingMetadata(
+            location: saveLocation, userComment: nil,
+            captureMetadata: metadata,
+            liveIdentifier: pairedMovie == nil ? nil : liveID,
+            into: still.data)
         defer {
             if let pairedMovie, pairedMovie != processedMovie,
                pairedMovie != liveMovieURL {
@@ -448,9 +523,7 @@ enum PhotoSaver {
             let request = PHAssetCreationRequest.forAsset()
             request.creationDate = Date()
             request.location = saveLocation   // GPS 进相册资产（地图/地点可见）
-            request.addResource(with: .photo,
-                                data: pairedMovie == nil ? stillData
-                                    : embeddingLiveIdentifier(liveID, into: stillData),
+            request.addResource(with: .photo, data: stillData,
                                 options: options(filename: "\(base).\(still.fileExtension)"))
             if let movie = pairedMovie {
                 let movieOptions = options(filename: "\(base).MOV")
@@ -746,14 +819,13 @@ private enum AppAlbumCore {
             merged[exifKey] = rawMetadata[exifKey]
             exportMetadata = merged
         }
-        var exportData = PhotoSaver.embeddingMetadata(
+        // Live 标识与元数据同一次重编码写入，少一代损耗 HDR
+        let exportData = PhotoSaver.embeddingMetadata(
             location: exportLocation,
             userComment: PhotoSaver.userComment(from: originalData),
             captureMetadata: exportMetadata,
+            liveIdentifier: pairedMovieURL == nil ? nil : liveID,
             into: still.data)
-        if pairedMovieURL != nil {
-            exportData = PhotoSaver.embeddingLiveIdentifier(liveID, into: exportData)
-        }
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
             request.creationDate = Date()

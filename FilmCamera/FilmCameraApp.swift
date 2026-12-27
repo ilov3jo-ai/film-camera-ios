@@ -39,6 +39,55 @@ enum BootLog {
     }
 }
 
+/// 外观模式（设置页「外观」）：跟随系统 / 浅色 / 深色。
+/// 选择持久化在 UserDefaults（setAppearance），App 根视图与各
+/// sheet/全屏页统一走 appAppearance() 修饰符，全 App 生效；
+/// 取景/编辑照片面本身保持深色底（原生相机式，方便看图），
+/// 系统控件、玻璃材质、设置/版本页随外观切换。
+enum AppAppearance: Int, CaseIterable, Identifiable {
+    case system = 0, light, dark
+    var id: Int { rawValue }
+    static let storageKey = "setAppearance"
+    var label: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max.fill"
+        case .dark: return "moon.fill"
+        }
+    }
+    /// nil = 跟随系统
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
+/// 把持久化的外观选择应用到视图层级（根视图/sheet/全屏页共用，
+/// 保证 presented 页面也跟随同一外观，不漏页）
+struct AppAppearanceModifier: ViewModifier {
+    @AppStorage(AppAppearance.storageKey) private var appearanceRaw = 0
+    func body(content: Content) -> some View {
+        content.preferredColorScheme(
+            AppAppearance(rawValue: appearanceRaw)?.colorScheme)
+    }
+}
+
+extension View {
+    func appAppearance() -> some View {
+        modifier(AppAppearanceModifier())
+    }
+}
+
 @main
 struct FilmCameraApp: App {
     init() {
@@ -49,7 +98,7 @@ struct FilmCameraApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .preferredColorScheme(.dark)
+                .appAppearance()
         }
     }
 }

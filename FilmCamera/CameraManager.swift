@@ -114,6 +114,10 @@ struct CapturedPhoto: Identifiable {
     /// 系统人像抠图（与 orientedImage 同方向）：深度虚化后把主体
     /// 原样贴回，避免主体边缘一坨。
     var portraitMatteImage: CIImage? = nil
+    /// 头发/眼镜语义抠图（深度模式交付时）：喂 CIDepthBlurEffect
+    /// 做发丝/镜框边缘分离，缺失为 nil 不影响深度虚化。
+    var hairMatteImage: CIImage? = nil
+    var glassesMatteImage: CIImage? = nil
     /// 拍摄元数据（AVCapturePhoto.metadata 原样）：相机/镜头/ISO/
     /// 焦距/EV/光圈/快门等，成片重编码会剥 EXIF，保存时靠它写回，
     /// 否则系统相册显示「无相机信息/无镜头信息」。相册图进编辑时
@@ -123,6 +127,10 @@ struct CapturedPhoto: Identifiable {
     /// 默认解码只得 SDR 基底，高亮靠它重建；保存时随 HEIF 写回，
     /// 否则屏幕不高亮。HDR 关/无 gain map 时 nil。
     var hdrGainMapImage: CIImage? = nil
+    /// 原始 content headroom（expandToHDR 解码读得，>1 可达 8；
+    /// 0 = 未知/无 HDR）。诊断与注册表用，编码时 headroom
+    /// 由 gain map 原始 properties 携带。
+    var hdrHeadroom: Float = 0
 }
 
 /// 定位跟踪：开关读 UserDefaults "setLocation"（默认开，设置页写该 key）。
@@ -325,8 +333,11 @@ final class CameraManager: NSObject, ObservableObject {
     private var pendingStill: (data: Data, size: CGSize, image: CIImage, metadata: [String: Any])?
     private var pendingDepthImage: CIImage?
     private var pendingGainMapImage: CIImage?
+    private var pendingHDRHeadroom: Float = 0
     private var pendingCaptureHDR = true
     private var pendingPortraitMatteImage: CIImage?
+    private var pendingHairMatteImage: CIImage?
+    private var pendingGlassesMatteImage: CIImage?
     private var pendingRawData: Data?
     private var pendingLiveURL: URL?
     private var expectingLive = false
@@ -1097,6 +1108,13 @@ final class CameraManager: NSObject, ObservableObject {
             // 人像抠图只在深度模式尝试开启；不支持不影响深度判定
             photoOutput.isPortraitEffectsMatteDeliveryEnabled =
                 wantDepth && photoOutput.isPortraitEffectsMatteDeliverySupported
+            // 语义抠图超集先在 output 层 opt-in（AVCam 同款），
+            // settings 层再按次选子集；只在深度模式请求，
+            // 不支持的类型不请求（请求不支持会抛异常）。
+            photoOutput.enabledSemanticSegmentationMatteTypes = wantDepth
+                ? photoOutput.availableSemanticSegmentationMatteTypes
+                    .filter { $0 == .hair || $0 == .glasses }
+                : []
             if depthFirst {
                 photoOutput.isDepthDataDeliveryEnabled =
                     wantDepth && photoOutput.isDepthDataDeliverySupported
@@ -1868,9 +1886,12 @@ final class CameraManager: NSObject, ObservableObject {
             self.currentCaptureID = settings.uniqueID
             self.pendingStill = nil
             self.pendingGainMapImage = nil
+            self.pendingHDRHeadroom = 0
             self.pendingCaptureHDR = hdr
             self.pendingDepthImage = nil
             self.pendingPortraitMatteImage = nil
+            self.pendingHairMatteImage = nil
+            self.pendingGlassesMatteImage = nil
             self.pendingRawData = nil
             self.pendingLiveURL = nil
             self.expectingRaw = rawFormat != nil
@@ -1899,6 +1920,8 @@ final class CameraManager: NSObject, ObservableObject {
             settings.isPortraitEffectsMatteDeliveryEnabled = depthReady
                 && self.photoOutput.isPortraitEffectsMatteDeliverySupported
                 && self.photoOutput.isPortraitEffectsMatteDeliveryEnabled
+            settings.enabledSemanticSegmentationMatteTypes = depthReady
+                ? self.photoOutput.enabledSemanticSegmentationMatteTypes : []
             BootLog.write("capture depth want=\(wantDepth) supported=\(self.photoOutput.isDepthDataDeliverySupported) enabled=\(self.photoOutput.isDepthDataDeliveryEnabled) settingsEnabled=\(depthReady)")
             if wantDepth && !depthReady {
                 DispatchQueue.main.async {
@@ -1925,6 +1948,8 @@ final class CameraManager: NSObject, ObservableObject {
                     self.currentCaptureID = nil
                     self.pendingDepthImage = nil
                     self.pendingPortraitMatteImage = nil
+                    self.pendingHairMatteImage = nil
+                    self.pendingGlassesMatteImage = nil
                     self.pendingRawData = nil
                     self.pendingLiveURL = nil
                     self.pendingLocation = nil
@@ -1957,10 +1982,14 @@ final class CameraManager: NSObject, ObservableObject {
                                     location: pendingLocation,
                                     depthImage: pendingDepthImage,
                                     portraitMatteImage: pendingPortraitMatteImage,
+                                    hairMatteImage: pendingHairMatteImage,
+                                    glassesMatteImage: pendingGlassesMatteImage,
                                     metadata: still.metadata,
-                                    hdrGainMapImage: pendingGainMapImage)
+                                    hdrGainMapImage: pendingGainMapImage,
+                                    hdrHeadroom: pendingHDRHeadroom)
         pendingStill = nil; pendingDepthImage = nil; pendingPortraitMatteImage = nil
-        pendingGainMapImage = nil
+        pendingHairMatteImage = nil; pendingGlassesMatteImage = nil
+        pendingGainMapImage = nil; pendingHDRHeadroom = 0
         pendingRawData = nil; pendingLiveURL = nil
         pendingLocation = nil; pendingCropAspect = nil
         pendingFreshCaptureAngle = nil
@@ -2161,16 +2190,49 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             pendingPortraitMatteImage = matteImage
             BootLog.write("portrait matte received size=\(Int(matteImage.extent.width))x\(Int(matteImage.extent.height))")
         }
+        // 头发/眼镜语义抠图：与 portrait matte 同方向变换，
+        // 供 CIDepthBlurEffect 边缘分离；无人物时系统不交付。
+        pendingHairMatteImage = nil
+        pendingGlassesMatteImage = nil
+        for (type, isHair) in [(AVSemanticSegmentationMatte.MatteType.hair, true),
+                               (AVSemanticSegmentationMatte.MatteType.glasses, false)] {
+            guard let semantic = photo.semanticSegmentationMatte(for: type)
+            else { continue }
+            var effectiveExif = exifOrientation ?? 1
+            if (exifOrientation == nil || exifOrientation == 1),
+               ci.extent.width > ci.extent.height,
+               let fresh = pendingFreshCaptureAngle, fresh == 90 || fresh == 270 {
+                effectiveExif = fresh == 90 ? 6 : 8
+            }
+            let orientation = CGImagePropertyOrientation(
+                rawValue: UInt32(effectiveExif)) ?? .up
+            var matteImage = CIImage(
+                cvPixelBuffer: semantic.applyingExifOrientation(orientation).mattingImage)
+            if manualMirror {
+                matteImage = matteImage.transformed(
+                    by: CGAffineTransform(scaleX: -1, y: 1)
+                        .translatedBy(x: -matteImage.extent.width, y: 0))
+            }
+            if isHair { pendingHairMatteImage = matteImage }
+            else { pendingGlassesMatteImage = matteImage }
+            BootLog.write("semantic matte \(type.rawValue) size=\(Int(matteImage.extent.width))x\(Int(matteImage.extent.height))")
+        }
         // HDR gain map 提取：HEIF 默认解码只给 SDR 基底（ci），
         // 高亮信息在辅助 gain map 里，旧管线 renderJPEG 直接丢掉，
         // 故 HDR 开了屏幕也不高亮。提取后做与成片相同的方向兜底/
         // 镜像变换，保存时随 HEIF 写回（FilmProcessor.renderHEIF）。
+        // Apple WWDC24 SDR+Gain 策略：几何编辑同步作用于 gain
+        // map，且保存时 gain map 须带原始 properties（headroom
+        // 元数据在其中）编码器才沿用原 headroom——变换后显式
+        // 回填 properties，不赌变换链自动保留。
         pendingGainMapImage = nil
+        pendingHDRHeadroom = 0
         if pendingCaptureHDR,
            var gain = CIImage(data: data, options: [
                .applyOrientationProperty: true,
                .auxiliaryHDRGainMap: true]),
            gain.extent.width > 0, gain.extent.height > 0 {
+            let gainProperties = gain.properties
             if (exifOrientation == nil || exifOrientation == 1),
                ci.extent.width > ci.extent.height,
                let fresh = pendingFreshCaptureAngle, fresh == 90 || fresh == 270 {
@@ -2181,11 +2243,19 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                     by: CGAffineTransform(scaleX: -1, y: 1)
                         .translatedBy(x: -gain.extent.width, y: 0))
             }
+            gain = gain.settingStringProperties(gainProperties)
             pendingGainMapImage = gain
-            BootLog.write("hdr gain map \(Int(gain.extent.width))x\(Int(gain.extent.height)) base=\(Int(oriented.extent.width))x\(Int(oriented.extent.height))")
+            pendingHDRHeadroom = FilmProcessor.hdrHeadroom(from: data)
+            BootLog.write("hdr gain map \(Int(gain.extent.width))x\(Int(gain.extent.height)) base=\(Int(oriented.extent.width))x\(Int(oriented.extent.height)) headroom=\(pendingHDRHeadroom) props=\(gainProperties.count)")
         } else {
             BootLog.write("hdr gain map absent hdrOn=\(pendingCaptureHDR)")
         }
+        // 登记到 FilmProcessor：编辑保存链路不传 gain map，
+        // 靠注册表把 HDR 带回；无 gain 时登记 nil 清除旧登记，
+        // 防上一张的 gain map 串到这一张。
+        FilmProcessor.shared.registerHDRGainMap(
+            pendingGainMapImage, baseExtent: oriented.extent,
+            headroom: pendingHDRHeadroom)
         pendingStill = (data, oriented.extent.size, oriented, photo.metadata)
         finishIfReady()
     }

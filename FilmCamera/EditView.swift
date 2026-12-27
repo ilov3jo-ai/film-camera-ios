@@ -5,9 +5,9 @@ import ImageIO
 import UIKit
 
 /// 拍后编辑页：RAW/JPEG/APP 相册选图统一入口，保存回 APP 内相册。
-/// 布局固定：顶栏在安全区顶部下移 18pt 避开刘海（52pt 高，左取消、
-/// 右保存黄色胶囊），图片区紧贴其下占满到面板上方，下半为固定
-/// 高度面板、内容在面板内滚动，面板不会拉大盖图；顶栏固定不跳动。
+/// 布局固定（整体收缩协调）：图片下移、取消/保存/风格标题下移不压
+/// 状态栏，滤镜框与底部导航缩小，省出的高度全给图片（图片仍大）；
+/// 下半为固定高度面板、内容在面板内滚动，面板不会拉大盖图。
 /// 可重新选择相机/风格（阵容来自 FilmStock.all，不硬编码），调节
 /// 曝光、对比、饱和、halation、暗角、
 /// 漏光，实时预览后保存到 APP 相册。（水印/日期、原片/锐化不在
@@ -93,17 +93,21 @@ struct EditView: View {
         // 刘海下方（不再叠加一层安全区内边距把取消/保存推太低），
         // 图片区随之上移到安全区顶部、占满面板上方全部高度。
         GeometryReader { geo in
-            let spacing: CGFloat = 8
-            let tabHeight: CGFloat = 56
-            let bottomGap: CGFloat = 6
+            // 整体收缩协调：间距/底栏/面板都收小，图片下移留呼吸感，
+            // 省出的高度回给图片，图片仍占大头
+            let spacing: CGFloat = 6
+            let tabHeight: CGFloat = 48
+            let bottomGap: CGFloat = 4
+            let imageTopOffset: CGFloat = 12
             let contentHeight = max(0, geo.size.height
                                         - geo.safeAreaInsets.top
                                         - geo.safeAreaInsets.bottom)
             // 面板固定高度（风格/质感/调整/调色盘共用，内部滚动），
-            // 图片区吃掉其余全部高度（约占内容区 2/3），不留空档
-            let panelHeight = max(120, min(190, contentHeight * 0.235))
+            // 滤镜框收缩后图片区吃掉其余全部高度，不留空档
+            let panelHeight = max(112, min(176, contentHeight * 0.218))
             let previewHeight = max(160, contentHeight - panelHeight
-                                        - tabHeight - spacing * 2 - bottomGap)
+                                        - tabHeight - spacing * 2 - bottomGap
+                                        - imageTopOffset)
             ZStack {
                 LinearGradient(colors: [Color(red: 0.05, green: 0.05, blue: 0.09),
                                         Color(red: 0.02, green: 0.02, blue: 0.04)],
@@ -111,17 +115,15 @@ struct EditView: View {
                     .ignoresSafeArea()
                 VStack(spacing: spacing) {
                     preview(height: previewHeight)
-                        .padding(.top, 6)   // 图片下移约 1-2mm
+                        .padding(.top, imageTopOffset)   // 图片下移
                         .overlay(alignment: .top) {
-                            // 顶栏固定：44pt 标准导航栏高度锚在预览
-                            // 顶部（即安全区顶部、刘海正下方），切换
-                            // 面板/调色盘/滚动都不参与布局、永不移动，
-                            // zIndex 保证不被面板遮挡
+                            // 顶栏固定锚在预览顶部并整体下移：取消/
+                            // 保存/风格标题都不压状态栏，切换面板/
+                            // 调色盘/滚动不参与布局、永不移动
                             topBar
-                                .frame(height: 52)
+                                .frame(height: 46)
                                 .padding(.horizontal, 12)
-                                // 再下移顺手好点（Fu：还是靠上）
-                                .padding(.top, 30)
+                                .padding(.top, 40)
                         }
                         .zIndex(10)
                     panel(height: panelHeight)
@@ -135,6 +137,8 @@ struct EditView: View {
             }
         }
         .ignoresSafeArea()
+        .appAppearance()
+        .buttonStyle(TapPressButtonStyle())
         .onAppear { scheduleRender() }
         .onChange(of: stock) { _, _ in
             // 原片照片进编辑选滤镜即套用：关原片模式让模拟生效
@@ -150,28 +154,28 @@ struct EditView: View {
 
     // MARK: 顶栏（取消玻璃胶囊 / 面板名 / 完成黄色胶囊，原生式）
 
-    /// 取消/保存固定位置：左右按钮固定 76×44 胶囊贴边、52pt 栏高内居中，标题居中叠放
-    /// （标题文字变化不推挤按钮），保存中转圈与「保存」同尺寸不跳动；
-    /// 顶栏不参与面板切换动画，位置恒定、不被遮挡。
+    /// 取消/保存固定位置：左右按钮 68×38 胶囊贴边、46pt 栏高内居中，
+    /// 标题居中叠放（文字变化不推挤按钮，只平滑淡入淡出），保存中
+    /// 转圈与「保存」同尺寸不跳动；位置恒定、不被遮挡。
     private var topBar: some View {
         ZStack {
             Text(showsPalette && panelTab == .style ? "自定义" : panelTab.label)
-                .font(.subheadline.bold()).foregroundStyle(.white.opacity(0.85))
+                .font(.footnote.bold()).foregroundStyle(.white.opacity(0.85))
                 .lineLimit(1).minimumScaleFactor(0.8)
                 .frame(maxWidth: 140)
+                .id(showsPalette && panelTab == .style ? "自定义" : panelTab.label)
+                .transition(.opacity)
             HStack {
                 Button {
                     if showsPalette && panelTab == .style {
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                            showsPalette = false
-                        }
+                        withAnimation(.tapSelect) { showsPalette = false }
                     } else {
                         dismiss()
                     }
                 } label: {
                     Text("取消").font(.footnote.bold()).foregroundStyle(.white)
                         .lineLimit(1)
-                        .frame(width: 76, height: 44)
+                        .frame(width: 68, height: 38)
                         .contentShape(Capsule())
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
@@ -186,17 +190,18 @@ struct EditView: View {
                                 .lineLimit(1)
                         }
                     }
-                    .frame(width: 76, height: 44)
+                    .frame(width: 68, height: 38)
                     .contentShape(Capsule())
                     .background(Color.sunset, in: Capsule())
                 }
                 .disabled(isSaving)
             }
         }
-        .frame(height: 52)
-        .animation(nil, value: showsPalette)
-        .animation(nil, value: panelTab)
-        .animation(nil, value: isSaving)
+        .frame(height: 46)
+        // 标题/保存态平滑过渡，按钮位置不动
+        .animation(.tapSelect, value: showsPalette)
+        .animation(.tapSelect, value: panelTab)
+        .animation(.tapSelect, value: isSaving)
     }
 
     // MARK: 面板切换（风格/质感/调整）
@@ -211,37 +216,46 @@ struct EditView: View {
                 PalettePadView(adj: $adj, compact: true)
                     .frame(maxWidth: .infinity)
                     .frame(height: height)
-                    .transition(.opacity)
+                    .transition(.opacity.combined(
+                        with: .move(edge: .bottom)))
             } else {
                 ScrollView(showsIndicators: true) {
                     panelContent
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 7)
+                        .id(panelTab)
+                        .transition(.opacity.combined(
+                            with: .move(edge: .bottom)))
                 }
                 .frame(height: height)
             }
         }
         .frame(maxWidth: .infinity)
         .frame(height: height)
-        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .liquidGlass(cornerRadius: 26)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .liquidGlass(cornerRadius: 22)
         .glassMorphID("editPanel", in: glassNamespace)
+        // 面板导航切换平滑过渡（风格/质感/调整/调色盘）
+        .animation(.tapSelect, value: panelTab)
+        .animation(.tapSelect, value: showsPalette)
     }
 
     @ViewBuilder
     private var panelContent: some View {
         switch panelTab {
         case .style:
-            VStack(spacing: 8) {
+            VStack(spacing: 6) {
+                // 滤镜框收缩（compact）+ 大标题写模拟机型名
+                // （风格类型名在方框下已有，不重复）
                 StyleThumbnailStrip(
                     stock: $stock, adj: adj, cubeCache: cubeCache,
                     baseImage: baseImage,
                     onCustomize: {
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                            showsPalette = true
-                        }
-                    })
+                        withAnimation(.tapSelect) { showsPalette = true }
+                    },
+                    compact: true,
+                    bigTitleUsesCameraName: true)
                 // 模拟强度只留这一处入口（调整页的重复行已删）
                 HStack(spacing: 8) {
                     Text("模拟强度").font(.footnote).foregroundStyle(.white)
@@ -314,17 +328,19 @@ struct EditView: View {
         }
         .frame(maxWidth: .infinity)
         .frame(height: height)
-        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .strokeBorder(.white.opacity(0.18), lineWidth: 1))
         .overlay(alignment: .bottomLeading) {
-            Text(adj.originalMode ? "原片 · 无模拟" : "\(stock.name) · \(adj.texture.label)质感")
+            Text(adj.originalMode
+                 ? (adj.sharpeningEnabled ? "原生 · 无模拟" : "油润 · 无模拟")
+                 : "\(stock.cameraName) · \(stock.name)")
                 .font(.caption2.bold()).foregroundStyle(.white)
                 .lineLimit(1).minimumScaleFactor(0.7)
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .liquidGlass(cornerRadius: 999)
-                .padding(10)
+                .padding(8)
         }
         .overlay(alignment: .top) {
             if let toast {
@@ -334,7 +350,7 @@ struct EditView: View {
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .liquidGlass(cornerRadius: 999)
                     // 提示语在固定顶栏下方，不遮挡取消/保存
-                .padding(.horizontal, 16).padding(.top, 92)
+                .padding(.horizontal, 16).padding(.top, 104)
             }
         }
     }
@@ -449,7 +465,7 @@ struct EditView: View {
             }
             let processed = FilmProcessor.shared.process(
                 image, stock: currentStock, adj: currentAdj, cubeLUT: lut, seed: 42,
-                depth: capture.depthImage, portraitMatte: capture.portraitMatteImage)
+                depth: capture.depthImage, portraitMatte: capture.portraitMatteImage, hairMatte: capture.hairMatteImage, glassesMatte: capture.glassesMatteImage)
             guard !Task.isCancelled,
                   let cg = FilmProcessor.shared.context.createCGImage(
                     processed, from: processed.extent) else { return }
@@ -474,7 +490,7 @@ struct EditView: View {
         Task.detached(priority: .userInitiated) {
             let processed = FilmProcessor.shared.process(
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
-                seed: CGFloat.random(in: 0...100), depth: capture.depthImage, portraitMatte: capture.portraitMatteImage)
+                seed: CGFloat.random(in: 0...100), depth: capture.depthImage, portraitMatte: capture.portraitMatteImage, hairMatte: capture.hairMatteImage, glassesMatte: capture.glassesMatteImage)
             guard let jpeg = MarkExportRenderer.jpeg(processed: processed,
                                                      adj: currentAdj) else {
                 await MainActor.run {
@@ -608,6 +624,11 @@ struct AlbumView: View {
         }
         .contentShape(Rectangle())
         .simultaneousGesture(albumPullDownGesture)
+        .appAppearance()
+        .buttonStyle(TapPressButtonStyle())
+        // 多选模式/选中数切换平滑过渡，不生硬跳变
+        .animation(.tapSelect, value: isSelecting)
+        .animation(.tapSelect, value: selectedPaths.count)
         .task { await load() }
         .fullScreenCover(item: $editingCapture) { capture in
             EditView(capture: capture, cubeCache: cubeCache, stock: stock, adj: adj)
@@ -1167,8 +1188,9 @@ private struct PhotoViewerView: View {
             // 信息卡开着左右滑：跟随当前张刷新，快速对比滤镜
             if showInfo { loadInfo() }
         }
-        .animation(.spring(response: 0.38, dampingFraction: 0.88),
-                   value: showInfo)
+        .animation(.tapSelect, value: showInfo)
+        .appAppearance()
+        .buttonStyle(TapPressButtonStyle())
     }
 
     private func openInfo() {
