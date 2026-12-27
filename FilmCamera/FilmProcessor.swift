@@ -334,12 +334,16 @@ final class FilmProcessor {
                 "inputFalloff": 0.5])
         }
 
-        // 9) 总强度混合 + 封顶映射（Fu：拉到顶点也不能过）：
-        // 实际混合比例 effectiveStrength = UI 强度 × 0.65。
-        // UI 0-100% 不变；默认 UI 约 85-95% → 实际约 0.55-0.62 差异可辨，
-        // 满格 UI 100% → 实际 0.65 浓郁上限，不过艳、不发红、不失真。
-        // RGB 与 alpha 同比例缩放才是真混合；只缩 alpha 会过曝偏暖
-        let effectiveStrength = min(max(adj.strength, 0), 1.0) * 0.65
+        // 9) 总强度混合重映射（Fu 2026-12-27）：默认滑条在
+        // 约 2/3 处（66%）就有旧版 90 多的效果，右侧留加力。
+        // 分段线性：UI 0.66 -> 实际 0.6045（=旧 0.93×0.65，
+        // 默认效果不抬），UI 1.0 -> 实际 0.75 封顶（比旧满格
+        // 0.65 更强但仍不过艳）。各风格默认 0.64-0.68 实际
+        // 0.586-0.617，与旧默认 0.585-0.624 基本一致。
+        let uiStrength = min(max(adj.strength, 0), 1.0)
+        let effectiveStrength = uiStrength <= 0.66
+            ? uiStrength * 0.916
+            : 0.6045 + (uiStrength - 0.66) * 0.428
         if effectiveStrength < 0.999 {
             let k = effectiveStrength
             let faded = img.applyingFilter("CIColorMatrix", parameters: [

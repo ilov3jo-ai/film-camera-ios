@@ -4,6 +4,7 @@ import CoreLocation
 import ImageIO
 import UIKit
 import PhotosUI
+import AVKit
 
 /// 拍后编辑页：RAW/JPEG/APP 相册选图统一入口，保存回 APP 内相册。
 /// 布局固定（整体收缩协调）：图片下移、取消/保存/风格标题下移不压
@@ -32,6 +33,11 @@ struct EditView: View {
     @State private var showsPalette = false
     /// 玻璃形变命名空间（面板切换液态形变）
     @Namespace private var glassNamespace
+    /// 编辑图缩放/平移（看颗粒细节）：双击复位，放大时渲染升采样
+    @State private var editScale: CGFloat = 1
+    @State private var editBaseScale: CGFloat = 1
+    @State private var editOffset: CGSize = .zero
+    @State private var editBaseOffset: CGSize = .zero
 
     init(capture: CapturedPhoto, cubeCache: [String: CubeLUT],
          stock: FilmStock, adj: FilmAdjustments) {
@@ -51,8 +57,20 @@ struct EditView: View {
                let value = props[kCGImagePropertyOrientation] as? Int {
                 orientation = Int32(value)
             }
+            // CIRAWFilter 输出方向与 DNG EXIF 不总一致：竖拍
+            // 成片是竖图、RAW 解码却是横图时以成片宽高比为准
+            // 补转 90°（Fu 截图：编辑页 RAW 横着）。方向已对
+            // 时不转，防双转。
+            var orientedRaw = output.oriented(forExifOrientation: orientation)
+            let ref = capture.orientedImage.extent
+            let rawExtent = orientedRaw.extent
+            if ref.width > 0, ref.height > 0,
+               (rawExtent.width > rawExtent.height) != (ref.width > ref.height) {
+                orientedRaw = orientedRaw.oriented(
+                    forExifOrientation: orientation == 8 ? 8 : 6)
+            }
             // RAW 解码偏暗，补曝光接近原相机亮度
-            decoded = output.oriented(forExifOrientation: orientation)
+            decoded = orientedRaw
                 .applyingFilter("CIExposureAdjust",
                                 parameters: [kCIInputEVKey: 0.35])
         } else {
@@ -326,6 +344,11 @@ struct EditView: View {
                 Image(uiImage: previewImage)
                     .resizable().scaledToFit()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .scaleEffect(editScale)
+                    .offset(editOffset)
+                    .gesture(editZoomGesture)
+                    .simultaneousGesture(editPanGesture)
+                    .onTapGesture(count: 2) { toggleEditZoom() }
             } else {
                 ProgressView().tint(Color.appPrimaryText)
             }
@@ -371,6 +394,57 @@ struct EditView: View {
                 .padding(.horizontal, 16).padding(.top, 12)
             }
         }
+    }
+
+    private var editZoomGesture: some Gesture {
+        MagnificationGesture()
+            .onChanged { value in
+                editScale = min(max(editBaseScale * value, 1), 6)
+                editOffset = clampedEditOffset(editOffset)
+            }
+            .onEnded { _ in
+                editBaseScale = editScale
+                if editScale <= 1.01 { resetEditZoom() }
+                else { scheduleRender() }
+            }
+    }
+
+    private var editPanGesture: some Gesture {
+        DragGesture(minimumDistance: 8)
+            .onChanged { value in
+                guard editScale > 1.01 else { return }
+                editOffset = clampedEditOffset(CGSize(
+                    width: editBaseOffset.width + value.translation.width,
+                    height: editBaseOffset.height + value.translation.height))
+            }
+            .onEnded { _ in editBaseOffset = editOffset }
+    }
+
+    private func clampedEditOffset(_ proposed: CGSize) -> CGSize {
+        let maxX = 220 * max(editScale - 1, 0)
+        let maxY = 300 * max(editScale - 1, 0)
+        return CGSize(width: min(max(proposed.width, -maxX), maxX),
+                      height: min(max(proposed.height, -maxY), maxY))
+    }
+
+    private func toggleEditZoom() {
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            if editScale > 1.01 {
+                editScale = 1; editOffset = .zero
+            } else {
+                editScale = 2.5
+            }
+        }
+        editBaseScale = editScale
+        editBaseOffset = editOffset
+        if editScale > 1.01 { scheduleRender() }
+    }
+
+    private func resetEditZoom() {
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            editScale = 1; editOffset = .zero
+        }
+        editBaseScale = 1; editBaseOffset = .zero
     }
 
     // MARK: 质感+颗粒（与拍摄页同一原生形式）
@@ -472,11 +546,13 @@ struct EditView: View {
         renderTask?.cancel()
         let base = baseImage
         let currentStock = stock, currentAdj = adj, lut = cubeLUT
+        let zoomed = editScale > 1.01
         renderTask = Task.detached(priority: .userInitiated) {
             try? await Task.sleep(nanoseconds: 60_000_000)
             guard !Task.isCancelled else { return }
             var image = base
-            let maxWidth: CGFloat = 1400
+            // 放大看颗粒时升采样渲染，细节真实不糊
+            let maxWidth: CGFloat = zoomed ? 2600 : 1400
             if image.extent.width > maxWidth {
                 let scale = maxWidth / image.extent.width
                 image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -647,6 +723,12 @@ struct AlbumView: View {
     /// 每帧重绘 = 滚动卡顿不跟手；盒子赋值不触发 SwiftUI 刷新，
     /// 下拉手势起手时读当前值即可。
     @State private var scrollBox = AlbumScrollBox()
+    /// 长按滑动拖选：格子 frame 表 + 锚点/模式/拖选前选中集
+    @State private var cellFrames: [String: CGRect] = [:]
+    @State private var dragSelecting = false
+    @State private var dragAnchorIndex: Int?
+    @State private var dragSelectMode = true
+    @State private var dragBaseSelection: Set<String> = []
     @State private var albumPullStartOffsetY: CGFloat?
     @State private var albumPullOffset: CGFloat = 0
 
@@ -938,6 +1020,7 @@ struct AlbumView: View {
             .padding(28)
             Spacer()
         } else {
+            ScrollViewReader { proxy in
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 3) {
                     ForEach(items, id: \.path) { url in
@@ -962,6 +1045,13 @@ struct AlbumView: View {
                             .accessibilityAddTraits(
                                 isSelecting && selectedPaths.contains(url.path)
                                 ? [.isButton, .isSelected] : .isButton)
+                            .id(url.path)
+                            .background(GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: AlbumCellFrameKey.self,
+                                    value: [url.path: geo.frame(
+                                        in: .named("albumGrid"))])
+                            })
                     }
                 }
                 .padding(.horizontal, 3)
@@ -976,9 +1066,98 @@ struct AlbumView: View {
             .onPreferenceChange(AlbumScrollOffsetKey.self) { value in
                 scrollBox.offsetY = value
             }
+            .coordinateSpace(name: "albumGrid")
+            .onPreferenceChange(AlbumCellFrameKey.self) { cellFrames = $0 }
+            .scrollDisabled(dragSelecting)
+            .gesture(dragSelectGesture(proxy: proxy))
+            }
             // 网格下方空白区也属 ScrollView 区域，下拉手势可达
             .background(Color.black)
             .contentShape(Rectangle())
+        }
+    }
+
+    /// 长按滑动拖选（系统相册式）：长按进多选并定锚点，
+    /// 滑动划过范围整段选/取消，近边缘自动滚动，震动反馈。
+    private func dragSelectGesture(proxy: ScrollViewProxy) -> some Gesture {
+        LongPressGesture(minimumDuration: 0.35)
+            .sequenced(before: DragGesture(minimumDistance: 0,
+                                          coordinateSpace: .named("albumGrid")))
+            .onChanged { value in
+                guard !isExportingBatch else { return }
+                switch value {
+                case .second(true, let drag?):
+                    if !dragSelecting {
+                        guard let index = indexAt(drag.startLocation)
+                        else { return }
+                        dragSelecting = true
+                        isSelecting = true
+                        dragAnchorIndex = index
+                        dragSelectMode = !selectedPaths.contains(items[index].path)
+                        dragBaseSelection = selectedPaths
+                        applyDragSelection(to: index)
+                        Haptics.impact(.medium)
+                    } else if let index = indexAt(drag.location) {
+                        applyDragSelection(to: index)
+                    }
+                    autoScrollIfNeeded(location: drag.location, proxy: proxy)
+                default:
+                    break
+                }
+            }
+            .onEnded { _ in
+                dragSelecting = false
+                dragAnchorIndex = nil
+            }
+    }
+
+    private func indexAt(_ point: CGPoint) -> Int? {
+        // frame 表在网格坐标系；找不到精确格子时取最近中心
+        if let hit = cellFrames.first(where: { $0.value.contains(point) }),
+           let index = items.firstIndex(where: { $0.path == hit.key }) {
+            return index
+        }
+        var best: (Int, CGFloat)?
+        for (path, frame) in cellFrames {
+            guard let index = items.firstIndex(where: { $0.path == path })
+            else { continue }
+            let dx = frame.midX - point.x, dy = frame.midY - point.y
+            let dist = dx * dx + dy * dy
+            if best == nil || dist < best!.1 { best = (index, dist) }
+        }
+        return best?.0
+    }
+
+    private func applyDragSelection(to index: Int) {
+        guard let anchor = dragAnchorIndex else { return }
+        let range = min(anchor, index)...max(anchor, index)
+        var next = dragBaseSelection
+        for i in range where items.indices.contains(i) {
+            if dragSelectMode { next.insert(items[i].path) }
+            else { next.remove(items[i].path) }
+        }
+        if next != selectedPaths {
+            selectedPaths = next
+            Haptics.impact(.light)
+        }
+    }
+
+    private func autoScrollIfNeeded(location: CGPoint,
+                                    proxy: ScrollViewProxy) {
+        // 近上下边缘滚到当前拖选端点行，拖选可跨屏
+        guard let index = indexAt(location),
+              items.indices.contains(index) else { return }
+        let frames = cellFrames.values
+        guard let minY = frames.map(\.minY).min(),
+              let maxY = frames.map(\.maxY).max() else { return }
+        if location.y < minY + 70 {
+            withAnimation(.easeOut(duration: 0.25)) {
+                proxy.scrollTo(items[index].path, anchor: .top)
+            }
+        } else if location.y > maxY - 70 {
+            withAnimation(.easeOut(duration: 0.25)) {
+                proxy.scrollTo(items[index].path, anchor: .bottom)
+            }
         }
     }
 
@@ -1135,7 +1314,11 @@ private struct AlbumThumbnailView: View {
         Color.appFill.opacity(0.08)
             .aspectRatio(1, contentMode: .fit)
             .overlay {
-                if let image {
+                if livePlaying, let livePlayer {
+                    VideoPlayer(player: livePlayer)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .allowsHitTesting(false)
+                } else if let image {
                     Image(uiImage: image)
                         .resizable().scaledToFill()
                 } else {
@@ -1228,6 +1411,14 @@ private struct AlbumScrollOffsetKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = nextValue()
+    }
+}
+
+private struct AlbumCellFrameKey: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect],
+                       nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
     }
 }
 
@@ -1548,12 +1739,25 @@ private struct PhotoViewerPage: View {
     @State private var loadFailed = false
     /// 本次拖动已触发上滑信息卡，防重复触发
     @State private var swipeUpTriggered = false
+    /// Live 长按播放：配对 .MOV 播放器，按住播松开停回静图
+    @State private var livePlayer: AVPlayer?
+    @State private var livePlaying = false
+    private var liveURL: URL? {
+        let candidate = url.deletingPathExtension()
+            .appendingPathExtension("MOV")
+        return FileManager.default.fileExists(atPath: candidate.path)
+            ? candidate : nil
+    }
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 Color.clear
-                if let image {
+                if livePlaying, let livePlayer {
+                    VideoPlayer(player: livePlayer)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .allowsHitTesting(false)
+                } else if let image {
                     Image(uiImage: image)
                         .resizable().scaledToFit()
                         .frame(width: geo.size.width, height: geo.size.height)
@@ -1565,11 +1769,27 @@ private struct PhotoViewerPage: View {
                         .simultaneousGesture(magnificationGesture(
                             container: geo.size, image: image))
                         .onTapGesture(count: 2) { toggleZoom() }
+                        .gesture(livePressGesture)
                 } else if loadFailed {
                     Text("这张照片无法读取")
                         .font(.footnote).foregroundStyle(Color.appPrimaryText.opacity(0.85))
                 } else {
                     ProgressView().tint(Color.appPrimaryText)
+                }
+                if liveURL != nil {
+                    VStack {
+                        HStack {
+                            Label("LIVE", systemImage: "livephoto")
+                                .font(.caption2.bold())
+                                .foregroundStyle(Color.appPrimaryText)
+                                .padding(.horizontal, 9).padding(.vertical, 5)
+                                .liquidGlass(cornerRadius: 999)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 18).padding(.top, 64)
+                    .allowsHitTesting(false)
                 }
                 if scale > 1.01 {
                     VStack {
@@ -1591,8 +1811,34 @@ private struct PhotoViewerPage: View {
         .task(id: url.path) { await loadImage() }
         .onChange(of: isCurrent) { _, current in
             // 滑走即复位：回来是 1 倍全图，分页锁也随之释放
-            if !current { resetZoom() }
+            if !current { resetZoom(); stopLive() }
         }
+        .onDisappear { stopLive() }
+    }
+
+    private var livePressGesture: some Gesture {
+        LongPressGesture(minimumDuration: 0.3)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .onChanged { value in
+                if case .second(true, _) = value { startLive() }
+            }
+            .onEnded { _ in stopLive() }
+    }
+
+    private func startLive() {
+        guard scale <= 1.01, let liveURL, !livePlaying else { return }
+        if livePlayer == nil {
+            livePlayer = AVPlayer(url: liveURL)
+        }
+        livePlayer?.seek(to: .zero)
+        livePlayer?.play()
+        livePlaying = true
+        Haptics.impact(.light)
+    }
+
+    private func stopLive() {
+        livePlayer?.pause()
+        livePlaying = false
     }
 
     private func resetZoom() {
@@ -1636,6 +1882,21 @@ private struct PhotoViewerPage: View {
     private func dragGesture(container: CGSize, image: UIImage) -> some Gesture {
         DragGesture(minimumDistance: 24)
             .onChanged { value in
+                if liveURL != nil {
+                    VStack {
+                        HStack {
+                            Label("LIVE", systemImage: "livephoto")
+                                .font(.caption2.bold())
+                                .foregroundStyle(Color.appPrimaryText)
+                                .padding(.horizontal, 9).padding(.vertical, 5)
+                                .liquidGlass(cornerRadius: 999)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 18).padding(.top, 64)
+                    .allowsHitTesting(false)
+                }
                 if scale > 1.01 {
                     // 放大时拖动 = 平移看其他区域，夹在边界内；
                     // 父级已锁分页，横拖到边缘也不切页
@@ -1660,6 +1921,21 @@ private struct PhotoViewerPage: View {
             }
             .onEnded { value in
                 swipeUpTriggered = false
+                if liveURL != nil {
+                    VStack {
+                        HStack {
+                            Label("LIVE", systemImage: "livephoto")
+                                .font(.caption2.bold())
+                                .foregroundStyle(Color.appPrimaryText)
+                                .padding(.horizontal, 9).padding(.vertical, 5)
+                                .liquidGlass(cornerRadius: 999)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 18).padding(.top, 64)
+                    .allowsHitTesting(false)
+                }
                 if scale > 1.01 {
                     baseOffset = offset
                 } else if dismissOffset > 110

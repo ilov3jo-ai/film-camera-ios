@@ -22,7 +22,12 @@ enum PhotoResolution: Int, CaseIterable, Identifiable {
 /// 视频映射整体减弱一档（Fu 2026-12-27：视频三级区别不明显、
 /// 整体太强）：off / standard / cinematic / cinematicExtended，
 /// 相邻档物理差距拉开；不支持的镜头/格式系统自动降级并 toast。
-/// 三条连接（预览/照片 Live/视频 movie）统一应用所选等级。
+/// 连接分工（防抖优先策略）：照片模式 Live 开时只有照片 Live
+/// 连接上所选等级，预览/movie 连接防抖关，管线资源全让给 Live；
+/// 视频模式预览/movie 连接上减弱映射，照片连接关。绝不靠封顶/
+/// 关闭照片防抖来保 Live——宁可降像素档搜真支持强防抖的 format，
+/// 搜不到就发布 liveStabilizationUnavailable 让 UI 隐藏照片防抖
+/// 控制（视频防抖不受影响）。
 enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
     case off = 0, level1 = 1, level2 = 2, level3 = 3
     var id: Int { rawValue }
@@ -63,6 +68,19 @@ enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
         case .standard, .cinematic: self = .level1
         case .cinematicExtended: self = .level2
         default: self = .off
+        }
+    }
+    /// 防抖模式物理强度排序（比较 active 是否达到所选档用；
+    /// .auto 是系统自选、不算任何一档，排 0 不冒充生效）
+    static func rank(of mode: AVCaptureVideoStabilizationMode) -> Int {
+        if #available(iOS 18.0, *), mode == .cinematicExtendedEnhanced {
+            return 4
+        }
+        switch mode {
+        case .standard: return 1
+        case .cinematic: return 2
+        case .cinematicExtended: return 3
+        default: return 0
         }
     }
     /// 视频实际档位反查（与 videoMode 对应）
@@ -272,11 +290,20 @@ final class CameraManager: NSObject, ObservableObject {
     /// 当前模拟光圈 f 值（ContentView 需把 adj.aperture 同步进来，
     /// 见 setAperture）：<7.9 时优先选支持深度的 device/format
     @Published var aperture: Double = 8.0
-    /// 防抖等级（默认一级），切换不中断预览；预览/照片/视频三条连接都生效
+    /// 防抖等级（默认二级），切换不中断预览；照片模式只作用于
+    /// 照片 Live 连接，视频模式作用于预览/movie 连接
     @Published var stabilization: LiveStabilizationLevel = .level2
-    /// 实际生效防抖（封顶/连接不支持时低于偏好档）：顶栏图标
-    /// 显示这个，不拿偏好档冒充实际档。
+    /// 实际生效防抖：恒由成片连接的 activeVideoStabilizationMode
+    /// 反查发布（照片模式看 photoLive、视频模式看 movie），
+    /// 不拿偏好/preferred 档冒充实际档，顶栏图标显示这个。
     @Published var actualStabilization: LiveStabilizationLevel = .off
+    /// 照片 Live 强防抖不可用：Live 开且防抖非关时，已穷尽
+    /// （有界）搜索支持 cinematicExtended/Enhanced 且支持 Live
+    /// 的 format（降像素档/降质量优先都试过），仍无一能让
+    /// photoLive 连接 active 防抖非 off。UI 据此隐藏照片模式
+    /// 防抖控制/图标；视频模式防抖与此无关，照常显示。
+    /// Live 关或防抖选关闭时为 false（控制需保留供用户开启）。
+    @Published var liveStabilizationUnavailable = false
     /// 预览帧宽高比（竖屏 <1）：点按对焦把取景框坐标换算到
     /// 成片坐标时扣除 aspect-fill 裁切，点哪对哪。
     @Published var previewAspect: CGFloat = 0.75
@@ -368,10 +395,9 @@ final class CameraManager: NSObject, ObservableObject {
     private var queueMirrorFront = true
     private var queueLiveEnabled = true
     private var queueAperture: Double = 8.0
-    /// 实际生效像素档（Live/深度约束下可能低于用户偏好 queueResolution）
+    /// 实际生效像素档（Live/深度/强防抖约束下可能低于用户偏好
+    /// queueResolution；防抖优先，宁降像素不降防抖）
     private var actualPhotoTier: PhotoResolution = .mp24
-    /// 为启用 Live 而对照片连接防抖的封顶（nil=不封顶）；预览连接不受影响
-    private var photoStabilizationCap: LiveStabilizationLevel?
     /// 当前是否在用虚拟深度 device（LiDAR/三摄/双摄/TrueDepth）
     private var usingDepthDevice = false
     private var isReconciling = false
@@ -680,10 +706,12 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 实际生效防抖（会话队列读，Fu 定版联动）：
-    /// - 照片模式：Live 开防抖才生效，Live 关防抖关闭；
+    /// 应应用的防抖等级（会话队列读，Fu 定版联动）：
+    /// - 照片模式：Live 开且非 RAW 防抖才生效，否则关闭；
     /// - 视频模式：防抖恒生效（与 Live 无关），4K60 封顶二级
     ///   （视频映射减弱后二级=cinematic，与旧封顶物理档一致）。
+    /// 这是偏好侧等级；实际生效看 actualStabilization
+    /// （由连接 active 模式反查，不拿此值冒充）。
     private var effectiveStabilization: LiveStabilizationLevel {
         if queueVideoMode {
             if queueVideoFormat == .uhd60,
@@ -692,12 +720,13 @@ final class CameraManager: NSObject, ObservableObject {
             }
             return queueStabilization
         }
-        return queueLiveEnabled ? queueStabilization : .off
+        return queueLiveEnabled && !queueRawEnabled
+            ? queueStabilization : .off
     }
 
     /// Live 开关统一入口：不只翻开关。开启时在最终配置下重新探针，
-    /// 不支持则自动搜真支持的 format+maxPhotoDimensions（必要时
-    /// 降像素档/封顶照片防抖/降质量优先，见 reconcilePhotoFeatures），
+    /// 不支持则自动搜支持强防抖且支持 Live 的 format（必要时
+    /// 降像素档/降质量优先，绝不降防抖，见 reconcilePhotoFeatures），
     /// 并明确 toast 实际结果；关闭时恢复用户像素档。
     /// Live 含声音需麦克风输入（Apple 文档）：首次开启且未决定时
     /// 请求权限，拒绝则 Live 无声但仍可拍，日志明示。
@@ -817,7 +846,9 @@ final class CameraManager: NSObject, ObservableObject {
                 }
             }
         }
-        // 防抖：三条连接统一应用所选等级（4K60 封顶二级）
+        // 防抖：照片模式只上 photoLive 连接、预览关（视频模式
+        // 预览/movie 上减弱映射，4K60 封顶二级）；最终档位由
+        // 随后 reconcile 在开 Live 前定版并验证 active
         applyStabilization(effectiveStabilization, notify: false)
         session.commitConfiguration()
         // 最终配置（format/maxPhotoDimensions/防抖/质量优先/输出集合
@@ -849,6 +880,20 @@ final class CameraManager: NSObject, ObservableObject {
         /// 该 format 是否带深度格式（supportedDepthDataFormats 非空；
         /// Apple 无 isDepthDataSupported 这种 per-format 布尔属性）
         var depthCapable: Bool { !format.supportedDepthDataFormats.isEmpty }
+        /// 该 format 是否支持强防抖（cinematicExtended，或 iOS 18+
+        /// 的 cinematicExtendedEnhanced）：Live 防抖优先搜索的
+        /// 入场条件，不支持的 format 再高像素也不试。
+        var strongStabilizationCapable: Bool {
+            if format.isVideoStabilizationModeSupported(.cinematicExtended) {
+                return true
+            }
+            // Enhanced 为 iOS 18+，部署目标 iOS 17 必须可用性判断
+            if #available(iOS 18.0, *) {
+                return format.isVideoStabilizationModeSupported(
+                    .cinematicExtendedEnhanced)
+            }
+            return false
+        }
     }
 
     /// 按像素档位生成候选：在带可用视频流（预览/Live 需要 ≥1280×720）
@@ -907,6 +952,11 @@ final class CameraManager: NSObject, ObservableObject {
             let aHigh = $0.format.isHighPhotoQualitySupported
             let bHigh = $1.format.isHighPhotoQualitySupported
             if aHigh != bHigh { return aHigh }
+            // 防抖优先：同等条件下支持强防抖的 format 排前，
+            // 初始 format/搜索都先试能让 Live 防抖真生效的
+            if $0.strongStabilizationCapable != $1.strongStabilizationCapable {
+                return $0.strongStabilizationCapable
+            }
             return $0.score < $1.score
         }
         return scored
@@ -1121,20 +1171,67 @@ final class CameraManager: NSObject, ObservableObject {
         BootLog.write("live audio input added")
     }
 
-    /// 最终配置探针：连接方向/镜像、防抖（含照片连接封顶）、
-    /// 深度/Live 开关全部定版后再读 supported，并复核开启后
-    /// 是否被对方翻转。两者都要时两种开启顺序都试。
-    /// 会话队列、已 beginConfiguration 时调用。
-    private func probeFinalConfiguration(wantLive: Bool, wantDepth: Bool,
-                                         context: String) -> Bool {
+    /// 最终配置探针结果：Live/深度是否真开启 + photoLive 连接
+    /// commit 后实际生效的防抖模式（调用方据此判定强防抖是否
+    /// 真生效，active 为 off 即该 format 不合格，继续搜下一个）
+    private struct ProbeResult {
+        var liveOK: Bool
+        var depthOK: Bool
+        var activeStabilizationMode: AVCaptureVideoStabilizationMode
+        var ok: Bool { liveOK && depthOK }
+    }
+
+    /// photoLive 连接当前 active 防抖（无连接/不支持恒 off）
+    private var photoLiveActiveStabilizationMode: AVCaptureVideoStabilizationMode {
+        guard let conn = photoOutput.connection(with: .video),
+              conn.isVideoStabilizationSupported else { return .off }
+        return conn.activeVideoStabilizationMode
+    }
+
+    /// 最终配置探针：连接方向/镜像、防抖、深度/Live 开关全部
+    /// 定版后再读 supported，并复核开启后是否被对方翻转；
+    /// 两者都要时两种开启顺序都试。
+    /// 防抖顺序硬约束：preferredVideoStabilizationMode 必须在
+    /// 启用 Live 之前设定（Live 已开时改 preferred 系统可能
+    /// 不采纳，active 恒 off）。resetLive=true（搜索换 format
+    /// 时）或 preferred 档位将变化时，先关 Live 再设 preferred，
+    /// commit 后复核 preferred 未被事务重置（重置了就在开
+    /// Live 前重设），最后才开 Live 并读 active 验证。
+    /// 快速路径 preferred 不变时不关 Live，不打断 Live 预录
+    /// 缓冲、不给快门加延迟。会话队列、已 beginConfiguration
+    /// 时调用；返回时已重新 begin，reconcile 末尾统一 commit。
+    private func probeFinalConfiguration(
+        wantLive: Bool, wantDepth: Bool, context: String,
+        resetLive: Bool = false,
+        stabilizationLevel: LiveStabilizationLevel? = nil) -> ProbeResult {
+        let photoConn = photoOutput.connection(with: .video)
+        // 本次探针不带 Live 时照片连接防抖关（深度单独搜索/
+        // RAW/静态不给管线添强防抖负担，免得翻转深度支持）；
+        // stabilizationLevel 显式传 off 是强防抖无解后保 Live
+        // 的降级探针，同样不给管线添负担
+        let probeLevel = stabilizationLevel
+            ?? (wantLive ? effectiveStabilization
+                         : LiveStabilizationLevel.off)
+        let desiredMode = probeLevel.mode
+        let preferredWillChange = photoConn.map {
+            $0.isVideoStabilizationSupported
+                && $0.preferredVideoStabilizationMode != desiredMode
+        } ?? false
+        if wantLive, resetLive || preferredWillChange {
+            photoOutput.isLivePhotoCaptureEnabled = false
+        }
         applyConnectionSettings()
-        applyStabilization(effectiveStabilization, notify: false)
+        applyStabilization(probeLevel, notify: false, quiet: true)
         // 关键：supported 反映已提交的管线。旧版在 begin/commit
         // 事务未提交时逐个探针，format/maxPhotoDimensions 还没
         // 真正生效，读到的恒是旧/未定配置。先 commit 再探针，
         // 探完重新 begin，reconcile 末尾统一 commit 配平。
         session.commitConfiguration()
-        func enableAndVerify(depthFirst: Bool) -> Bool {
+        // commit 可能把连接 preferred 重置回系统默认：趁 Live
+        // 还没开重申一次（applyStabilization 只在档位不同时
+        // 才赋值，不打断已生效的管线）
+        applyStabilization(probeLevel, notify: false, quiet: true)
+        func enableAndVerify(depthFirst: Bool) -> ProbeResult {
             // 人像抠图只在深度模式尝试开启；不支持不影响深度判定
             photoOutput.isPortraitEffectsMatteDeliveryEnabled =
                 wantDepth && photoOutput.isPortraitEffectsMatteDeliverySupported
@@ -1162,27 +1259,37 @@ final class CameraManager: NSObject, ObservableObject {
             let depthOK = !wantDepth
                 || (photoOutput.isDepthDataDeliverySupported
                     && photoOutput.isDepthDataDeliveryEnabled)
-            BootLog.write("probe \(context) depthFirst=\(depthFirst) maxPhoto=\(photoOutput.maxPhotoDimensions.width)x\(photoOutput.maxPhotoDimensions.height) liveSupported=\(photoOutput.isLivePhotoCaptureSupported) liveEnabled=\(photoOutput.isLivePhotoCaptureEnabled) depthSupported=\(photoOutput.isDepthDataDeliverySupported) depthEnabled=\(photoOutput.isDepthDataDeliveryEnabled) quality=\(photoOutput.maxPhotoQualityPrioritization.rawValue) photoStabCap=\(String(describing: photoStabilizationCap?.label)) movieInSession=\(session.outputs.contains(movieOutput)) proRAWEnabled=\(photoOutput.isAppleProRAWEnabled)")
-            return liveOK && depthOK
+            let activeMode = photoLiveActiveStabilizationMode
+            BootLog.write("probe \(context) depthFirst=\(depthFirst) maxPhoto=\(photoOutput.maxPhotoDimensions.width)x\(photoOutput.maxPhotoDimensions.height) liveSupported=\(photoOutput.isLivePhotoCaptureSupported) liveEnabled=\(photoOutput.isLivePhotoCaptureEnabled) depthSupported=\(photoOutput.isDepthDataDeliverySupported) depthEnabled=\(photoOutput.isDepthDataDeliveryEnabled) quality=\(photoOutput.maxPhotoQualityPrioritization.rawValue) stabPreferred=\(photoConn?.preferredVideoStabilizationMode.rawValue ?? -1) stabActive=\(activeMode.rawValue) previewStabActive=\(videoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) movieInSession=\(session.outputs.contains(movieOutput)) proRAWEnabled=\(photoOutput.isAppleProRAWEnabled)")
+            return ProbeResult(liveOK: liveOK, depthOK: depthOK,
+                               activeStabilizationMode: activeMode)
         }
-        let ok = enableAndVerify(depthFirst: true)
-            || (wantLive && wantDepth && {
-                photoOutput.isLivePhotoCaptureEnabled = false
-                photoOutput.isDepthDataDeliveryEnabled = false
-                return enableAndVerify(depthFirst: false)
-            }())
+        var result = enableAndVerify(depthFirst: true)
+        if !result.ok, wantLive, wantDepth {
+            photoOutput.isLivePhotoCaptureEnabled = false
+            photoOutput.isDepthDataDeliveryEnabled = false
+            result = enableAndVerify(depthFirst: false)
+        }
         session.beginConfiguration()
-        return ok
+        return result
     }
 
     /// Live/深度统一重配（会话队列调用，自带 begin/commit，
-    /// 调用方不要再包事务）：在最终配置下探针，不支持则按
-    /// 像素档从高到低搜真支持的 format+maxPhotoDimensions，
-    /// 每档依次尝试原防抖/原质量、照片防抖封顶关闭、质量优先
-    /// 降 balanced、降 speed。深度与 Live 不能同开时保留深度
-    /// （光圈是用户刚拨的显式意图）并 toast 明示 Live 暂停；
-    /// 深度无解时保留 Live、虚化回退人像分割并 toast。
-    /// 绝不假装支持：结果发布到 livePhotoSupported/depthSupported。
+    /// 调用方不要再包事务）：防抖优先策略——Live 开且防抖非关
+    /// 时，只搜支持 cinematicExtended/Enhanced 的 format，
+    /// 逐个激活后在最终配置下探针 Live/深度，并验证 commit 后
+    /// photoLive 连接 active 防抖真生效；active 为 off 就试
+    /// 下一个 format/降像素档/降质量优先，绝不靠封顶或关闭
+    /// 照片防抖保 Live。优先要 active 达到所选档，穷尽后才
+    /// 接受 active 非 off 的弱一档候选（actualStabilization
+    /// 如实显示弱档）。搜索有界：每像素档每质量阶段最多探针
+    /// 6 个唯一候选、单次搜索最多 54 次探针，截断与穷尽都
+    /// 记 BootLog。深度与 Live 不能同开时保留深度（光圈是
+    /// 用户刚拨的显式意图）并 toast 明示 Live 暂停；深度
+    /// 无解时保留 Live、虚化回退人像分割并 toast。
+    /// 绝不假装支持：结果发布到 livePhotoSupported/
+    /// depthSupported，强防抖彻底无解发布
+    /// liveStabilizationUnavailable 供 UI 隐藏照片防抖控制。
     @discardableResult
     private func reconcilePhotoFeatures(reason: String, notify: Bool,
                                         forceSearch: Bool) -> (live: Bool, depth: Bool) {
@@ -1197,7 +1304,12 @@ final class CameraManager: NSObject, ObservableObject {
         defer { isReconciling = false }
         let wantLive = queueLiveEnabled && !queueRawEnabled
         let wantDepth = queueAperture < 7.9 && !queueRawEnabled && !currentUltraWide
-        BootLog.write("reconcile begin reason=\(reason) wantLive=\(wantLive) wantDepth=\(wantDepth) aperture=\(queueAperture) resolution=\(queueResolution.label) actualTier=\(actualPhotoTier.label) raw=\(queueRawEnabled) ultraWide=\(currentUltraWide) device=\(currentDevice.deviceType.rawValue)")
+        // Live 开且防抖非关才要求强防抖真生效；Live 关/防抖关/
+        // RAW 时不搜防抖，liveStabilizationUnavailable 保持 false
+        let requireStabilization = wantLive && queueStabilization != .off
+        let desiredMode = queueStabilization.mode
+        let desiredRank = LiveStabilizationLevel.rank(of: desiredMode)
+        BootLog.write("reconcile begin reason=\(reason) wantLive=\(wantLive) wantDepth=\(wantDepth) aperture=\(queueAperture) resolution=\(queueResolution.label) actualTier=\(actualPhotoTier.label) raw=\(queueRawEnabled) ultraWide=\(currentUltraWide) device=\(currentDevice.deviceType.rawValue) stab=\(queueStabilization.label) desiredStabMode=\(desiredMode.rawValue) requireStab=\(requireStabilization)")
 
         session.beginConfiguration()
         if session.sessionPreset != .photo {
@@ -1247,61 +1359,165 @@ final class CameraManager: NSObject, ObservableObject {
 
         // 快速路径：当前最终配置已满足且档位已是偏好档（或非强制
         // 搜索时已降档满足），只探针不重搜——拍照前兜底走这里，
-        // 不给快门加延迟。
-        let satisfiedNow = probeFinalConfiguration(
+        // 不给快门加延迟。强制搜索时 active 弱于所选档不走快速
+        // 路径，继续搜能达所选档的 format（降像素也搜）；拍照前
+        // 非强制时 Live 本身可用但 active 为 off 也接受（标志已
+        // 发布、图标如实关闭），不在快门前穷尽搜索拖慢拍摄，
+        // 下次强制重配（切档/换镜头/开关 Live）再搜。
+        let current = probeFinalConfiguration(
             wantLive: wantLive, wantDepth: wantDepth,
             context: "\(reason)/current")
-        if satisfiedNow, !swappedDevice,
-           !forceSearch || actualPhotoTier == queueResolution {
+        let currentStabOK = !requireStabilization
+            || current.activeStabilizationMode != .off
+        let currentStabMeetsDesired = !requireStabilization
+            || LiveStabilizationLevel.rank(
+                of: current.activeStabilizationMode) >= desiredRank
+        if current.ok, !swappedDevice,
+           !forceSearch || (actualPhotoTier == queueResolution
+                            && currentStabMeetsDesired),
+           currentStabOK || !forceSearch {
             session.commitConfiguration()
-            // 重配/换 format 后连接档位会被系统重置，必须在
-            // commit 后重申防抖——旧版只在探针事务内设，commit
-            // 后实际档回落，Live 开了防抖不生效（Fu 反馈根源）
-            applyStabilization(effectiveStabilization, notify: false)
+            reassertStabilizationAfterCommit(
+                level: wantLive ? effectiveStabilization : .off,
+                wantLive: wantLive)
+            let unavailable = requireStabilization
+                && photoLiveActiveStabilizationMode == .off
+            publishLiveStabilizationUnavailable(unavailable)
             publishPhotoFeatureState()
-            BootLog.write("reconcile fast-path satisfied tier=\(actualPhotoTier.label)")
+            BootLog.write("reconcile fast-path satisfied tier=\(actualPhotoTier.label) stabActive=\(photoLiveActiveStabilizationMode.rawValue) liveStabilizationUnavailable=\(unavailable)")
             return (wantLive, wantDepth)
         }
 
-        // 降档搜索：档位从偏好往下，每档内逐级放宽防抖/质量。
-        func search(wantLive: Bool, wantDepth: Bool) -> PhotoResolution? {
+        // 当前配置快照：搜索全部失败时恢复它，不把原本能拍的
+        // Live/深度搜没（当前 format 可能不在候选表/预算内）
+        let fallbackFormat = device?.activeFormat
+        let fallbackDim = photoOutput.maxPhotoDimensions
+        let fallbackQuality = photoOutput.maxPhotoQualityPrioritization
+        let fallbackTier = actualPhotoTier
+        let fallbackWasOK = current.ok
+
+        // 有界穷尽搜索：像素档从偏好往下（防抖优先，宁降像素），
+        // 每档依次试质量优先 quality/balanced/speed（降质量不
+        // 降防抖）；要求强防抖时只试支持 Extended/Enhanced 的
+        // format，要求深度时只试带深度格式的 format。成功标准：
+        // Live/深度真开启且 active 防抖达到所选档；active 非
+        // off 但弱一档的候选先记下，全部搜完仍无达档者才回退
+        // 到其中最强的一个；active 为 off 直接试下一个。
+        func search(wantLive: Bool, wantDepth: Bool,
+                    requireStabilization: Bool? = nil) -> PhotoResolution? {
             guard let searchDevice = device else { return nil }
+            // requireStabilization=false 是强防抖穷尽后的保 Live
+            // 降级搜索：不筛强防抖 format、照片连接防抖关，
+            // Live 本身优先于静态图，标志照常发布隐藏控制
+            let searchRequireStab = requireStabilization
+                ?? (wantLive && queueStabilization != .off)
             let tiers = PhotoResolution.allCases
                 .filter { $0.rawValue <= queueResolution.rawValue }
                 .sorted { $0.rawValue > $1.rawValue }
+            let qualities: [AVCapturePhotoOutput.QualityPrioritization] =
+                [.quality, .balanced, .speed]
+            var probeCount = 0
+            var eligibleCount = 0
+            var triedKeys = Set<String>()
+            var bestRelaxed: (candidate: FormatCandidate,
+                              tier: PhotoResolution,
+                              quality: AVCapturePhotoOutput.QualityPrioritization,
+                              activeRank: Int)?
             for tier in tiers {
-                let candidates = Self.formatCandidates(
+                var candidates = Self.formatCandidates(
                     device: searchDevice, resolution: tier,
                     preferDepth: wantDepth)
+                if searchRequireStab {
+                    candidates = candidates.filter {
+                        $0.strongStabilizationCapable
+                    }
+                    // 支持所选档模式的 format 排前（同档内先试
+                    // 能达档的，sort 稳定保留原评分顺序）
+                    candidates.sort {
+                        let a = $0.format.isVideoStabilizationModeSupported(
+                            desiredMode)
+                        let b = $1.format.isVideoStabilizationModeSupported(
+                            desiredMode)
+                        return a && !b
+                    }
+                }
+                if wantDepth {
+                    candidates = candidates.filter { $0.depthCapable }
+                }
+                eligibleCount += candidates.count
                 guard !candidates.isEmpty else {
-                    BootLog.write("reconcile search tier=\(tier.label) no candidates")
+                    BootLog.write("reconcile search tier=\(tier.label) no candidates requireStab=\(searchRequireStab) wantDepth=\(wantDepth)")
                     continue
                 }
-                for stage in 0...3 {
-                    // 逐级放宽：1=防抖封顶一级(cinematic,原生Live档)
-                    // 2=防抖关+balanced 3=防抖关+speed
-                    photoStabilizationCap = stage == 1 ? .level1
-                        : stage >= 2 ? .off : nil
-                    photoOutput.maxPhotoQualityPrioritization =
-                        stage >= 3 ? .speed : stage >= 2 ? .balanced : .quality
-                    // 预算封顶：每候选探针都要 commit 重配管线，
-                    // 无上限搜索(旧48×4阶段×多档)在启动路径会把
-                    // 首帧拖到 watchdog。photo format 已排最前，
-                    // 每档每阶段最多试 12 个足够命中。
-                    for candidate in candidates.prefix(12) {
+                for (stage, quality) in qualities.enumerated() {
+                    photoOutput.maxPhotoQualityPrioritization = quality
+                    var triedThisStage = 0
+                    for candidate in candidates {
+                        // 有界：每档每阶段最多 6 个唯一候选、
+                        // 单次搜索最多 54 次探针（每探针都要
+                        // commit 重配管线，无上限会拖死启动）
+                        guard triedThisStage < 6, probeCount < 54 else {
+                            break
+                        }
+                        let key = "\(ObjectIdentifier(candidate.format))|\(candidate.dim.width)x\(candidate.dim.height)|\(stage)"
+                        guard !triedKeys.contains(key) else { continue }
+                        triedKeys.insert(key)
+                        triedThisStage += 1
+                        probeCount += 1
                         guard Self.applyCandidate(
                             candidate, to: searchDevice,
                             photoOutput: photoOutput,
                             preferDepth: wantDepth) else { continue }
-                        if probeFinalConfiguration(
+                        let probe = probeFinalConfiguration(
                             wantLive: wantLive, wantDepth: wantDepth,
-                            context: "\(reason)/tier\(tier.label)/stage\(stage)") {
-                            BootLog.write("reconcile search success tier=\(tier.label) stage=\(stage) dim=\(candidate.dim.width)x\(candidate.dim.height)")
+                            context: "\(reason)/tier\(tier.label)/stage\(stage)",
+                            resetLive: wantLive,
+                            stabilizationLevel: searchRequireStab
+                                ? nil : .off)
+                        guard probe.ok else { continue }
+                        if !searchRequireStab {
+                            BootLog.write("reconcile search success tier=\(tier.label) stage=\(stage) dim=\(candidate.dim.width)x\(candidate.dim.height) probes=\(probeCount)")
                             return tier
                         }
+                        let activeRank = LiveStabilizationLevel.rank(
+                            of: probe.activeStabilizationMode)
+                        if activeRank >= desiredRank {
+                            BootLog.write("reconcile search success tier=\(tier.label) stage=\(stage) dim=\(candidate.dim.width)x\(candidate.dim.height) stabActive=\(probe.activeStabilizationMode.rawValue) probes=\(probeCount)")
+                            return tier
+                        }
+                        if probe.activeStabilizationMode != .off,
+                           bestRelaxed == nil
+                            || activeRank > bestRelaxed!.activeRank {
+                            // 弱一档先记下不立即接受：更低像素档
+                            // 可能有达所选档的 format，防抖优先
+                            bestRelaxed = (candidate, tier, quality,
+                                           activeRank)
+                            BootLog.write("reconcile search relaxed candidate tier=\(tier.label) stage=\(stage) dim=\(candidate.dim.width)x\(candidate.dim.height) stabActive=\(probe.activeStabilizationMode.rawValue)")
+                        }
+                        // active 为 off：该 format 不合格，
+                        // 继续下一个 format/更低像素档
                     }
                 }
             }
+            // 穷尽仍无达所选档者：回退到 active 最强的弱一档
+            // 候选重新激活验证，非 off 才接受（图标如实弱档）
+            if let best = bestRelaxed {
+                photoOutput.maxPhotoQualityPrioritization = best.quality
+                if Self.applyCandidate(best.candidate, to: searchDevice,
+                                       photoOutput: photoOutput,
+                                       preferDepth: wantDepth) {
+                    let probe = probeFinalConfiguration(
+                        wantLive: wantLive, wantDepth: wantDepth,
+                        context: "\(reason)/relaxedBest",
+                        resetLive: wantLive)
+                    if probe.ok,
+                       probe.activeStabilizationMode != .off {
+                        BootLog.write("reconcile search relaxed success tier=\(best.tier.label) dim=\(best.candidate.dim.width)x\(best.candidate.dim.height) stabActive=\(probe.activeStabilizationMode.rawValue) probes=\(probeCount) eligible=\(eligibleCount)")
+                        return best.tier
+                    }
+                }
+            }
+            BootLog.write("reconcile search exhausted wantLive=\(wantLive) wantDepth=\(wantDepth) requireStab=\(searchRequireStab) eligible=\(eligibleCount) probes=\(probeCount)")
             return nil
         }
 
@@ -1315,14 +1531,21 @@ final class CameraManager: NSObject, ObservableObject {
             if tier != queueResolution {
                 message = wantDepth
                     ? "光圈深度已开启，像素自动降至 \(tier.label)（偏好 \(queueResolution.label)，光圈回 ƒ/8 恢复）"
-                    : "Live 已开启，像素自动降至 \(tier.label)（偏好 \(queueResolution.label)，关 Live 恢复）"
+                    : requireStabilization
+                        ? "Live 防抖已开启，像素自动降至 \(tier.label)（偏好 \(queueResolution.label)，关 Live 恢复）"
+                        : "Live 已开启，像素自动降至 \(tier.label)（偏好 \(queueResolution.label)，关 Live 恢复）"
             } else if notify, wantLive || wantDepth {
                 message = wantLive && wantDepth ? "Live + 系统深度已开启"
                     : wantLive ? "Live 已开启" : "系统深度已开启"
             }
-            if let cap = photoStabilizationCap, wantLive {
+            if requireStabilization,
+               LiveStabilizationLevel.rank(
+                   of: photoLiveActiveStabilizationMode) < desiredRank,
+               photoLiveActiveStabilizationMode != .off {
+                let actual = LiveStabilizationLevel(
+                    mode: photoLiveActiveStabilizationMode)
                 message = (message ?? "Live 已开启")
-                    + "；防抖已降级至\(cap.label)以启用 Live"
+                    + "；防抖实际\(actual.label)（当前镜头最高）"
             }
         } else if wantLive && wantDepth {
             // 两者不能同开：保留深度，Live 暂停并明示
@@ -1338,6 +1561,60 @@ final class CameraManager: NSObject, ObservableObject {
                 message = "当前镜头不支持系统深度，已保留 Live，虚化用人像分割"
             }
         }
+        if !resultLive && !resultDepth && fallbackWasOK,
+           wantLive || wantDepth, let fallbackFormat, let device {
+            // 恢复搜索前的可用配置：active 防抖为 off 时以防抖
+            // 关恢复 Live（标志发布、图标关闭），非 off 时按
+            // 所选档恢复（actual 如实弱档）
+            photoOutput.maxPhotoQualityPrioritization = fallbackQuality
+            if Self.applyCandidate(
+                FormatCandidate(format: fallbackFormat, dim: fallbackDim,
+                                score: 0),
+                to: device, photoOutput: photoOutput,
+                preferDepth: wantDepth) {
+                let probe = probeFinalConfiguration(
+                    wantLive: wantLive, wantDepth: wantDepth,
+                    context: "\(reason)/restoreCurrent",
+                    resetLive: wantLive,
+                    stabilizationLevel: requireStabilization
+                        && current.activeStabilizationMode == .off
+                        ? .off : nil)
+                if probe.ok {
+                    actualPhotoTier = fallbackTier
+                    resultLive = wantLive
+                    resultDepth = wantDepth
+                    message = wantLive
+                        ? !requireStabilization
+                            ? "Live 已开启"
+                            : probe.activeStabilizationMode == .off
+                                ? "Live 已开启（当前镜头强防抖不可用）"
+                                : "Live 已开启，防抖实际\(LiveStabilizationLevel(mode: probe.activeStabilizationMode).label)（当前镜头最高）"
+                        : "系统深度已开启"
+                    BootLog.write("reconcile restored current config tier=\(fallbackTier.label) stabActive=\(probe.activeStabilizationMode.rawValue)")
+                }
+            }
+        }
+        if !resultLive && !resultDepth && wantLive,
+           requireStabilization {
+            // 强防抖彻底无解：Live 本身优先于静态图，无防抖
+            // 搜 Live（深度能同开就同开），标志照常发布
+            if let tier = search(wantLive: true, wantDepth: wantDepth,
+                                 requireStabilization: false) {
+                actualPhotoTier = tier
+                resultLive = true
+                resultDepth = wantDepth
+                message = wantDepth
+                    ? "Live + 系统深度已开启（防抖不可用）"
+                    : "Live 已开启（防抖不可用）"
+            } else if wantDepth,
+                      let tier = search(wantLive: true, wantDepth: false,
+                                        requireStabilization: false) {
+                actualPhotoTier = tier
+                resultLive = true
+                photoOutput.isDepthDataDeliveryEnabled = false
+                message = "Live 已开启（防抖不可用），虚化用人像分割"
+            }
+        }
         if !resultLive && !resultDepth && !wantLive && !wantDepth {
             // 无 Live/深度需求但搜索无候选（极端）：恢复偏好档
             if let searchDevice = device {
@@ -1346,46 +1623,90 @@ final class CameraManager: NSObject, ObservableObject {
                                  preferLive: false, preferDepth: false)
             }
             actualPhotoTier = queueResolution
-            photoStabilizationCap = nil
             photoOutput.maxPhotoQualityPrioritization = .quality
             photoOutput.isLivePhotoCaptureEnabled = false
             photoOutput.isDepthDataDeliveryEnabled = false
             applyConnectionSettings()
-            applyStabilization(effectiveStabilization, notify: false)
+            applyStabilization(.off, notify: false, quiet: true)
         }
         if !resultLive && !resultDepth && (wantLive || wantDepth) {
-            // 全无解：停在偏好档最佳 format 静态拍摄，诚实提示
+            // 全无解：停在偏好档最佳 format 静态拍摄，诚实提示；
+            // 防抖不封顶也不假装，preferred 直接关、actual 关闭
             if let searchDevice = device {
                 Self.applyFormat(to: searchDevice, photoOutput: photoOutput,
                                  resolution: queueResolution,
                                  preferLive: false, preferDepth: false)
             }
             actualPhotoTier = queueResolution
-            photoStabilizationCap = nil
             photoOutput.maxPhotoQualityPrioritization = .quality
             photoOutput.isLivePhotoCaptureEnabled = false
             photoOutput.isDepthDataDeliveryEnabled = false
             applyConnectionSettings()
-            applyStabilization(effectiveStabilization, notify: false)
+            applyStabilization(.off, notify: false, quiet: true)
             message = wantDepth && !wantLive
                 ? "当前镜头不支持系统深度，虚化用人像分割"
                 : "当前配置不支持 Live（已尝试降至 12MP），将拍静态图"
         }
         if queueAperture < 7.9, currentUltraWide, notify {
-            message = "超广角不支持系统深度，虚化用人像分割"
+            message = (message.map { $0 + "；" } ?? "")
+                + "超广角不支持系统深度，虚化用人像分割"
         }
         session.commitConfiguration()
-        applyStabilization(effectiveStabilization, notify: false)
+        // commit 后重申防抖（preferred 被重置时先关 Live 再设
+        // 再开，顺序不破）；Live 未真开启、或保 Live 降级后
+        // active 为 off 时照片连接防抖关，不给深度/静态/Live
+        // 管线添负担，actual 如实关闭
+        reassertStabilizationAfterCommit(
+            level: resultLive
+                && photoLiveActiveStabilizationMode != .off
+                ? effectiveStabilization : .off,
+            wantLive: resultLive)
+        let unavailable = requireStabilization
+            && !(resultLive && photoLiveActiveStabilizationMode != .off)
+        publishLiveStabilizationUnavailable(unavailable)
+        if unavailable, notify {
+            message = (message.map { $0 + "；" } ?? "")
+                + "当前镜头 Live 防抖不可用，已隐藏照片防抖控制（视频防抖不受影响）"
+        }
         if let device, !usingDepthDevice {
             refreshCapabilities(device: device)
         }
         updateMaxPhotoText()
         publishPhotoFeatureState()
-        BootLog.write("reconcile end reason=\(reason) live=\(resultLive) depth=\(resultDepth) tier=\(actualPhotoTier.label) liveSupported=\(photoOutput.isLivePhotoCaptureSupported) depthSupported=\(photoOutput.isDepthDataDeliverySupported)")
+        BootLog.write("reconcile end reason=\(reason) live=\(resultLive) depth=\(resultDepth) tier=\(actualPhotoTier.label) liveSupported=\(photoOutput.isLivePhotoCaptureSupported) depthSupported=\(photoOutput.isDepthDataDeliverySupported) stabPreferred=\(photoOutput.connection(with: .video)?.preferredVideoStabilizationMode.rawValue ?? -1) stabActive=\(photoLiveActiveStabilizationMode.rawValue) previewStabActive=\(videoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) movieStabActive=\(movieOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) liveStabilizationUnavailable=\(unavailable)")
         if notify, let message {
             DispatchQueue.main.async { self.onVideoMessage?(message) }
         }
         return (resultLive, resultDepth)
+    }
+
+    /// 发布照片 Live 强防抖不可用标志（主线程；UI 据此隐藏
+    /// 照片防抖控制，视频防抖不看此标志）
+    private func publishLiveStabilizationUnavailable(_ unavailable: Bool) {
+        DispatchQueue.main.async {
+            self.liveStabilizationUnavailable = unavailable
+        }
+    }
+
+    /// commit 后重申防抖且不破顺序：preferred 已是目标档时
+    /// 只发布 actual 不赋值（不打断 Live 预录）；preferred 被
+    /// commit 重置时先关 Live、设 preferred、再开 Live 并
+    /// 记录 active。会话队列、commit 后调用。
+    private func reassertStabilizationAfterCommit(
+        level: LiveStabilizationLevel, wantLive: Bool) {
+        let conn = photoOutput.connection(with: .video)
+        let target = level.mode
+        if wantLive, let conn, conn.isVideoStabilizationSupported,
+           conn.preferredVideoStabilizationMode != target {
+            photoOutput.isLivePhotoCaptureEnabled = false
+            applyStabilization(level, notify: false)
+            if photoOutput.isLivePhotoCaptureSupported {
+                photoOutput.isLivePhotoCaptureEnabled = true
+            }
+            BootLog.write("stabilization reassert after commit preferred=\(conn.preferredVideoStabilizationMode.rawValue) active=\(conn.activeVideoStabilizationMode.rawValue) liveEnabled=\(photoOutput.isLivePhotoCaptureEnabled)")
+        } else {
+            applyStabilization(level, notify: false)
+        }
     }
 
     private func publishPhotoFeatureState() {
@@ -1434,7 +1755,13 @@ final class CameraManager: NSObject, ObservableObject {
                 reason: "setResolution", notify: false, forceSearch: true)
             let dim = self.photoOutput.maxPhotoDimensions
             let actualTier = self.actualPhotoTier
-            let capped = self.photoStabilizationCap != nil
+            // 防抖优先：实际档低于偏好可能是为保 Live 强防抖
+            // 降的像素，如实明示；active 防抖档位一并报
+            let stabActive = self.photoLiveActiveStabilizationMode
+            let stabUnavailable = self.queueLiveEnabled
+                && !self.queueRawEnabled
+                && self.queueStabilization != .off
+                && !(result.live && stabActive != .off)
             DispatchQueue.main.async {
                 self.isSwitchingResolution = false
                 self.resolution = target
@@ -1442,10 +1769,14 @@ final class CameraManager: NSObject, ObservableObject {
                 var text = actualTier == target
                     ? String(format: "已切换 \(target.label)（%d×%d · %.0fMP）",
                              dim.width, dim.height, mp)
-                    : "偏好 \(target.label)，当前实际 \(actualTier.label)（Live/深度约束，关 Live/光圈回 ƒ/8 恢复）"
+                    : "偏好 \(target.label)，当前实际 \(actualTier.label)（Live 防抖/深度约束，关 Live/光圈回 ƒ/8 恢复）"
                 if result.live { text += " · Live 开" }
                 if result.depth { text += " · 系统深度开" }
-                if capped { text += " · 照片防抖已降级保 Live" }
+                if stabUnavailable {
+                    text += " · Live 防抖不可用"
+                } else if result.live, stabActive != .off {
+                    text += " · 防抖\(LiveStabilizationLevel(mode: stabActive).label)"
+                }
                 self.onResolutionMessage?(text)
             }
         }
@@ -1478,11 +1809,14 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 切换防抖等级：只改三条连接的 preferredVideoStabilizationMode，
-    /// 不重配会话、不中断预览。相机未就绪时也必须写会话队列副本
-    /// （旧逻辑未就绪直接 return 不写副本，configure 用旧档位=切换无效）。
+    /// 切换防抖等级：照片模式 Live 开时走 reconcile 防抖优先
+    /// 搜索（换 format/降像素保强防抖，preferred 在开 Live 前
+    /// 设定），搜完再按 active 实际档 toast；其余情况只改
+    /// 连接 preferred。相机未就绪时也必须写会话队列副本
+    /// （旧逻辑未就绪直接 return 不写副本，configure 用旧档位
+    /// =切换无效）。
     func setStabilization(_ level: LiveStabilizationLevel) {
-        // 同档点选也重新应用：实际档可能被封顶/换镜头冲掉，
+        // 同档点选也重新应用：实际档可能被换镜头/格式冲掉，
         // 图标要如实刷新，不能因偏好没变就跳过
         stabilization = level
         BootLog.write("setStabilization \(level.label)")
@@ -1491,28 +1825,75 @@ final class CameraManager: NSObject, ObservableObject {
         }
         sessionQueue.async {
             self.queueStabilization = level
-            if self.isConfigured {
+            guard self.isConfigured else { return }
+            if self.queueLiveEnabled, !self.queueRawEnabled,
+               !self.queueVideoMode {
+                // 先搜后报：旧逻辑先 apply+toast 再 reconcile，
+                // toast 报的是搜索前的旧 active 档，误导
+                let result = self.reconcilePhotoFeatures(
+                    reason: "setStabilization",
+                    notify: true, forceSearch: true)
+                // active 为 off（保 Live 降级）时不把 preferred
+                // 再改回强档打断 Live，只按实际档 toast
+                self.applyStabilization(
+                    result.live
+                        && self.photoLiveActiveStabilizationMode != .off
+                        ? self.effectiveStabilization : .off,
+                    notify: true, confirm: true)
+            } else {
                 self.applyStabilization(self.effectiveStabilization,
                                         notify: true, confirm: true)
-                // 强防抖可能翻转 Live 支持：最终配置下复核，
-                // 必要时封顶照片连接防抖保 Live（reconcile 内 toast）
-                if self.queueLiveEnabled, !self.queueRawEnabled,
-                   !self.queueVideoMode {
-                    self.reconcilePhotoFeatures(reason: "setStabilization",
-                                                 notify: true, forceSearch: true)
-                }
             }
         }
     }
 
-    /// 把防抖应用到全部三条连接：预览（videoOutput）、照片/Live
-    /// （photoOutput）、视频（movieOutput，未挂会话时无连接自动跳过）。
-    /// 会话队列调用。支持则用所选等级，不支持/系统实际档位更低则降级：
-    /// - notify=true 时 toast 实际档位（confirm=true 时无降级也确认提示）；
-    /// - 不改用户偏好档位，换镜头/格式后重新应用可能恢复；
-    /// - BootLog 逐条记录每条连接的 supported/preferred/active。
+    /// 由成片连接 active 防抖模式反查实际档并发布给顶栏图标：
+    /// 照片模式只看 photoLive 连接，视频模式看 movie 连接
+    /// （未挂会话时退看预览）；连接不存在/不支持恒关闭。
+    /// 恒认 active，绝不拿偏好/preferred 冒充。会话队列调用，
+    /// 返回实际档供 toast 核对。
+    @discardableResult
+    private func publishActualStabilization() -> LiveStabilizationLevel {
+        let actual: LiveStabilizationLevel
+        if queueVideoMode {
+            if let conn = movieOutput.connection(with: .video),
+               conn.isVideoStabilizationSupported {
+                actual = LiveStabilizationLevel(
+                    videoMode: conn.activeVideoStabilizationMode)
+            } else if let conn = videoOutput.connection(with: .video),
+                      conn.isVideoStabilizationSupported {
+                actual = LiveStabilizationLevel(
+                    videoMode: conn.activeVideoStabilizationMode)
+            } else {
+                actual = .off
+            }
+        } else {
+            actual = LiveStabilizationLevel(
+                mode: photoLiveActiveStabilizationMode)
+        }
+        DispatchQueue.main.async { self.actualStabilization = actual }
+        return actual
+    }
+
+    /// 把防抖应用到三条连接（会话队列调用）：
+    /// - 照片模式：只有 photoLive 连接上所选等级强映射，
+    ///   预览/movie 连接防抖关，管线资源全让给 Live
+    ///   （预览上强防抖与 Live 同抢管线，是 Live 防抖恒
+    ///   不生效的根源之一）；level 为 off 时三条全关。
+    /// - 视频模式：预览/movie 连接上减弱映射，photoLive 关，
+    ///   视频防抖照常（与 liveStabilizationUnavailable 无关）。
+    /// preferred 只在档位不同时才赋值，不打断已生效管线/
+    /// Live 预录；调用方须保证开 Live 前先调本函数设定
+    /// preferred（probe/reassert 已处理顺序）。
+    /// actualStabilization 立即按 active 发布，0.5 秒后系统
+    /// active 定版再复核发布一次（quiet=true 时跳过日志与
+    /// 复核，供搜索探针高频调用；最终状态由 reconcile 末尾
+    /// 非 quiet 调用发布）。notify=true 时 settled 后按
+    /// active 实际档 toast（confirm=true 时无降级也确认）。
+    /// 不改用户偏好档位，换镜头/格式后重新应用可能恢复。
     private func applyStabilization(_ level: LiveStabilizationLevel,
-                                    notify: Bool, confirm: Bool = false) {
+                                    notify: Bool, confirm: Bool = false,
+                                    quiet: Bool = false) {
         let named: [(name: String, conn: AVCaptureConnection?)] = [
             ("preview", videoOutput.connection(with: .video)),
             ("photoLive", photoOutput.connection(with: .video)),
@@ -1522,84 +1903,64 @@ final class CameraManager: NSObject, ObservableObject {
             item.conn.map { (name: item.name, conn: $0) }
         }
         guard !existing.isEmpty else {
-            BootLog.write("stabilization: no connections yet, level=\(level.label) deferred")
+            if !quiet {
+                BootLog.write("stabilization: no connections yet, level=\(level.label) deferred")
+            }
+            DispatchQueue.main.async { self.actualStabilization = .off }
             return
         }
         for item in existing where item.conn.isVideoStabilizationSupported {
-            // 照片/Live 连接可能被 reconcile 封顶（强防抖翻转
-            // Live 支持时降级关闭），预览/视频连接不受影响；
-            // 拍照前重申防抖也不会把封顶冲掉、Live 再次失效。
-            var connLevel = level
-            // 封顶同时作用预览连接：cinematicExtended 预览防抖与
-            // Live 同抢管线，只封照片连接时 Live 仍可能恒不支持。
-            if item.name != "movie", let cap = photoStabilizationCap,
-               cap.rawValue < connLevel.rawValue {
-                connLevel = cap
+            let target: AVCaptureVideoStabilizationMode
+            if queueVideoMode {
+                target = item.name == "photoLive" ? .off : level.videoMode
+            } else {
+                target = item.name == "photoLive" ? level.mode : .off
             }
-            // 只有照片 Live 连接用强映射；预览/movie 用减弱映射。
-            // 预览连接也上 cinematicExtended 会与 Live 同抢管线，
-            // 探针被迫把照片防抖封顶到一级/关闭，用户感知
-            // 「Live 防抖未生效」；预览减弱后照片连接可保所选档，
-            // 预览裁切更少也更跟手。
-            let useVideoMapping = item.name != "photoLive"
-            item.conn.preferredVideoStabilizationMode =
-                useVideoMapping ? connLevel.videoMode : connLevel.mode
+            if item.conn.preferredVideoStabilizationMode != target {
+                item.conn.preferredVideoStabilizationMode = target
+            }
         }
-        // 实际档发布给顶栏图标：照片模式看 photoLive 连接
-        // 封顶后档位，视频看 movie/预览；连接不支持=关闭
-        let actualLevel: LiveStabilizationLevel = {
-            let relevant = existing.filter {
-                queueVideoMode ? $0.name != "photoLive"
-                               : $0.name == "photoLive"
-            }
-            var best = LiveStabilizationLevel.off
-            for item in relevant where item.conn.isVideoStabilizationSupported {
-                var connLevel = level
-                if item.name != "movie", let cap = photoStabilizationCap,
-                   cap.rawValue < connLevel.rawValue {
-                    connLevel = cap
-                }
-                if connLevel.rawValue > best.rawValue { best = connLevel }
-            }
-            return best
-        }()
-        DispatchQueue.main.async { self.actualStabilization = actualLevel }
-        for item in existing {
-            BootLog.write("stabilization conn=\(item.name) supported=\(item.conn.isVideoStabilizationSupported) preferred=\(item.conn.preferredVideoStabilizationMode.rawValue) active=\(item.conn.activeVideoStabilizationMode.rawValue) selected=\(queueStabilization.label) effective=\(level.label) videoMode=\(queueVideoMode)")
-        }
-        guard notify else { return }
-        // 等系统把 active 档位定下来再核对，避免读到切换前的旧值误报降级
-        sessionQueue.asyncAfter(deadline: .now() + 0.5) {
-            // 期间又切档/换模式则以最新 effective 为准，不提示旧结果
-            guard self.effectiveStabilization == level else { return }
-            let supported = existing.filter { $0.conn.isVideoStabilizationSupported }
+        if !quiet {
+            publishActualStabilization()
             for item in existing {
-                BootLog.write("stabilization settled conn=\(item.name) supported=\(item.conn.isVideoStabilizationSupported) active=\(item.conn.activeVideoStabilizationMode.rawValue)")
+                BootLog.write("stabilization conn=\(item.name) supported=\(item.conn.isVideoStabilizationSupported) preferred=\(item.conn.preferredVideoStabilizationMode.rawValue) active=\(item.conn.activeVideoStabilizationMode.rawValue) selected=\(queueStabilization.label) applied=\(level.label) videoMode=\(queueVideoMode) liveEnabled=\(queueLiveEnabled)")
             }
-            // 实际档位只看成片连接：照片模式看 photoLive（预览
-            // 故意减弱不算降级），视频模式看 movie/预览（减弱
-            // 映射反查）；相关连接全不支持则实际关闭
-            let relevant = supported.filter {
-                self.queueVideoMode ? $0.name != "photoLive"
-                                    : $0.name == "photoLive"
+        }
+        guard !quiet else { return }
+        // 等系统把 active 档位定下来再复核发布，避免图标停在
+        // 切换前的旧 active；期间切档/换模式/Live 开关变化
+        // 则以最新一次应用的复核为准，不发布旧结果
+        let selectedSnapshot = queueStabilization
+        let videoModeSnapshot = queueVideoMode
+        let liveSnapshot = queueLiveEnabled
+        sessionQueue.asyncAfter(deadline: .now() + 0.5) {
+            guard self.queueStabilization == selectedSnapshot,
+                  self.queueVideoMode == videoModeSnapshot,
+                  self.queueLiveEnabled == liveSnapshot else { return }
+            let actual = self.publishActualStabilization()
+            // active 可能在 commit 后延迟定版：settled 时同步
+            // 修正不可用标志，避免探针瞬时读到 off 误报隐藏
+            if !self.queueVideoMode, self.queueLiveEnabled,
+               !self.queueRawEnabled, selectedSnapshot != .off {
+                self.publishLiveStabilizationUnavailable(actual == .off)
             }
-            let actual = relevant
-                .map { self.queueVideoMode
-                    ? LiveStabilizationLevel(videoMode: $0.conn.activeVideoStabilizationMode)
-                    : LiveStabilizationLevel(mode: $0.conn.activeVideoStabilizationMode) }
-                .min(by: { $0.rawValue < $1.rawValue }) ?? .off
-            let selected = self.queueStabilization
-            let capped4K60 = self.queueVideoMode && self.queueVideoFormat == .uhd60
+            BootLog.write("stabilization settled previewActive=\(self.videoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) photoLiveActive=\(self.photoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) movieActive=\(self.movieOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) actual=\(actual.label) selected=\(selectedSnapshot.label) videoMode=\(videoModeSnapshot)")
+            guard notify else { return }
+            let selected = selectedSnapshot
+            let capped4K60 = self.queueVideoMode
+                && self.queueVideoFormat == .uhd60
                 && selected.rawValue > LiveStabilizationLevel.level2.rawValue
             DispatchQueue.main.async {
                 if actual.rawValue < selected.rawValue {
                     BootLog.write("stabilization degraded selected=\(selected.label) actual=\(actual.label) capped4K60=\(capped4K60)")
                     self.onStabilizationMessage?(capped4K60
                         ? "4K60 防抖最高二级，已按\(actual.label)生效"
-                        : "当前镜头/格式防抖最高\(actual.label)，已按\(actual.label)生效")
+                        : actual == .off
+                            ? "当前镜头/格式防抖未生效（实际关闭）"
+                            : "当前镜头/格式防抖最高\(actual.label)，已按\(actual.label)生效")
                 } else if confirm {
                     self.onStabilizationMessage?(
-                        level == .off ? "防抖已关闭" : "防抖\(level.label)")
+                        level == .off ? "防抖已关闭" : "防抖\(actual.label)")
                 }
             }
         }
@@ -1681,8 +2042,15 @@ final class CameraManager: NSObject, ObservableObject {
                 }
             }
         }
-        // 新镜头重新应用防抖等级（不支持时降级提示实际档位）
-        applyStabilization(effectiveStabilization, notify: true)
+        // 新镜头重新应用防抖等级；照片模式先关 Live 再设
+        // preferred（顺序硬约束），随后 reconcile 搜索定版
+        // 并 toast，此处不抢报搜索前的旧 active 档；视频模式
+        // 直接按 settled active 提示实际档位
+        if !queueVideoMode {
+            photoOutput.isLivePhotoCaptureEnabled = false
+        }
+        applyStabilization(effectiveStabilization,
+                           notify: queueVideoMode)
         session.commitConfiguration()
         // 拍照模式：新镜头最终配置下复核 Live/深度（光圈 <7.9
         // 时可能再切深度 device，超广角则深度让位并提示）
@@ -1976,8 +2344,11 @@ final class CameraManager: NSObject, ObservableObject {
             let features = self.reconcilePhotoFeatures(
                 reason: "capturePhoto", notify: false, forceSearch: false)
             self.applyConnectionSettings()   // 照片/Live 连接方向=拍摄瞬间设备方向
-            // 拍摄前重申防抖到三条连接（照片连接尊重 Live 封顶）
-            self.applyStabilization(self.effectiveStabilization, notify: false)
+            // 拍摄前只发布 active 实际档，不再改 preferred：
+            // reconcile 已在开 Live 前定版，临拍改 preferred
+            // 会打断 Live 预录/翻转 Live 支持
+            self.publishActualStabilization()
+            BootLog.write("capture stabilization live=\(features.live) photoLiveActive=\(self.photoLiveActiveStabilizationMode.rawValue) previewActive=\(self.videoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1)")
             self.pendingLocation = captureLocation
             self.pendingCropAspect = aspect
             // RAW/ProRAW：raw 像素格式 + 处理后 HEVC 双路输出，编辑页用 RAW 重新影调。
@@ -2471,8 +2842,13 @@ extension CameraManager {
                 }
                 self.applyConnectionSettings()
             }
-            // 进 4K60 封顶/不支持时 toast 实际档位
-            self.applyStabilization(self.effectiveStabilization, notify: true)
+            // 进视频 4K60 封顶/不支持时 toast 实际档位；进出
+            // 视频都先关 Live 再设 preferred（进：movie 在会话
+            // 内 Live 本不支持；退：随后 reconcile 定版 Live
+            // 防抖并 toast，不抢报旧档）
+            self.photoOutput.isLivePhotoCaptureEnabled = false
+            self.applyStabilization(self.effectiveStabilization,
+                                    notify: enabled)
             self.session.commitConfiguration()
             if enabled {
                 // movie 输出在会话内，Live supported 恒 false，如实发布
@@ -2651,7 +3027,7 @@ extension CameraManager {
             if let recordAngle { self.queueCaptureRotationAngle = recordAngle }
             self.applyConnectionSettings()
             self.applyMovieOutputSettings(hdr: self.queueVideoHDRActive)
-            // 录制前重申防抖到三条连接并逐条记 BootLog（movie 为准）
+            // 录制前重申防抖（预览/movie 减弱映射，photoLive 关）并逐条记 BootLog
             self.applyStabilization(self.effectiveStabilization, notify: false)
             // 位置写入视频 metadata（ISO 6709），保存时相册资产也带 location
             if let recordLocation {
