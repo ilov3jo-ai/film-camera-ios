@@ -178,3 +178,8 @@
 95. 语义 matte 正确配置：MatteType 无 .person，改启用设备 available 的 hair/skin/teeth/glasses（sky 不启用、光圈关恒空、不支持自动降级），settings 恒为 output 已启用∩available 子集；portrait/语义 matte embeds 恒关（深度 embeds 关时 portrait 嵌入默认开可能被系统校验连带关交付）。回调语义 matte 取最大值并入 portrait 主体保护补发丝/皮肤/眼镜边缘，无 portrait 时仅深度路径作保护、不单独成掩膜误虚身体。
 96. 深度/matte 方向对齐：辅助图与照片同为存储方向，回调统一 applyingExifOrientation 转正（旧版 EXIF=6/8 时 matte 横置拉伸错位），EXIF=1/缺失走原兜底/镜像不双转；掩膜对齐成片宽高比不一致时居中裁切再缩放，不非等比拉伸。BootLog 记录 semanticMerged 与深度/matte/照片尺寸。
 97. 预览分割与锁：前景实例分割/人物分割错误与无实例分开处理（抛错记一次日志后降级、无实例正常降级），defer 嵌套锁保证 unlock 必执行不重复解锁。VideoHDRMode 为项目自定义枚举已注明，timing API 官方签名复核无误。
+
+续批十六（同 1.0.1，景深阶段二/三，待冒烟+真机）：
+98. 成片 Vision 主体兜底：无真实深度且无 Portrait Matte 时，成片此前直接返回原图（预览有虚化、成片没有）；现对成片原图跑 Vision 前景实例分割（人物/静物/宠物通用），失败/无实例降级人物分割 accurate，两套 API 不混用。真实深度/系统抠图优先，有则不重复分割。
+99. 遮罩不冒充深度：Vision 结果只作主体遮罩，虚化强度封顶 0.62、散景半径封顶真实深度路径的 65%，保护区微膨胀约长边 0.08% 防吃边，CoC 仍经 guided filter 边缘精修+4 层分带合成；覆盖率 <2% 或 >92% 拒绝，分割失败/无主体返回原图照常保存，不阻塞拍摄。
+100. 性能隔离：兜底只经 visionDepthFallback 显式开启（拍摄成片+编辑渲染/保存），Live 合成/视频逐帧/样片/缩略图默认关不逐帧跑 Vision；1280 长边小图分割、串行队列单飞、内容指纹单条缓存（编辑反复渲染不重复分割，失败也缓存）。BootLog 记录 final subject mask source/coverage。
