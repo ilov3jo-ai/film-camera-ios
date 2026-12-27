@@ -410,6 +410,16 @@ final class CameraManager: NSObject, ObservableObject {
     private var queueOriginalMode = false
     private var queueSharpeningEnabled = false
     private var queueVideoHDRActive = false
+    /// 视频 HDR 模式（GPT 审查 P1）：SDR/HLG/Dolby Vision
+    /// 8.4 分开判定，不再一个 Bool 包打天下。DV 只在
+    /// HLG 色彩空间 + 10-bit format 同时满足时声明，
+    /// isVideoHDRSupported 单独为真不声明 HLG/DV。
+    enum VideoHDRMode { case sdr, hlg, dolbyVision84 }
+    private var queueVideoHDRMode: VideoHDRMode = .sdr
+    /// 当前档位 format 是否真支持（帧率硬筛选结果）：
+    /// 不支持时录制直接明示拦截，不拿旧 format 静默降级
+    /// 冒充所选档位录制。
+    private var queueVideoFormatSupported = true
     private var queueFrontLandscapeSim = false
     /// 成片连接旋转角（会话队列副本）：随设备物理方向变，竖拍 90/横拍 0 或 180。
     /// 预览连接恒 90（UI 竖屏锁定），只有照片/视频连接跟随设备方向。
@@ -461,6 +471,9 @@ final class CameraManager: NSObject, ObservableObject {
     /// 闭包（旧版每帧派发、忙时在队列里排队等检查）
     private let liveRingGateLock = NSLock()
     private var lastLiveRingEncodeTime: Double = 0
+    /// Live 合成期间暂停环形编码：合成与编码同用共享
+    /// CIContext 并发渲染是偶发闪退嫌疑，合成时只合成
+    private var liveSynthesizingGate = false
 
     /// 取景帧快照：渲染成小图拷贝，避免长期占着像素缓冲池。
     /// 相机未运行时返回 nil，UI 走渐变占位，不崩。
@@ -2574,6 +2587,7 @@ extension CameraManager {
                 }
             } else {
                 self.queueVideoHDRActive = false
+                self.queueVideoHDRMode = .sdr
                 DispatchQueue.main.async { self.videoHDRActive = false }
                 // 退视频回拍照：预览帧回 32BGRA（HLG 10-bit
                 // 只在视频 HDR 期间用，拍照管线按 sRGB BGRA）
@@ -2674,6 +2688,16 @@ extension CameraManager {
         _ format: AVCaptureDevice.Format) -> Bool {
         let subtype = CMFormatDescriptionGetMediaSubType(
             format.formatDescription)
+        // 422 系（ProRes 专用）一律排除；420 系全收（含
+        // planar 变体），HLG 10-bit format 的 subtype 在
+        // 不同机型/系统上不止 biplanar 一种，白名单太窄会
+        // 把 HDR format 全滤掉只剩 SDR（真机 SDR toast 根源）
+        if subtype == kCVPixelFormatType_422YpCbCr8
+            || subtype == kCVPixelFormatType_422YpCbCr8_yuvs
+            || subtype == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+            || subtype == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange {
+            return false
+        }
         return subtype
             == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             || subtype
@@ -2682,6 +2706,8 @@ extension CameraManager {
             == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             || subtype
             == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            || subtype == kCVPixelFormatType_420YpCbCr8Planar
+            || subtype == kCVPixelFormatType_420YpCbCr8PlanarFullRange
     }
 
     /// format 中包含目标 fps 的帧率区间：必须 min<=fps<=max，
@@ -2718,23 +2744,20 @@ extension CameraManager {
             return VideoFormatResult(supported: false, exact: false,
                                      hdr: false)
         }
-        func bestCandidate(hdr: Bool)
-            -> (format: AVCaptureDevice.Format, score: Double)? {
-            var best: (format: AVCaptureDevice.Format,
-                       score: Double)?
+        // 统一评分（旧两遍选的根源 bug：HDR 遍不看精确度，
+        // 任意 HDR format 胜过精确 SDR；且尺寸精确权重压过
+        // 帧率，4K120 选到 4K30 format 录出 30fps 慢动作）。
+        // 优先级：帧率区间真包含 > 尺寸精确 > HDR > 色彩。
+        func bestCandidate()
+            -> (format: AVCaptureDevice.Format, hdr: Bool,
+                score: Double)? {
+            var best: (format: AVCaptureDevice.Format, hdr: Bool,
+                       mode: VideoHDRMode, score: Double)?
             for format in device.formats {
                 guard Self.is420Format(format) else { continue }
                 let dims = CMVideoFormatDescriptionGetDimensions(
                     format.formatDescription)
                 guard dims.width > 0, dims.height > 0 else { continue }
-                if hdr {
-                    guard format.supportedColorSpaces
-                            .contains(.HLG_BT2020),
-                          format.isVideoHDRSupported else { continue }
-                }
-                // 尺寸：精确最优，其次不小于目标最小者，
-                // 再其次最接近目标的较小者（前置/超广角
-                // 达不到 4K120 时降档录，不再整档拒绝）
                 let exactSize = dims.width == option.width
                     && dims.height == option.height
                 let coversSize = dims.width >= option.width
@@ -2751,53 +2774,58 @@ extension CameraManager {
                         + Double(option.width - dims.width) * 2
                         + Double(option.height - dims.height) * 2
                 }
-                // 帧率：区间真包含最优；其次 max 够（帧时长
-                // 钳进区间）；再其次 max 最接近目标的较小者
                 let ranges = format.videoSupportedFrameRateRanges
-                let contains = Self.frameRateRange(
-                    of: format, fps: option.fps) != nil
+                // 帧率硬筛选（GPT 审查 P1）：区间不真包含
+                // 目标 fps 的 format 直接出局，不再罚分静默
+                // 降级（4K120 选到 4K30 录慢动作根源）；
+                // 无合格者 supported=false 明示不支持
+                guard Self.frameRateRange(
+                    of: format, fps: option.fps) != nil else { continue }
                 let maxFPS = ranges.map(\.maxFrameRate).max() ?? 0
                 guard maxFPS > 0 else { continue }
-                let fpsPenalty: Double
-                if contains {
-                    fpsPenalty = max(0, maxFPS - option.fps) * 0.01
-                } else if maxFPS >= option.fps - 0.5 {
-                    fpsPenalty = 5000
-                } else {
-                    fpsPenalty = 10000 + (option.fps - maxFPS) * 10
-                }
-                // SDR 色彩空间偏好 sRGB > P3 > 其它（含 Log
-                // 兜底），不再因不支持 sRGB 整档无候选
+                let fpsPenalty = max(0, maxFPS - option.fps) * 0.01
+                // HDR 模式严格判定：声明 HLG 前必须 format
+                // 真支持 HLG_BT2020；DV 8.4 还须 10-bit。
+                // isVideoHDRSupported 单独为真只说明 EDR
+                // 能力，不声明 HLG/DV（采集/编码不一致根源）
+                let spaces = format.supportedColorSpaces
+                let hasHLG = spaces.contains(.HLG_BT2020)
+                let subtype = CMFormatDescriptionGetMediaSubType(
+                    format.formatDescription)
+                let is10Bit = subtype
+                    == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                    || subtype
+                    == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+                let mode: VideoHDRMode = !hdrAllowed || !hasHLG
+                    ? .sdr : is10Bit ? .dolbyVision84 : .hlg
+                let hdrCapable = mode != .sdr
                 var colorPenalty = 0.0
-                if !hdr {
-                    if format.supportedColorSpaces.contains(.sRGB) {
-                        colorPenalty = 0
-                    } else if format.supportedColorSpaces.contains(.P3_D65) {
-                        colorPenalty = 10
-                    } else {
-                        colorPenalty = 100
-                    }
+                if hdrCapable {
+                    colorPenalty = mode == .dolbyVision84 ? -2000 : -1500
+                } else if spaces.contains(.sRGB) {
+                    colorPenalty = 0
+                } else if spaces.contains(.P3_D65) {
+                    colorPenalty = 10
+                } else {
+                    colorPenalty = 100
                 }
-                // 纯视频不要防抖：不因防抖能力偏选 format；
-                // 只有 Live 相机保留强防抖 tiebreak。
                 let stabCapable = self.queueLiveMode && format
                     .isVideoStabilizationModeSupported(
                         .cinematicExtended)
-                let score = sizePenalty + fpsPenalty + colorPenalty
+                let score = fpsPenalty + sizePenalty + colorPenalty
                     - (stabCapable ? 0.25 : 0)
                 if best == nil || score < best!.score {
-                    best = (format, score)
+                    best = (format, hdrCapable, mode, score)
                 }
             }
             return best
         }
-        let hdrBest = hdrAllowed ? bestCandidate(hdr: true) : nil
-        let chosen = hdrBest.map { (format: $0.format, hdr: true) }
-            ?? bestCandidate(hdr: false).map {
-                (format: $0.format, hdr: false)
-            }
+        let chosen = bestCandidate().map {
+            (format: $0.format, hdr: $0.hdr, mode: $0.mode)
+        }
         guard let chosen else {
-            BootLog.write("videoFormat \(option.label) no usable format device=\(device.deviceType.rawValue)")
+            queueVideoFormatSupported = false
+            BootLog.write("videoFormat \(option.label) unsupported fps=\(option.fps) device=\(device.deviceType.rawValue)")
             return VideoFormatResult(supported: false, exact: false,
                                      hdr: false)
         }
@@ -2811,8 +2839,11 @@ extension CameraManager {
             device.activeFormat = chosen.format
             // 帧时长钳进 format 区间：先重置为 invalid 再设，
             // 避免 min>max 的中间态越界抛异常
-            var duration = CMTime(seconds: 1 / option.fps,
-                                  preferredTimescale: 600)
+            // 帧时长用精确 timescale（1/120 = value 1/
+            // timescale 120），不用 600 近似，避免成片轨道
+            // timescale 落到 30 被相册判慢动作
+            var duration = CMTime(value: 1,
+                                  timescale: Int32(option.fps))
             if let range {
                 if CMTimeCompare(duration, range.minFrameDuration) < 0 {
                     duration = range.minFrameDuration
@@ -2827,10 +2858,21 @@ extension CameraManager {
             device.activeVideoMinFrameDuration = duration
             device.automaticallyAdjustsVideoHDREnabled = false
             if chosen.hdr {
-                // 先切 HLG 色彩空间再开 HDR，避免 sRGB 下开
-                // HDR 抛 ObjC 异常（候选已校验支持 HLG）
-                device.activeColorSpace = .HLG_BT2020
-                device.isVideoHDREnabled = true
+                // HLG 在 supportedColorSpaces 里才切 HLG
+                // （硬切不支持的空间抛异常）；EDR 型 format
+                // 保持 P3/sRGB + isVideoHDREnabled 开 HDR。
+                // automaticallyAdjusts 已关，HDR 不被系统改回
+                let spaces = chosen.format.supportedColorSpaces
+                if spaces.contains(.HLG_BT2020) {
+                    device.activeColorSpace = .HLG_BT2020
+                } else if spaces.contains(.P3_D65) {
+                    device.activeColorSpace = .P3_D65
+                } else if spaces.contains(.sRGB) {
+                    device.activeColorSpace = .sRGB
+                }
+                if chosen.format.isVideoHDRSupported {
+                    device.isVideoHDREnabled = true
+                }
             } else {
                 if chosen.format.isVideoHDRSupported {
                     device.isVideoHDREnabled = false
@@ -2848,6 +2890,7 @@ extension CameraManager {
             }
             device.unlockForConfiguration()
         } catch {
+            queueVideoFormatSupported = false
             BootLog.write("applyVideoFormat lock failed: \(error)")
             return VideoFormatResult(supported: false, exact: false,
                                      hdr: false)
@@ -2866,6 +2909,8 @@ extension CameraManager {
                 kCVPixelBufferPixelFormatTypeKey as String: pixelFormat]
         }
         queueVideoHDRActive = chosen.hdr
+        queueVideoHDRMode = chosen.mode
+        queueVideoFormatSupported = true
         DispatchQueue.main.async { self.videoHDRActive = chosen.hdr }
         // 编码设置不在此处下发：applyVideoFormat 恒在
         // begin/commit 事务内调用，事务内 setOutputSettings
@@ -2879,9 +2924,36 @@ extension CameraManager {
             && dims.height == option.height
             && Self.frameRateRange(of: chosen.format,
                                    fps: option.fps) != nil
-        BootLog.write("videoFormat \(option.label) actual \(dims.width)x\(dims.height) fps=\(option.fps) exact=\(exact) hdr=\(chosen.hdr) colorSpace=\(device.activeColorSpace.rawValue) subtype=\(CMFormatDescriptionGetMediaSubType(chosen.format.formatDescription))")
+        BootLog.write("videoFormat \(option.label) actual \(dims.width)x\(dims.height) fps=\(option.fps) exact=\(exact) hdr=\(chosen.hdr) mode=\(chosen.mode) colorSpace=\(device.activeColorSpace.rawValue) subtype=\(CMFormatDescriptionGetMediaSubType(chosen.format.formatDescription)) spaces=\(chosen.format.supportedColorSpaces.map(\.rawValue)) hdrSupported=\(chosen.format.isVideoHDRSupported) ranges=\(chosen.format.videoSupportedFrameRateRanges.map { "\($0.minFrameRate)-\($0.maxFrameRate)" }) minDur=\(device.activeVideoMinFrameDuration.seconds)")
         return VideoFormatResult(supported: true, exact: exact,
                                  hdr: chosen.hdr)
+    }
+
+    /// 本机营销型号名（如 iPhone 16 Pro）：系统相册按
+    /// 此名映射镜头显示（主相机/等效焦距），写标识
+    /// iPhone17,1 时相册只显示原始焦距。未知型号回退标识。
+    private static func deviceModelName() -> String {
+        let id = deviceModelIdentifier()
+        let names: [String: String] = [
+            "iPhone17,1": "iPhone 16 Pro",
+            "iPhone17,2": "iPhone 16 Pro Max",
+            "iPhone17,3": "iPhone 16",
+            "iPhone17,4": "iPhone 16 Plus",
+            "iPhone17,5": "iPhone 16e",
+            "iPhone16,1": "iPhone 15 Pro",
+            "iPhone16,2": "iPhone 15 Pro Max",
+            "iPhone15,4": "iPhone 15",
+            "iPhone15,5": "iPhone 15 Plus",
+            "iPhone15,2": "iPhone 14 Pro",
+            "iPhone15,3": "iPhone 14 Pro Max",
+            "iPhone14,7": "iPhone 14",
+            "iPhone14,8": "iPhone 14 Plus",
+            "iPhone14,2": "iPhone 13 Pro",
+            "iPhone14,3": "iPhone 13 Pro Max",
+            "iPhone14,5": "iPhone 13",
+            "iPhone14,4": "iPhone 13 mini",
+        ]
+        return names[id] ?? id
     }
 
     /// 本机型号标识（如 iPhone17,1），视频/静图 metadata 用
@@ -2934,7 +3006,7 @@ extension CameraManager {
             item(.commonIdentifierCreationDate,
                  ISO8601DateFormatter().string(from: Date())),
             item(.commonIdentifierMake, "Apple"),
-            item(.commonIdentifierModel, Self.deviceModelIdentifier()),
+            item(.commonIdentifierModel, Self.deviceModelName()),
             item(.commonIdentifierSoftware, "Lumen Film"),
         ]
         if !summary.lens.isEmpty {
@@ -2953,6 +3025,32 @@ extension CameraManager {
         if let location {
             items.append(item(.commonIdentifierLocation,
                               location.iso6709String))
+        }
+        // QuickTime 原生键（与系统相机同名）：相册据此
+        // 显示机型/镜头/等效焦距，如「主相机 — 24 mm」
+        func qtItem(_ key: String, _ value: String)
+            -> AVMutableMetadataItem {
+            let item = AVMutableMetadataItem()
+            item.keySpace = .quickTimeMetadata
+            item.key = key as NSString
+            item.value = value as NSString
+            item.dataType = kCMMetadataBaseDataType_UTF8 as String
+            return item
+        }
+        items.append(qtItem("com.apple.quicktime.make", "Apple"))
+        items.append(qtItem("com.apple.quicktime.model",
+                            Self.deviceModelName()))
+        items.append(qtItem("com.apple.quicktime.software",
+                            UIDevice.current.systemVersion))
+        if !summary.lens.isEmpty {
+            items.append(qtItem(
+                "com.apple.quicktime.camera.lens_model",
+                summary.lens))
+        }
+        if summary.focal35 > 0 {
+            items.append(qtItem(
+                "com.apple.quicktime.camera.focal_length.35mm_equivalent",
+                "\(Int(summary.focal35.rounded()))"))
         }
         return items
     }
@@ -2973,7 +3071,7 @@ extension CameraManager {
         var tiff: [String: Any] = [
             kCGImagePropertyTIFFMake as String: "Apple",
             kCGImagePropertyTIFFModel as String:
-                Self.deviceModelIdentifier(),
+                Self.deviceModelName(),
             kCGImagePropertyTIFFSoftware as String: "Lumen Film",
             kCGImagePropertyTIFFDateTime as String: stamp,
         ]
@@ -3102,6 +3200,13 @@ extension CameraManager {
         sessionQueue.async {
             guard self.queueVideoMode, !self.queueLiveMode,
                   !self.movieOutput.isRecording else { return }
+            guard self.queueVideoFormatSupported else {
+                BootLog.write("record blocked unsupported format=\(self.queueVideoFormat.label)")
+                DispatchQueue.main.async {
+                    self.onVideoMessage?("当前镜头不支持 \(self.queueVideoFormat.label)，请换档位或镜头")
+                }
+                return
+            }
             if withAudio, self.audioInput == nil,
                let mic = AVCaptureDevice.default(for: .audio),
                let input = try? AVCaptureDeviceInput(device: mic) {
@@ -3129,9 +3234,51 @@ extension CameraManager {
             if let conn = self.movieOutput.connection(with: .video),
                self.movieOutput.availableVideoCodecTypes
                    .contains(.hevc) {
-                self.movieOutput.setOutputSettings(
-                    [AVVideoCodecKey: AVVideoCodecType.hevc],
-                    for: conn)
+                // HDR 时按 Apple Dolby Vision 文档下发全套：
+                // HEVC Main10 + Rec.2020/HLG 色彩属性 +
+                // HDR 元数据自动插入；只下发 codec 会被编
+                // 成 Main 8-bit SDR（真机无杜比标识根源）。
+                // 每个键先查 supportedOutputSettingsKeys，
+                // 不支持的键不下发防抛异常。
+                var settings: [String: Any] = [
+                    AVVideoCodecKey: AVVideoCodecType.hevc]
+                if self.queueVideoHDRActive {
+                    let supported = Set(self.movieOutput
+                        .supportedOutputSettingsKeys(for: conn))
+                    if supported.contains(AVVideoProfileLevelKey) {
+                        settings[AVVideoProfileLevelKey] =
+                            kVTProfileLevel_HEVC_Main10_AutoLevel
+                            as String
+                    }
+                    if supported.contains(AVVideoColorPropertiesKey) {
+                        settings[AVVideoColorPropertiesKey] = [
+                            AVVideoColorPrimariesKey:
+                                AVVideoColorPrimaries_ITU_R_2020,
+                            AVVideoTransferFunctionKey:
+                                AVVideoTransferFunction_ITU_R_2100_HLG,
+                            AVVideoYCbCrMatrixKey:
+                                AVVideoYCbCrMatrix_ITU_R_2020]
+                    }
+                    if supported.contains(
+                        AVVideoCompressionPropertiesKey) {
+                        var compression: [String: Any] = [
+                            AVVideoExpectedSourceFrameRateKey:
+                                Int(self.queueVideoFormat.fps)]
+                        // HDR 元数据自动插入只给 DV 8.4
+                        // （HLG+10bit 已严格判定）；纯 HLG
+                        // 不冒充杜比元数据
+                        if self.queueVideoHDRMode == .dolbyVision84 {
+                            compression[
+                                kVTCompressionPropertyKey_HDRMetadataInsertionMode
+                                as String] =
+                                kVTHDRMetadataInsertionMode_Auto as String
+                        }
+                        settings[AVVideoCompressionPropertiesKey] =
+                            compression
+                    }
+                }
+                self.movieOutput.setOutputSettings(settings, for: conn)
+                BootLog.write("record settings hdr=\(self.queueVideoHDRActive) mode=\(self.queueVideoHDRMode) keys=\(settings.keys.sorted())")
             }
             BootLog.write("record codecs available=\(self.movieOutput.availableVideoCodecTypes.map(\.rawValue)) subtype=\(self.device.map { CMFormatDescriptionGetMediaSubType($0.activeFormat.formatDescription) } ?? 0)")
             if !self.session.isRunning {
@@ -3205,8 +3352,8 @@ extension CameraManager {
         // liveQueue 不堆积；环形片段 30fps 足够（静图取
         // lastFrame 全尺寸帧，不受此节流）
         liveRingGateLock.lock()
-        let accepted = !liveEncodeBusy
-            && (time - lastLiveRingEncodeTime >= 0.04
+        let accepted = !liveEncodeBusy && !liveSynthesizingGate
+            && (time - lastLiveRingEncodeTime >= 1.0 / 30.0
                 || time < lastLiveRingEncodeTime)
         if accepted {
             liveEncodeBusy = true
@@ -3265,6 +3412,8 @@ extension CameraManager {
         }
         isLiveSynthesizing = true
         isCapturing = true
+        // 不在按下时关环形门控（GPT 审查 P0）：后 1.5 秒
+        // 帧还要进环形缓冲，门控改到快照冻结后、合成前
         onVideoMessage?("Live 合成中，保持稳定…")
         // 配对标识在按下时生成：同一 UUID 写进片段
         // content.identifier 并随 CapturedPhoto 交给保存层
@@ -3278,18 +3427,36 @@ extension CameraManager {
             filterName: liveFilterName(),
             pixelSize: frame.extent.size, location: pressLocation)
         let pressTime = CACurrentMediaTime()
+        // 静图按下瞬间物化拷贝（GPT 审查 P0）：lastFrame
+        // 背靠像素缓冲池，延迟物化时缓冲可能已被回收复用
+        let stillCopy: CIImage = {
+            if let cg = FilmProcessor.shared.context
+                .createCGImage(frame, from: frame.extent) {
+                return CIImage(cgImage: cg)
+            }
+            return frame
+        }()
         // 环形帧时间戳是采集时钟，与 CACurrentMediaTime 同源
         liveQueue.asyncAfter(deadline: .now() + 1.55) {
+            // 快照冻结（数组拷贝，独立于环形缓冲后续写入），
+            // 此刻才关门控暂停环形编码，合成与编码不并发
+            // 抢共享 CIContext；后 1.5 秒帧已完整入环
             let frames = self.liveRingFrames.filter {
                 $0.time >= pressTime - 1.55 && $0.time <= pressTime + 1.55
             }
             let audio = self.liveRingAudio.filter {
                 $0.time >= pressTime - 1.55 && $0.time <= pressTime + 1.55
             }
+            self.liveRingGateLock.lock()
+            self.liveSynthesizingGate = true
+            self.liveRingGateLock.unlock()
             self.synthesizeLiveClip(
                 frames: frames, audio: audio, pressTime: pressTime,
                 aspect: self.captureAspect, liveContentIdentifier: liveID,
                 location: pressLocation) { url in
+                self.liveRingGateLock.lock()
+                self.liveSynthesizingGate = false
+                self.liveRingGateLock.unlock()
                 DispatchQueue.main.async {
                     self.isLiveSynthesizing = false
                     self.isCapturing = false
@@ -3297,7 +3464,7 @@ extension CameraManager {
                         self.onVideoMessage?("Live 合成失败，已保存照片")
                     }
                     self.deliverLiveCapture(
-                        still: frame, liveURL: url,
+                        still: stillCopy, liveURL: url,
                         liveContentIdentifier: url == nil ? nil : liveID,
                         metadata: pressMetadata,
                         location: pressLocation)
@@ -3434,21 +3601,74 @@ extension CameraManager {
         idItem.key = "com.apple.quicktime.content.identifier" as NSString
         idItem.value = liveContentIdentifier as NSString
         idItem.dataType = kCMMetadataBaseDataType_UTF8 as String
-        let timeItem = AVMutableMetadataItem()
-        timeItem.keySpace = .quickTimeMetadata
-        timeItem.key = "com.apple.quicktime.still-image-time" as NSString
-        timeItem.value = NSNumber(value: 0)
-        timeItem.dataType = kCMMetadataBaseDataType_SInt8 as String
-        writer.metadata = [idItem, timeItem]
+        writer.metadata = [idItem]
             + movieMetadataItems(location: location)
-        guard writer.startWriting() else { completion(nil); return }
+        // still-image-time 必须是独立定时元数据轨道
+        // （GPT 审查 P0），不是顶层 metadata 项：用
+        // AVAssetWriterInputMetadataAdaptor 写 timed sample，
+        // 时间点 = 按下时刻在片段中的偏移
+        var metadataAdaptor: AVAssetWriterInputMetadataAdaptor?
+        var metadataInput: AVAssetWriterInput?
+        var formatDesc: CMMetadataFormatDescription?
+        let spec: [String: Any] = [
+            kCMMetadataFormatDescriptionMetadataSpecificationKey_Identifier
+                as String:
+                "mdta/com.apple.quicktime.still-image-time",
+            kCMMetadataFormatDescriptionMetadataSpecificationKey_DataType
+                as String: kCMMetadataBaseDataType_SInt8 as String]
+        let descStatus = CMMetadataFormatDescriptionCreateWithMetadataSpecifications(
+            allocator: kCFAllocatorDefault,
+            metadataType: kCMMetadataFormatType_Boxed,
+            metadataSpecifications: [spec] as CFArray,
+            formatDescriptionOut: &formatDesc)
+        if descStatus == noErr, let formatDesc {
+            let input = AVAssetWriterInput(
+                mediaType: .metadata, outputSettings: nil,
+                sourceFormatHint: formatDesc)
+            input.expectsMediaDataInRealTime = false
+            if writer.canAdd(input) {
+                writer.add(input)
+                metadataInput = input
+                metadataAdaptor = AVAssetWriterInputMetadataAdaptor(
+                    assetWriterInput: input)
+            }
+        }
+        guard writer.startWriting() else {
+            BootLog.write("live writer start failed: \(String(describing: writer.error))")
+            completion(nil); return
+        }
         writer.startSession(atSourceTime: .zero)
+        if let metadataAdaptor {
+            let timeItem = AVMutableMetadataItem()
+            // 无系统常量（quickTimeMetadataStillImageTime
+            // 不存在），用 mdta 标识字符串；真机 Live 的
+            // 样本值恒 -1，时刻由样本 PTS 表达
+            timeItem.identifier = AVMetadataIdentifier(
+                rawValue: "mdta/com.apple.quicktime.still-image-time")
+            timeItem.dataType = kCMMetadataBaseDataType_SInt8 as String
+            timeItem.value = NSNumber(value: -1)
+            let stillOffset = max(0, pressTime - frames[0].time)
+            let group = AVTimedMetadataGroup(
+                items: [timeItem],
+                timeRange: CMTimeRange(
+                    start: CMTime(seconds: stillOffset,
+                                  preferredTimescale: 600),
+                    duration: CMTime(value: 1, timescale: 600)))
+            if !metadataAdaptor.append(group) {
+                BootLog.write("live still-image-time append failed: \(String(describing: writer.error))")
+            }
+        }
+        metadataInput?.markAsFinished()
         let startTime = frames[0].time
         var pool: CVPixelBufferPool?
-        CVPixelBufferPoolCreate(nil, nil, [
+        let poolStatus = CVPixelBufferPoolCreate(nil, nil, [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: width,
             kCVPixelBufferHeightKey as String: height] as CFDictionary, &pool)
+        if poolStatus != kCVReturnSuccess || pool == nil {
+            BootLog.write("live pixel pool failed status=\(poolStatus)")
+            writer.cancelWriting(); completion(nil); return
+        }
         var appended = 0
         var lastPTS = -1.0
         for (index, frame) in frames.enumerated() {
@@ -3477,36 +3697,79 @@ extension CameraManager {
             let pts = CMTime(seconds: ptsSeconds,
                              preferredTimescale: 600)
             var waited = 0
-            while !videoInput.isReadyForMoreMediaData, waited < 200 {
+            while !videoInput.isReadyForMoreMediaData, waited < 200,
+                  writer.status == .writing {
                 Thread.sleep(forTimeInterval: 0.005); waited += 1
             }
-            if adaptor.append(pixelBuffer, withPresentationTime: pts) {
-                appended += 1
+            if writer.status == .writing {
+                if adaptor.append(pixelBuffer,
+                                  withPresentationTime: pts) {
+                    appended += 1
+                } else {
+                    BootLog.write("live video append failed: \(String(describing: writer.error))")
+                }
             }
           }
         }
         videoInput.markAsFinished()
         if let audioInput {
+            var lastAudioPTS = -1.0
             for item in audio {
-                var timing = CMSampleTimingInfo()
-                CMSampleBufferGetSampleTimingInfo(item.buffer, at: 0,
-                                                  timingInfoOut: &timing)
-                timing.presentationTimeStamp = CMTime(
-                    seconds: max(0, item.time - startTime),
-                    preferredTimescale: 600)
+                // timing 条目数按源样本实际值（写死 1 条与
+                // 多条目样本不匹配时 CreateCopy 失败/异常）；
+                // pts 严格递增；等 writer 就绪再 append，
+                // 不就绪硬 append 会抛 ObjC 异常闪退
+                let entryCount = CMSampleBufferGetNumSampleTimingInfoEntries(
+                    item.buffer)
+                guard entryCount > 0 else { continue }
+                var timings = [CMSampleTimingInfo](
+                    repeating: CMSampleTimingInfo(), count: entryCount)
+                let timingStatus =
+                    CMSampleBufferGetSampleTimingInfoArray(
+                        item.buffer, entryCount: entryCount,
+                        timingArrayOut: &timings, entriesNeededOut: nil)
+                guard timingStatus == noErr else {
+                    BootLog.write("live audio timing failed status=\(timingStatus)")
+                    continue
+                }
+                let basePTS = max(0, item.time - startTime)
+                guard basePTS > lastAudioPTS else { continue }
+                let shift = basePTS
+                    - timings[0].presentationTimeStamp.seconds
+                for i in timings.indices {
+                    timings[i].presentationTimeStamp = CMTime(
+                        seconds: timings[i].presentationTimeStamp.seconds
+                            + shift,
+                        preferredTimescale: 600)
+                }
                 var copy: CMSampleBuffer?
-                CMSampleBufferCreateCopyWithNewTiming(
+                let copyStatus = CMSampleBufferCreateCopyWithNewTiming(
                     allocator: nil, sampleBuffer: item.buffer,
-                    sampleTimingEntryCount: 1,
-                    sampleTimingArray: [timing],
+                    sampleTimingEntryCount: entryCount,
+                    sampleTimingArray: timings,
                     sampleBufferOut: &copy)
-                if let copy, audioInput.isReadyForMoreMediaData {
-                    audioInput.append(copy)
+                guard copyStatus == noErr, let copy else {
+                    BootLog.write("live audio copy failed status=\(copyStatus)")
+                    continue
+                }
+                var waited = 0
+                while !audioInput.isReadyForMoreMediaData,
+                      waited < 100, writer.status == .writing {
+                    Thread.sleep(forTimeInterval: 0.005)
+                    waited += 1
+                }
+                if writer.status == .writing,
+                   audioInput.isReadyForMoreMediaData,
+                   audioInput.append(copy) {
+                    lastAudioPTS = basePTS
                 }
             }
             audioInput.markAsFinished()
         }
         writer.finishWriting {
+            if writer.status == .failed {
+                BootLog.write("live writer failed: \(String(describing: writer.error))")
+            }
             let ok = writer.status == .completed && appended >= 10
                 && FileManager.default.fileExists(atPath: url.path)
             BootLog.write("live synthesize frames=\(appended) audio=\(audio.count) ok=\(ok)")

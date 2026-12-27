@@ -56,7 +56,7 @@ enum PhotoSaver {
 
     /// 给配对视频写 content identifier（透传导出不重编码画面）；
     /// 原有 metadata（创建时间/机型/位置/软件）全部保留，只
-    /// 覆盖 content.identifier 与 still-image-time 两项——旧版
+    /// 覆盖 content.identifier 一项（still-image-time 定时轨道透传保留）——旧版
     /// exporter.metadata 只写这两项，把录制时写的创建时间/
     /// 机型/位置全冲掉。失败返回原 URL，调用方必须比对
     /// 返回值与入参：相同即没写成，静图不能单独带新标识。
@@ -74,14 +74,11 @@ enum PhotoSaver {
         idItem.key = "com.apple.quicktime.content.identifier" as NSString
         idItem.value = id as NSString
         idItem.dataType = kCMMetadataBaseDataType_UTF8 as String
-        let timeItem = AVMutableMetadataItem()
-        timeItem.keySpace = .quickTimeMetadata
-        timeItem.key = "com.apple.quicktime.still-image-time" as NSString
-        timeItem.value = NSNumber(value: 0)
-        timeItem.dataType = kCMMetadataBaseDataType_SInt8 as String
+        // still-image-time 是独立定时轨道，透传导出原样
+        // 保留，不再写顶层同名项（GPT 审查 P0）
         let existing = (try? await asset.load(.metadata)) ?? []
         exporter.metadata = mergedMovieMetadata(
-            existing: existing, overrides: [idItem, timeItem])
+            existing: existing, overrides: [idItem])
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             exporter.exportAsynchronously { cont.resume() }
         }
@@ -573,7 +570,7 @@ enum PhotoSaver {
                 tiff[kCGImagePropertyTIFFMake] = "Apple"
             }
             if tiff[kCGImagePropertyTIFFModel] == nil {
-                tiff[kCGImagePropertyTIFFModel] = deviceModelIdentifier()
+                tiff[kCGImagePropertyTIFFModel] = deviceModelName()
             }
             if tiff[kCGImagePropertyTIFFSoftware] == nil {
                 tiff[kCGImagePropertyTIFFSoftware] = "Lumen Film"
@@ -657,6 +654,24 @@ enum PhotoSaver {
             return out
         }
         return [:]
+    }
+
+    /// 本机营销型号名（相册按此映射镜头显示）
+    private static func deviceModelName() -> String {
+        let id = deviceModelIdentifier()
+        let names: [String: String] = [
+            "iPhone17,1": "iPhone 16 Pro",
+            "iPhone17,2": "iPhone 16 Pro Max",
+            "iPhone17,3": "iPhone 16",
+            "iPhone17,4": "iPhone 16 Plus",
+            "iPhone16,1": "iPhone 15 Pro",
+            "iPhone16,2": "iPhone 15 Pro Max",
+            "iPhone15,4": "iPhone 15",
+            "iPhone15,5": "iPhone 15 Plus",
+            "iPhone15,2": "iPhone 14 Pro",
+            "iPhone15,3": "iPhone 14 Pro Max",
+        ]
+        return names[id] ?? id
     }
 
     /// 本机型号标识（如 iPhone17,1），EXIF Model 兜底用

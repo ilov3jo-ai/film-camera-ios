@@ -539,6 +539,20 @@ enum Haptics {
     }
 }
 
+/// 按下/抬起上报的 ButtonStyle：touch down 即回调，
+/// 不依赖 DragGesture 与 Button 的手势竞争结果
+/// （Live 长按震动一直没感觉：simultaneousGesture
+/// 的 onChanged 在真机被 Button 吞掉不触发）。
+struct PressReportingButtonStyle: ButtonStyle {
+    var onPressChange: (Bool) -> Void
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .onChange(of: configuration.isPressed) { _, pressed in
+                onPressChange(pressed)
+            }
+    }
+}
+
 /// 液态阻尼滑杆（Fu 要求）：拖动时滑块拉长形变、轨道变粗，
 /// 数值带阻尼跟随手指（不瞬间跳），松手弹簧落定；
 /// 防误触：只有从滑块附近起手才生效，碰旁边不跳值。
@@ -2159,6 +2173,7 @@ struct ContentView: View {
     @State private var countdownTask: Task<Void, Never>?
     @State private var livePressTask: Task<Void, Never>?
     @State private var livePressTriggered = false
+    @State private var liveHapticTrigger = false
     /// 收藏状态源（与风格条共用同一实例，星标一改相机条立即置顶刷新）
     @ObservedObject private var favorites = FavoriteStocksStore.shared
     /// 相机条已滚到的相机 id（与风格条 lastScrolledStockID 同理：
@@ -3885,7 +3900,11 @@ struct ContentView: View {
                 } else {
                     camera.capturePhoto()
                 }
-                Haptics.impact(.medium)
+                // Live 震动在 touch down（PressReporting
+                // 回调）触发，这里不重复震
+                if captureMode != .live {
+                    Haptics.impact(.medium)
+                }
             } label: {
                 // 原生式快门：完整外圈环 + 内圆，不用液态玻璃（会缺一块/变形）
                 ZStack {
@@ -3918,43 +3937,45 @@ struct ContentView: View {
                                 ? (camera.isRecording ? "停止录制" : "开始录制")
                                 : captureMode == .live
                                 ? "Live 快门，点按照片长按 Live" : "快门")
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        guard captureMode == .live,
-                              livePressTask == nil,
-                              !camera.isCapturing else { return }
-                        Haptics.prepareLight()
-                        livePressTriggered = false
-                        livePressTask = Task {
-                            try? await Task.sleep(nanoseconds: 400_000_000)
-                            guard !Task.isCancelled else { return }
-                            await MainActor.run {
-                                livePressTriggered = true
-                                // 开始系统轻震一下；结束双弹跳
-                                // 按 Live 时长定时（合成中快门
-                                // disabled，松手手势可能被取消，
-                                // 不依赖合成成功与否都震）
-                                Haptics.impact(.medium)
-                                camera.captureLivePhoto()
-                                DispatchQueue.main.asyncAfter(
-                                    deadline: .now() + 1.6) {
-                                    Haptics.doubleLight()
-                                }
+            .buttonStyle(PressReportingButtonStyle { pressed in
+                // Live 震动新策略（Fu 定版）：touch down
+                // 即震一下，不等长按判定、不依赖手势成功；
+                // 长按触发合成后定时双震收尾
+                guard captureMode == .live else { return }
+                if pressed {
+                    guard livePressTask == nil,
+                          !camera.isCapturing else { return }
+                    // sensoryFeedback 对照（GPT 审查）：与
+                    // generator 双路触发，任一路生效即有感；
+                    // prepare 预热在 impact 内已做
+                    liveHapticTrigger.toggle()
+                    Haptics.impact(.medium)
+                    livePressTriggered = false
+                    livePressTask = Task {
+                        try? await Task.sleep(
+                            nanoseconds: 400_000_000)
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run {
+                            livePressTriggered = true
+                            camera.captureLivePhoto()
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + 1.6) {
+                                Haptics.doubleLight()
                             }
                         }
                     }
-                    .onEnded { _ in
-                        guard captureMode == .live else { return }
-                        livePressTask?.cancel()
-                        livePressTask = nil
-                        if !livePressTriggered, !camera.isCapturing {
-                            Haptics.impact(.medium)
-                            camera.captureLiveStill()
-                        }
-                        livePressTriggered = false
-                    })
-
+                } else {
+                    livePressTask?.cancel()
+                    livePressTask = nil
+                    if !livePressTriggered, !camera.isCapturing {
+                        camera.captureLiveStill()
+                    }
+                    livePressTriggered = false
+                }
+            })
+            .sensoryFeedback(trigger: liveHapticTrigger) { _, _ in
+                Haptics.enabled ? .impact(weight: .medium) : nil
+            }
             Spacer()
             // 六点按钮：胶片/质感面板。视频模式原始录制不套滤镜，隐藏此钮占位
             if captureMode == .video {
@@ -5670,6 +5691,18 @@ struct VersionNotesView: View {
 
     /// 1.0.1：本批 18 项（+ 光圈按钮图标居中）
     private let sections101: [(String, [String])] = [
+        ("续批十一", [
+            "Live 后 1.5 秒画面完整：按下不关环形采集，快照冻结后才合成",
+            "Live 静图时刻改标准定时轨道，配对更可靠",
+            "4K120 帧率硬筛选，不支持明示不静默降级；HDR 分 SDR/HLG/杜比严格判定",
+            "Live 震动双路触发：按下即震",
+        ]),
+        ("续批十", [
+            "视频 HDR 杜比视界：Main10+HLG 全套录制设置，格式评分帧率优先",
+            "4K120 正常速度录制，不再慢动作",
+            "拍摄信息对齐原生：机型名、主相机、等效焦距",
+            "Live 合成防偶发闪退；震动改按下即震、结束双震",
+        ]),
         ("续批九", [
             "视频编码修复：只选 420 format 并显式下发 HEVC，不再 ProRes",
             "4K60 不闪退：纯视频只留原生 movie 管线",
