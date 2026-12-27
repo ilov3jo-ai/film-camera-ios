@@ -490,6 +490,16 @@ enum Haptics {
         guard enabled else { return }
         UIImpactFeedbackGenerator(style: style).impactOccurred()
     }
+    /// 系统级轻震双弹跳（Live 长按结束反馈）
+    static func doubleLight() {
+        guard enabled else { return }
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.prepare()
+        generator.impactOccurred()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            generator.impactOccurred()
+        }
+    }
     static func success() {
         guard enabled else { return }
         UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -1989,14 +1999,14 @@ enum CaptureMode: String, CaseIterable {
 /// 点顶栏按钮在顶栏正下方展开液态玻璃选择卡，一次只开一个、互不重叠；
 /// 再点同一按钮或点菜单外区域收起，点其他顶栏按钮直接切换。
 enum TopMenu: Equatable, Hashable {
-    case stabilization, flash, live, aspect, format, hdr, torch, videoFormat
+    case stabilization, flash, aspect, format, hdr, torch, videoFormat
     /// 选择卡横向锚点：靠左的按钮卡片靠左，靠右的靠右，中间的居中，
     /// 卡片始终在顶栏下方，不压顶栏、不与底部控件重叠
     var alignment: Alignment {
         switch self {
         // HDR 紧跟闪光灯后（顶栏靠左），选择卡同样靠左展开
         case .stabilization, .flash, .torch, .hdr: return .leading
-        case .live, .aspect: return .center
+        case .aspect: return .center
         case .format, .videoFormat: return .trailing
         }
     }
@@ -2005,7 +2015,7 @@ enum TopMenu: Equatable, Hashable {
         case .videoFormat: return 292
         case .stabilization, .aspect: return 320
         case .format: return 292
-        case .flash, .live, .hdr, .torch: return 264
+        case .flash, .hdr, .torch: return 264
         }
     }
 }
@@ -2067,7 +2077,7 @@ struct ContentView: View {
     @AppStorage("setRetain") private var retainSettings = true
     @AppStorage("setRaw") private var preferRaw = false
     @AppStorage("setResolution") private var preferResolution = 24
-    @AppStorage("setLive") private var preferLive = true
+    @AppStorage("setLiveStab") private var preferLiveStab = 0   // Live 防抖默认关
     @AppStorage("setStab") private var preferStab = 2
     @AppStorage("setHDR") private var preferHDR = true   // HDR 默认开（Fu 定版）
     @AppStorage("hdrDefaultOn101") private var hdrDefaultOn101 = false
@@ -2174,8 +2184,10 @@ struct ContentView: View {
         lifecycleView
             .onChange(of: mirrorFront) { _, v in camera.setMirrorFront(v) }
             .onChange(of: shutterSound) { _, v in camera.shutterSound = v }
-            .onChange(of: preferLive) { _, v in
-                camera.setLivePhotoEnabled(v)
+            .onChange(of: preferLiveStab) { _, v in
+                if let level = LiveStabilizationLevel(rawValue: v) {
+                    camera.setLiveStabilization(level)
+                }
             }
             .onChange(of: preferHDR) { _, v in camera.hdrEnabled = v }
             .onChange(of: adj.originalMode) { _, v in
@@ -2221,9 +2233,12 @@ struct ContentView: View {
         outputPrefsSyncView
             .onChange(of: camera.rawEnabled) { _, v in if preferRaw != v { preferRaw = v } }
             .onChange(of: camera.resolution) { _, v in preferResolution = v.rawValue }
-            .onChange(of: camera.livePhotoEnabled) { _, v in
-                preferLive = v
-                if !v && topMenu == .stabilization { topMenu = nil }
+            .onChange(of: camera.liveStabilization) { _, v in
+                preferLiveStab = v.rawValue
+            }
+            .onChange(of: camera.isLiveSynthesizing) { _, synthesizing in
+                // Live 长按结束：系统轻震弹跳两下
+                if !synthesizing { Haptics.doubleLight() }
             }
             .onChange(of: camera.hdrEnabled) { _, v in preferHDR = v }
             .onChange(of: camera.stabilization) { _, v in preferStab = v.rawValue }
@@ -2532,7 +2547,7 @@ struct ContentView: View {
             markDefaultOff103 = true
         }
         if !retainSettings {
-            preferRaw = false; preferResolution = 24; preferLive = true
+            preferRaw = false; preferResolution = 24; preferLiveStab = 0
             preferStab = 2; preferHDR = true; preferMarkStyle = 0
             preferMarkPosition = 0; preferMarkText = ""
             showGrid = true; showLevel = true
@@ -2540,7 +2555,7 @@ struct ContentView: View {
         }
         camera.rawEnabled = preferRaw
         camera.resolution = PhotoResolution(rawValue: preferResolution) ?? .mp24
-        camera.livePhotoEnabled = preferLive
+        camera.liveStabilization = LiveStabilizationLevel(rawValue: preferLiveStab) ?? .off
         camera.stabilization = LiveStabilizationLevel(rawValue: preferStab) ?? .level2
         camera.hdrEnabled = preferHDR
         camera.mirrorFront = mirrorFront
@@ -2872,7 +2887,6 @@ struct ContentView: View {
         switch menu {
         case .stabilization: stabilizationMenuCard
         case .flash: flashMenuCard
-        case .live: liveMenuCard
         case .aspect: aspectMenuCard
         case .format: formatPanelCard
         case .hdr: hdrMenuCard
@@ -2912,13 +2926,19 @@ struct ContentView: View {
     private var stabilizationMenuCard: some View {
         menuCard(.stabilization, title: "防抖",
                  note: captureMode == .live
-                    ? "Live 相机防抖恒生效，片段与静图同滤镜"
-                    : "视频防抖恒生效，4K 60 最高二级，4K 120 关闭") {
+                    ? "Live 防抖默认关闭，手动开启；片段与静图同滤镜"
+                    : "视频防抖，4K 60 最高二级，4K 120 关闭") {
             menuSegments {
                 ForEach(LiveStabilizationLevel.allCases) { level in
                     segmentButton(level.label,
-                                  selected: camera.stabilization == level) {
-                        camera.setStabilization(level)
+                                  selected: (captureMode == .live
+                                             ? camera.liveStabilization
+                                             : camera.stabilization) == level) {
+                        if captureMode == .live {
+                            camera.setLiveStabilization(level)
+                        } else {
+                            camera.setStabilization(level)
+                        }
                         closeTopMenu()
                     }
                 }
@@ -2940,22 +2960,6 @@ struct ContentView: View {
                 segmentButton("自动", selected: camera.flashMode == .auto) {
                     camera.flashMode = .auto
                     showToast("闪光灯自动"); closeTopMenu()
-                }
-            }
-        }
-    }
-
-    private var liveMenuCard: some View {
-        menuCard(.live, title: "Live Photo",
-                 note: "照片 Live；带防抖去 Live 模式拍") {
-            menuSegments {
-                segmentButton("关闭", selected: !camera.livePhotoEnabled) {
-                    camera.setLivePhotoEnabled(false)
-                    showToast("Live Photo 关"); closeTopMenu()
-                }
-                segmentButton("开启", selected: camera.livePhotoEnabled) {
-                    camera.setLivePhotoEnabled(true)
-                    showToast("Live Photo 开"); closeTopMenu()
                 }
             }
         }
@@ -3030,7 +3034,7 @@ struct ContentView: View {
         menuCard(.videoFormat,
                  title: captureMode == .live ? "Live 格式" : "视频格式",
                  note: captureMode == .live
-                    ? "防抖恒生效，滤镜烘入片段；点按照片，长按 Live"
+                    ? "滤镜烘入片段；点按照片，长按 Live；防抖在顶栏手动开"
                     : "原始相机录制，不套滤镜；4K 60 防抖最高二级，4K 120 防抖关闭") {
             VStack(alignment: .leading, spacing: 10) {
                 menuSegments {
@@ -3053,8 +3057,9 @@ struct ContentView: View {
                         .opacity(captureMode == .live && option == .uhd120 ? 0.35 : 1)
                     }
                 }
-                // 视频防抖收进视频格式菜单（顶栏不再单放防抖按钮）；
-                // 选防抖不关菜单，可顺手再选格式，点菜单外收起
+                // 视频防抖收进视频格式菜单；Live 防抖在顶栏
+                // 设置与帧率之间单独按钮，此处不重复
+                if captureMode == .video {
                 Text("防抖").font(.caption.bold())
                     .foregroundStyle(Color.appPrimaryText.opacity(0.65))
                 menuSegments {
@@ -3071,6 +3076,7 @@ struct ContentView: View {
                         .opacity(greyed ? 0.35 : 1)
                     }
                 }
+                }
             }
         }
     }
@@ -3086,9 +3092,8 @@ struct ContentView: View {
     private var topBar: some View {
         HStack(spacing: 0) {
             if captureMode == .live {
-                // Live 顶栏只留防抖 / 格式 / 设置（Fu 构思）
-                stabilizationTopButton
-                    .transition(.opacity)
+                // Live 顶栏：帧率 / 防抖 / 设置，防抖在设置与
+                // 帧率之间（Fu 定版），默认关手动开
                 Spacer()
                 if camera.isLiveSynthesizing {
                     Text("合成中").font(.caption.bold())
@@ -3096,6 +3101,8 @@ struct ContentView: View {
                         .transition(.opacity)
                 }
                 videoFormatTopButton
+                    .transition(.opacity)
+                stabilizationTopButton
                     .transition(.opacity)
             } else if captureMode == .video {
                 // 视频顶栏：闪光灯常亮 + 视频格式；不显示拍照的 Live/画幅/HEIF/HDR
@@ -3116,11 +3123,10 @@ struct ContentView: View {
                 videoFormatTopButton
                     .transition(.opacity)
             } else {
-                flashTopButton
-                // HDR 图标紧跟闪光灯后边（Fu 2026-12-27）
+                // 照片档无 Live 图标（Fu 定版）：闪光灯移到
+                // 原 Live 位置（HDR 之后）
                 hdrTopButton
-                liveTopButton
-                // 照片模式防抖不开、图标隐藏（Fu 定版）
+                flashTopButton
                 aspectTopButton
                 formatTopButton
             }
@@ -3133,7 +3139,6 @@ struct ContentView: View {
         .padding(.horizontal, 6).padding(.top, 6).padding(.bottom, 4)
         // 防抖图标显隐时其余按钮平滑补位，不跳不留空；
         // 顶栏各图标状态/打开态统一点选过渡，不生硬跳变
-        .animation(.tapSelect, value: camera.livePhotoEnabled)
         .animation(.tapSelect, value: camera.liveStabilizationUnavailable)
         .animation(.tapSelect, value: topMenu)
         .animation(.tapSelect, value: camera.hdrEnabled)
@@ -3234,19 +3239,6 @@ struct ContentView: View {
             .contentShape(Rectangle())
         }
         .accessibilityLabel("闪光灯，点开选择")
-    }
-
-    private var liveTopButton: some View {
-        Button {
-            toggleTopMenu(.live)
-        } label: {
-            Image(systemName: camera.livePhotoEnabled ? "livephoto" : "livephoto.slash")
-                .foregroundStyle(camera.livePhotoEnabled ? Color.sunset : .gray)
-                .frame(width: 42, height: 48)
-                .background(topButtonBackground(.live))
-                .contentShape(Rectangle())
-        }
-        .accessibilityLabel("Live Photo，点开选择")
     }
 
     /// 开始倒计时：大数字逐秒显示，结束自动拍（复用 capturePhoto）
@@ -3690,57 +3682,110 @@ struct ContentView: View {
         }
     }
 
-    /// 双击曝光条恢复默认 0（Fu 2026-12-27）
+    /// 双击曝光面板恢复全自动（EV 归零 + ISO/快门自动）
     private func resetExposureBias() {
-        withAnimation(.tapSelect) { camera.setExposureBias(0) }
+        withAnimation(.tapSelect) {
+            camera.setExposureBias(0)
+            camera.resetManualExposure()
+        }
         Haptics.impact(.medium)
-        showToast("曝光已恢复默认 0")
+        showToast("曝光已恢复自动")
         scheduleExposureHide()
     }
 
-    /// 曝光补偿竖滑杆（玻璃胶囊）：快门左侧太阳钮或点按对焦呼出，
-    /// 拖动实时 camera.setExposureBias（设备钳制 ±2），数值标签
-    /// 常显，双击整条或点「归零」恢复 0。
-    private var exposureOverlay: some View {
-        HStack {
-            Spacer()
-            VStack(spacing: 6) {
-                Image(systemName: "sun.max.fill")
-                    .font(.caption2).foregroundStyle(Color.sunset)
-                GuardedSlider(value: Binding(
-                    get: { Double(camera.exposureBias) },
-                    set: { camera.setExposureBias(Float($0))
-                           scheduleExposureHide(after: 6) }), range: -2...2)
-                    .frame(width: 112)
-                    .rotationEffect(.degrees(-90))
-                    .frame(width: 36, height: 112)
-                Text(String(format: "%+.1f", camera.exposureBias))
-                    .font(.caption2.bold().monospacedDigit())
-                    .foregroundStyle(abs(camera.exposureBias) < 0.01
-                                     ? Color.appPrimaryText : Color.sunset)
-                Button {
-                    resetExposureBias()
-                } label: {
-                    Text("归零").font(.caption2.bold())
-                        .foregroundStyle(abs(camera.exposureBias) < 0.01
-                                         ? Color.appPrimaryText.opacity(0.35)
-                                         : Color.sunset)
-                        .frame(width: 36, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .disabled(abs(camera.exposureBias) < 0.01)
-                .accessibilityLabel("曝光补偿归零")
-            }
-            .padding(.vertical, 9).padding(.horizontal, 4)
-            .liquidGlass(cornerRadius: 999, interactive: true)
-            .contentShape(Capsule())
-            // 双击整条恢复默认 0；与滑杆拖动共存（拖动不触发双击，
-            // 双击不抢拖动），不影响点按对焦/捏合/上滑手势
-            .gesture(TapGesture(count: 2).onEnded { resetExposureBias() })
-            .padding(.trailing, 10)
-            .accessibilityElement(children: .contain)
-            .accessibilityHint("拖动调曝光补偿，双击恢复默认 0")
+    private func shutterLabel(_ seconds: Double) -> String {
+        if seconds >= 1 {
+            return String(format: "%.1fs", seconds)
         }
+        return "1/\(max(1, Int((1 / max(seconds, 0.00001)).rounded())))"
+    }
+
+    /// 曝光面板（Fu 定版竖竖横）：左竖杆 EV 补偿、右竖杆
+    /// ISO、下横杆快门（短杆居中不通栏）。ISO/快门对数
+    /// 刻度，拖动即手动锁定（另一项定格），双击恢复自动。
+    private var exposureOverlay: some View {
+        VStack {
+            Spacer()
+            HStack(alignment: .center) {
+                exposureVerticalSlider(
+                    title: "EV",
+                    valueText: String(format: "%+.1f", camera.exposureBias),
+                    active: abs(camera.exposureBias) >= 0.01,
+                    binding: Binding(
+                        get: { Double(camera.exposureBias) },
+                        set: { camera.setExposureBias(Float($0))
+                               scheduleExposureHide(after: 6) }),
+                    range: Double(camera.exposureBiasLimits.lowerBound)
+                        ...Double(camera.exposureBiasLimits.upperBound))
+                Spacer()
+                exposureVerticalSlider(
+                    title: "ISO",
+                    valueText: camera.manualISO.map {
+                        "\(Int($0.rounded()))"
+                    } ?? "自动",
+                    active: camera.manualISO != nil,
+                    binding: Binding(
+                        get: { log2(Double(camera.manualISO
+                                           ?? camera.currentISO)) },
+                        set: { camera.setManualISO(Float(pow(2.0, $0)))
+                               scheduleExposureHide(after: 6) }),
+                    range: log2(Double(camera.isoRange.lowerBound))
+                        ...log2(Double(camera.isoRange.upperBound)))
+            }
+            .padding(.horizontal, 14)
+            // 下横杆快门：短杆居中
+            VStack(spacing: 4) {
+                HStack(spacing: 8) {
+                    Text("快门").font(.caption2.bold())
+                    Text(camera.manualShutterSeconds.map {
+                        shutterLabel($0)
+                    } ?? "自动")
+                        .font(.caption2.bold().monospacedDigit())
+                        .foregroundStyle(camera.manualShutterSeconds != nil
+                                         ? Color.sunset
+                                         : Color.appPrimaryText)
+                }
+                .foregroundStyle(Color.appPrimaryText)
+                GuardedSlider(value: Binding(
+                    get: { log2(camera.manualShutterSeconds
+                                ?? camera.currentShutterSeconds) },
+                    set: { camera.setManualShutter(seconds: pow(2.0, $0))
+                           scheduleExposureHide(after: 6) }),
+                    range: log2(camera.shutterRange.lowerBound)
+                        ...log2(camera.shutterRange.upperBound))
+                    .frame(width: 190)
+            }
+            .padding(.vertical, 8).padding(.horizontal, 14)
+            .liquidGlass(cornerRadius: 24, interactive: true)
+            .padding(.top, 10).padding(.bottom, 14)
+        }
+        .simultaneousGesture(
+            TapGesture(count: 2).onEnded { resetExposureBias() })
+        .accessibilityElement(children: .contain)
+        .accessibilityHint("左曝光补偿，右 ISO，下快门，双击恢复自动")
+    }
+
+    private func exposureVerticalSlider(
+        title: String, valueText: String, active: Bool,
+        binding: Binding<Double>,
+        range: ClosedRange<Double>) -> some View {
+        VStack(spacing: 6) {
+            Text(valueText)
+                .font(.caption2.bold().monospacedDigit())
+                .foregroundStyle(active ? Color.sunset
+                                 : Color.appPrimaryText)
+                .lineLimit(1)
+            GuardedSlider(value: binding, range: range)
+                .frame(width: 150)
+                .rotationEffect(.degrees(-90))
+                .frame(width: 38, height: 150)
+            Text(title)
+                .font(.caption2.bold())
+                .foregroundStyle(Color.appPrimaryText)
+        }
+        .padding(.vertical, 10).padding(.horizontal, 4)
+        .liquidGlass(cornerRadius: 999, interactive: true)
+        .contentShape(Capsule())
     }
 
     /// 变焦胶囊 .5 / 1× / 2 / 5（按设备镜头：无超广角不显示 .5，前置只有 1×）
@@ -3811,24 +3856,20 @@ struct ContentView: View {
                 if showExposure { scheduleExposureHide(after: 6) }
                 Haptics.impact(.light)
             } label: {
-                VStack(spacing: 1) {
-                    Image(systemName: "sun.max.fill")
-                        .font(.system(size: 19, weight: .semibold))
-                    Text(abs(camera.exposureBias) < 0.01
-                         ? "曝光"
-                         : String(format: "%+.1f", camera.exposureBias))
-                        .font(.system(size: 10, weight: .bold).monospacedDigit())
-                        .lineLimit(1)
-                }
+                // 曝光只要图标不要字（Fu 定版）；手动/非零时变橙
+                Image(systemName: "sun.max.fill")
+                    .font(.system(size: 21, weight: .semibold))
                 .foregroundStyle(showExposure
                                  || abs(camera.exposureBias) >= 0.01
+                                 || camera.manualISO != nil
+                                 || camera.manualShutterSeconds != nil
                                  ? Color.sunset : Color.appPrimaryText)
                 .frame(width: 58, height: 58, alignment: .center)
                 .liquidGlass(cornerRadius: 999, interactive: true)
             }
             .disabled(camera.state != .running)
             .opacity(camera.state == .running ? 1 : 0.45)
-            .accessibilityLabel("曝光补偿 \(String(format: "%+.1f", camera.exposureBias))，点开竖滑杆，双击滑杆归零")
+            .accessibilityLabel("曝光调节，点开面板，双击恢复自动")
             }
 
             Spacer()
@@ -3892,7 +3933,9 @@ struct ContentView: View {
                             guard !Task.isCancelled else { return }
                             await MainActor.run {
                                 livePressTriggered = true
-                                Haptics.impact(.medium)
+                                // 开始系统轻震一下，结束双弹跳
+                                // （isLiveSynthesizing 变 false 时）
+                                Haptics.impact(.light)
                                 camera.captureLivePhoto()
                             }
                         }
@@ -5591,6 +5634,13 @@ struct VersionNotesView: View {
 
     /// 1.0.1：本批 18 项（+ 光圈按钮图标居中）
     private let sections101: [(String, [String])] = [
+        ("续批六", [
+            "视频无法录制与切视频闪退修复：格式逐档降档兜底，4K 120 恒 HEVC 杜比视界",
+            "照片档去掉 Live 图标，闪光灯移到原 Live 位置；Live 只在 Live 档拍",
+            "曝光按钮只要图标；曝光面板左 EV、右 ISO、下快门（短杆），双击恢复自动",
+            "Live 防抖移到设置与帧率之间，默认关闭手动开启",
+            "Live 长按开始轻震一下、结束弹跳两下（系统级轻震）",
+        ]),
         ("修复", [
             "光圈砍掉，位置换曝光补偿：竖滑杆调明暗、双击归零",
             "4K 120 闪退修复，视频恒 HEVC 杜比视界不再 ProRes，拍摄信息补全",

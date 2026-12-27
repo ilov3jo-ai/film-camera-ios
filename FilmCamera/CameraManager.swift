@@ -273,7 +273,19 @@ final class CameraManager: NSObject, ObservableObject {
     /// 显示变焦倍率（.5 = 超广角，1/2/5 = 主摄变焦），UI 胶囊选中态据此
     @Published var zoom: CGFloat = 1.0
     @Published var exposureBias: Float = 0
-    @Published var livePhotoEnabled = true
+    /// 手动 ISO/快门（nil=自动）：曝光面板右竖杆 ISO、
+    /// 下横杆快门，任一手动即 custom 曝光锁定两者
+    /// （另一项取当前自动值定格），双击恢复全自动。
+    @Published var manualISO: Float? = nil
+    @Published var manualShutterSeconds: Double? = nil
+    @Published var isoRange: ClosedRange<Float> = 50...3200
+    @Published var shutterRange: ClosedRange<Double> = (1.0/8000)...1.0
+    /// 当前自动 ISO/快门（滑杆初始位置与手动定格基准）
+    @Published var currentISO: Float = 100
+    @Published var currentShutterSeconds: Double = 1.0/250
+    /// 照片模式不再拍 Live（Fu 定版：Live 只在 Live 档），
+    /// 恒 false，保留字段供旧调用点兼容
+    @Published var livePhotoEnabled = false
     /// Live 在最终配置（format+maxPhotoDimensions+防抖+输出集合）下
     /// 实测是否真支持；UI 提示以此为准，不假装支持
     @Published var livePhotoSupported = false
@@ -283,6 +295,10 @@ final class CameraManager: NSObject, ObservableObject {
     /// 防抖等级（默认二级），切换不中断预览；照片模式只作用于
     /// 照片 Live 连接，视频模式作用于预览/movie 连接
     @Published var stabilization: LiveStabilizationLevel = .level2
+    /// Live 档防抖独立档位：默认关闭、用户手动开启
+    /// （Fu 定版），与视频防抖互不影响；持久化由 UI 层
+    /// AppStorage 首次默认 0 实现
+    @Published var liveStabilization: LiveStabilizationLevel = .off
     /// 实际生效防抖：恒由成片连接的 activeVideoStabilizationMode
     /// 反查发布（照片模式看 photoLive、视频模式看 movie），
     /// 不拿偏好/preferred 档冒充实际档，顶栏图标显示这个。
@@ -384,7 +400,10 @@ final class CameraManager: NSObject, ObservableObject {
     private var queueRawEnabled = false
     private var queueStabilization: LiveStabilizationLevel = .level2
     private var queueMirrorFront = true
-    private var queueLiveEnabled = true
+    private var queueLiveEnabled = false
+    private var queueLiveStabilization: LiveStabilizationLevel = .off
+    private var queueManualISO: Float? = nil
+    private var queueManualShutterSeconds: Double? = nil
     private var queueExposureBias: Float = 0
     /// 实际生效像素档（Live 约束下可能低于用户偏好
     /// queueResolution）
@@ -713,7 +732,8 @@ final class CameraManager: NSObject, ObservableObject {
     /// 主线程把设置同步到会话队列副本（调用方在主线程）
     private func syncQueueCopies() {
         let res = resolution, raw = rawEnabled, stab = stabilization
-        let mirror = mirrorFront, live = livePhotoEnabled
+        let mirror = mirrorFront, live = false
+        let liveStab = liveStabilization
         let original = originalMode, sharpen = sharpeningEnabled
         let frontSim = frontLandscapeSim
         sessionQueue.async {
@@ -722,6 +742,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.queueStabilization = stab
             self.queueMirrorFront = mirror
             self.queueLiveEnabled = live
+            self.queueLiveStabilization = liveStab
             self.queueOriginalMode = original
             self.queueSharpeningEnabled = sharpen
             self.queueFrontLandscapeSim = frontSim
@@ -739,7 +760,15 @@ final class CameraManager: NSObject, ObservableObject {
         // Live/视频界面）；Live 模式恒生效；视频 4K120
         // 防抖默认关闭，4K60 封顶二级，切回自动恢复偏好档
         guard queueVideoMode else { return .off }
-        if !queueLiveMode, queueVideoFormat == .uhd120 { return .off }
+        if queueLiveMode {
+            // Live 防抖默认关、手动开（独立档位）
+            if queueVideoFormat == .uhd60,
+               queueLiveStabilization.rawValue > LiveStabilizationLevel.level2.rawValue {
+                return .level2
+            }
+            return queueLiveStabilization
+        }
+        if queueVideoFormat == .uhd120 { return .off }
         if queueVideoFormat == .uhd60,
            queueStabilization.rawValue > LiveStabilizationLevel.level2.rawValue {
             return .level2
@@ -754,6 +783,8 @@ final class CameraManager: NSObject, ObservableObject {
     /// Live 含声音需麦克风输入（Apple 文档）：首次开启且未决定时
     /// 请求权限，拒绝则 Live 无声但仍可拍，日志明示。
     func setLivePhotoEnabled(_ enabled: Bool) {
+        // 照片档 Live 已取消（Fu 定版）：恒关，忽略开启请求
+        let enabled = false
         guard enabled != livePhotoEnabled else { return }
         livePhotoEnabled = enabled
         BootLog.write("setLivePhotoEnabled \(enabled)")
@@ -784,10 +815,12 @@ final class CameraManager: NSObject, ObservableObject {
         isConfigured = true
         BootLog.write("configure begin")
         session.beginConfiguration()
-        // Apple AVCam 官方路径：拍照 .photo、视频 .high。旧版恒
+        // 拍照 .photo；视频 .inputPriority 手动选 format
+        // （.high 预设上限 1080p，与 4K format 冲突会抛异常
+        // 闪退/选不到格式，是切视频闪退与无法录制根源之一）。旧版恒
         // .inputPriority 再手动挑大视频流 format，Live 在
         // 三档像素下都可能被管线判不支持。
-        session.sessionPreset = queueVideoMode ? .high : .photo
+        session.sessionPreset = queueVideoMode ? .inputPriority : .photo
         guard let device = Self.bestDevice(position: .back),
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else {
@@ -1385,10 +1418,20 @@ final class CameraManager: NSObject, ObservableObject {
         let rawOK = photoOutput.isAppleProRAWSupported
             || !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
         BootLog.write("capabilities maxMP=\(maxPixels / 1_000_000) rawSupported=\(rawOK) proRAW=\(photoOutput.isAppleProRAWSupported)")
+        let format = device.activeFormat
+        let isoLo = format.minISO, isoHi = format.maxISO
+        let shLo = format.minExposureDuration.seconds
+        let shHi = format.maxExposureDuration.seconds
+        let curISO = device.iso
+        let curShutter = device.exposureDuration.seconds
         DispatchQueue.main.async {
             self.availableMaxMP = maxPixels / 1_000_000
             self.rawSupported = rawOK
             if !rawOK { self.rawEnabled = false }
+            if isoLo > 0, isoHi > isoLo { self.isoRange = isoLo...isoHi }
+            if shLo > 0, shHi > shLo { self.shutterRange = shLo...shHi }
+            if curISO > 0 { self.currentISO = curISO }
+            if curShutter > 0 { self.currentShutterSeconds = curShutter }
         }
     }
 
@@ -1494,6 +1537,18 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    /// Live 档防抖开关（默认关、手动开，独立于视频防抖）
+    func setLiveStabilization(_ level: LiveStabilizationLevel) {
+        liveStabilization = level
+        BootLog.write("setLiveStabilization \(level.label)")
+        sessionQueue.async {
+            self.queueLiveStabilization = level
+            guard self.isConfigured, self.queueLiveMode else { return }
+            self.applyStabilization(self.effectiveStabilization,
+                                    notify: true, confirm: true)
+        }
+    }
+
     /// 由成片连接 active 防抖模式反查实际档并发布给顶栏图标：
     /// 照片模式只看 photoLive 连接，视频模式看 movie 连接
     /// （未挂会话时退看预览）；连接不存在/不支持恒关闭。
@@ -1584,11 +1639,12 @@ final class CameraManager: NSObject, ObservableObject {
         // 等系统把 active 档位定下来再复核发布，避免图标停在
         // 切换前的旧 active；期间切档/换模式/Live 开关变化
         // 则以最新一次应用的复核为准，不发布旧结果
-        let selectedSnapshot = queueStabilization
+        let selectedSnapshot = queueLiveMode ? queueLiveStabilization : queueStabilization
         let videoModeSnapshot = queueVideoMode
         let liveSnapshot = queueLiveEnabled
         sessionQueue.asyncAfter(deadline: .now() + 0.5) {
-            guard self.queueStabilization == selectedSnapshot,
+            guard (self.queueLiveMode ? self.queueLiveStabilization
+                   : self.queueStabilization) == selectedSnapshot,
                   self.queueVideoMode == videoModeSnapshot,
                   self.queueLiveEnabled == liveSnapshot else { return }
             let actual = self.publishActualStabilization()
@@ -1699,8 +1755,11 @@ final class CameraManager: NSObject, ObservableObject {
                 }
             }
         }
-        // 换镜头后曝光补偿限位/实际值按新 device 重下发
+        // 换镜头后曝光补偿限位/实际值按新 device 重下发，
+        // 手动 ISO/快门按新镜头区间钳制恢复
         lastExposureApplied = .nan
+        applyExposureBiasToDevice(force: true)
+        applyManualExposure()
         // 新镜头重新应用防抖等级；照片模式先关 Live 再设
         // preferred（顺序硬约束），随后 reconcile 搜索定版
         // 并 toast，此处不抢报搜索前的旧 active 档；视频模式
@@ -1883,6 +1942,102 @@ final class CameraManager: NSObject, ObservableObject {
         publishExposureBias(clamped)
     }
 
+    // MARK: 手动 ISO / 快门（曝光面板）
+
+    func setManualISO(_ value: Float?) {
+        if let value, !value.isFinite { return }
+        manualISO = value
+        sessionQueue.async {
+            self.queueManualISO = value
+            self.applyManualExposure()
+        }
+    }
+
+    func setManualShutter(seconds: Double?) {
+        if let seconds, !seconds.isFinite || seconds <= 0 { return }
+        manualShutterSeconds = seconds
+        sessionQueue.async {
+            self.queueManualShutterSeconds = seconds
+            self.applyManualExposure()
+        }
+    }
+
+    /// 双击恢复全自动：ISO/快门回连续自动测光，EV 补偿保留
+    func resetManualExposure() {
+        manualISO = nil
+        manualShutterSeconds = nil
+        sessionQueue.async {
+            self.queueManualISO = nil
+            self.queueManualShutterSeconds = nil
+            self.applyManualExposure()
+        }
+    }
+
+    /// 下发手动曝光（会话队列）：任一手动即 custom 锁定
+    /// ISO+快门（另一项取当前自动值定格）；全自动恢复
+    /// continuousAutoExposure 并重申 EV 补偿。数值钳进
+    /// 当前 format 的 ISO/曝光时长区间，换镜头/format 后
+    /// 调用本函数即按新区间钳制恢复，不越界抛异常。
+    private func applyManualExposure() {
+        guard let device else { return }
+        let format = device.activeFormat
+        let isoLo = format.minISO, isoHi = format.maxISO
+        let shLo = format.minExposureDuration.seconds
+        let shHi = format.maxExposureDuration.seconds
+        DispatchQueue.main.async {
+            if isoLo > 0, isoHi > isoLo { self.isoRange = isoLo...isoHi }
+            if shLo > 0, shHi > shLo { self.shutterRange = shLo...shHi }
+            if device.iso > 0 { self.currentISO = device.iso }
+            let cur = device.exposureDuration.seconds
+            if cur > 0 { self.currentShutterSeconds = cur }
+        }
+        guard queueManualISO != nil || queueManualShutterSeconds != nil else {
+            do {
+                try device.lockForConfiguration()
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+                device.unlockForConfiguration()
+            } catch {}
+            lastExposureApplied = .nan
+            applyExposureBiasToDevice(force: true)
+            return
+        }
+        guard device.isExposureModeSupported(.custom) else {
+            BootLog.write("manual exposure: custom unsupported")
+            DispatchQueue.main.async {
+                self.manualISO = nil
+                self.manualShutterSeconds = nil
+                self.onVideoMessage?("当前镜头不支持手动 ISO/快门")
+            }
+            queueManualISO = nil
+            queueManualShutterSeconds = nil
+            return
+        }
+        let iso = min(max(queueManualISO ?? device.iso, isoLo), isoHi)
+        let seconds = min(max(queueManualShutterSeconds
+                              ?? device.exposureDuration.seconds, shLo), shHi)
+        // 定格另一项并发布钳制后实际值，滑杆与设备一致
+        queueManualISO = iso
+        queueManualShutterSeconds = seconds
+        DispatchQueue.main.async {
+            self.manualISO = iso
+            self.manualShutterSeconds = seconds
+            self.currentISO = iso
+            self.currentShutterSeconds = seconds
+        }
+        do {
+            try device.lockForConfiguration()
+            device.setExposureModeCustom(
+                duration: CMTime(seconds: seconds, preferredTimescale: 1000000),
+                iso: iso, completionHandler: nil)
+            device.unlockForConfiguration()
+            BootLog.write("manual exposure iso=\(iso) shutter=\(seconds)")
+        } catch {
+            BootLog.write("manual exposure lock failed: \(error)")
+        }
+    }
+
     /// 设备默认连续对焦/测光（会话队列调用）：支持才设，
     /// 不支持的模式硬设会抛 ObjC 异常（Swift do/catch 抓不住）。
     private func configureContinuousFocus(_ device: AVCaptureDevice) {
@@ -1918,11 +2073,14 @@ final class CameraManager: NSObject, ObservableObject {
                 if device.isFocusModeSupported(.continuousAutoFocus) {
                     device.focusMode = .continuousAutoFocus
                 }
-                if device.isExposurePointOfInterestSupported {
-                    device.exposurePointOfInterest = center
-                }
-                if device.isExposureModeSupported(.continuousAutoExposure) {
-                    device.exposureMode = .continuousAutoExposure
+                if self.queueManualISO == nil,
+                   self.queueManualShutterSeconds == nil {
+                    if device.isExposurePointOfInterestSupported {
+                        device.exposurePointOfInterest = center
+                    }
+                    if device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
                 }
                 device.unlockForConfiguration()
             } catch {}
@@ -1958,11 +2116,14 @@ final class CameraManager: NSObject, ObservableObject {
                 if device.isFocusModeSupported(.autoFocus) {
                     device.focusMode = .autoFocus
                 }
-                if device.isExposurePointOfInterestSupported {
-                    device.exposurePointOfInterest = devicePoint
-                }
-                if device.isExposureModeSupported(.autoExpose) {
-                    device.exposureMode = .autoExpose
+                if self.queueManualISO == nil,
+                   self.queueManualShutterSeconds == nil {
+                    if device.isExposurePointOfInterestSupported {
+                        device.exposurePointOfInterest = devicePoint
+                    }
+                    if device.isExposureModeSupported(.autoExpose) {
+                        device.exposureMode = .autoExpose
+                    }
                 }
                 device.isSubjectAreaChangeMonitoringEnabled = true
                 device.unlockForConfiguration()
@@ -1978,7 +2139,9 @@ final class CameraManager: NSObject, ObservableObject {
                     if device.isFocusModeSupported(.continuousAutoFocus) {
                         device.focusMode = .continuousAutoFocus
                     }
-                    if device.isExposureModeSupported(.continuousAutoExposure) {
+                    if self.queueManualISO == nil,
+                       self.queueManualShutterSeconds == nil,
+                       device.isExposureModeSupported(.continuousAutoExposure) {
                         device.exposureMode = .continuousAutoExposure
                     }
                     device.unlockForConfiguration()
@@ -1993,7 +2156,7 @@ final class CameraManager: NSObject, ObservableObject {
         guard !isCapturing, !isSwitchingResolution, !isVideoMode else { return }
         isCapturing = true
         let wantRaw = rawEnabled && rawSupported
-        let wantLive = livePhotoEnabled && !wantRaw
+        let wantLive = false   // 照片档不拍 Live（Fu 定版）
         // Live 录音会把自播咔嚓声录进去（Fu 真机反馈）：Live
         // 开时不播快门声，环境声照常录；非 Live 照常咔嚓。
         if shutterSound && !wantLive { AudioServicesPlaySystemSound(1108) }
@@ -2426,7 +2589,7 @@ extension CameraManager {
             if !live { self.clearLiveRing() }
             guard self.isConfigured else { return }
             self.session.beginConfiguration()
-            self.session.sessionPreset = video ? .high : .photo
+            self.session.sessionPreset = video ? .inputPriority : .photo
             // Live 全尺寸帧（静图 4K）；照片/视频预览小帧省管线。
             // 顺序硬约束：先关 automatically 再改 delivers。
             self.videoOutput.automaticallyConfiguresOutputBufferDimensions = false
@@ -2443,7 +2606,7 @@ extension CameraManager {
                 if live { self.ensureLiveAudioInput() }
                 DispatchQueue.main.async {
                     self.onVideoMessage?(live
-                        ? "Live 相机 · 防抖开 · 点按照片长按 Live"
+                        ? self.liveStabilization == .off ? "Live 相机 · 点按照片长按 Live" : "Live 相机 · 防抖开 · 点按照片长按 Live"
                         : !result.supported
                         ? "当前镜头不支持 \(format.label)，请换档位或镜头"
                         : result.hdr
@@ -2606,30 +2769,62 @@ extension CameraManager {
                 guard !Self.isProResFormat(format) else { continue }
                 let dims = CMVideoFormatDescriptionGetDimensions(
                     format.formatDescription)
-                guard dims.width >= option.width,
-                      dims.height >= option.height,
-                      Self.frameRateRange(of: format,
-                                          fps: option.fps) != nil
-                else { continue }
+                guard dims.width > 0, dims.height > 0 else { continue }
                 if hdr {
                     guard format.supportedColorSpaces
                             .contains(.HLG_BT2020),
                           format.isVideoHDRSupported else { continue }
-                } else {
-                    guard format.supportedColorSpaces
-                            .contains(.sRGB) else { continue }
                 }
-                let excess = Double(dims.width - option.width)
-                    + Double(dims.height - option.height)
+                // 尺寸：精确最优，其次不小于目标最小者，
+                // 再其次最接近目标的较小者（前置/超广角
+                // 达不到 4K120 时降档录，不再整档拒绝）
+                let exactSize = dims.width == option.width
+                    && dims.height == option.height
+                let coversSize = dims.width >= option.width
+                    && dims.height >= option.height
+                let sizePenalty: Double
+                if exactSize {
+                    sizePenalty = 0
+                } else if coversSize {
+                    sizePenalty = 10000
+                        + Double(dims.width - option.width)
+                        + Double(dims.height - option.height)
+                } else {
+                    sizePenalty = 20000
+                        + Double(option.width - dims.width) * 2
+                        + Double(option.height - dims.height) * 2
+                }
+                // 帧率：区间真包含最优；其次 max 够（帧时长
+                // 钳进区间）；再其次 max 最接近目标的较小者
+                let ranges = format.videoSupportedFrameRateRanges
+                let contains = Self.frameRateRange(
+                    of: format, fps: option.fps) != nil
+                let maxFPS = ranges.map(\.maxFrameRate).max() ?? 0
+                guard maxFPS > 0 else { continue }
+                let fpsPenalty: Double
+                if contains {
+                    fpsPenalty = max(0, maxFPS - option.fps) * 0.01
+                } else if maxFPS >= option.fps - 0.5 {
+                    fpsPenalty = 5000
+                } else {
+                    fpsPenalty = 10000 + (option.fps - maxFPS) * 10
+                }
+                // SDR 色彩空间偏好 sRGB > P3 > 其它（含 Log
+                // 兜底），不再因不支持 sRGB 整档无候选
+                var colorPenalty = 0.0
+                if !hdr {
+                    if format.supportedColorSpaces.contains(.sRGB) {
+                        colorPenalty = 0
+                    } else if format.supportedColorSpaces.contains(.P3_D65) {
+                        colorPenalty = 10
+                    } else {
+                        colorPenalty = 100
+                    }
+                }
                 let stabCapable = format
                     .isVideoStabilizationModeSupported(
                         .cinematicExtended)
-                let maxFPS = format.videoSupportedFrameRateRanges
-                    .map(\.maxFrameRate).max() ?? option.fps
-                let score = excess
-                    + (dims.width == option.width
-                        && dims.height == option.height ? 0 : 10000)
-                    + max(0, maxFPS - option.fps) * 0.01
+                let score = sizePenalty + fpsPenalty + colorPenalty
                     - (stabCapable ? 0.25 : 0)
                 if best == nil || score < best!.score {
                     best = (format, score)
@@ -2642,13 +2837,16 @@ extension CameraManager {
             ?? bestCandidate(hdr: false).map {
                 (format: $0.format, hdr: false)
             }
-        guard let chosen,
-              let range = Self.frameRateRange(
-                of: chosen.format, fps: option.fps) else {
-            BootLog.write("videoFormat \(option.label) no usable format (ProRes/Log excluded) device=\(device.deviceType.rawValue)")
+        guard let chosen else {
+            BootLog.write("videoFormat \(option.label) no usable format device=\(device.deviceType.rawValue)")
             return VideoFormatResult(supported: false, exact: false,
                                      hdr: false)
         }
+        // 帧时长钳制区间：含目标 fps 的区间优先，否则
+        // 取 max 帧率最高者，时长钳进其区间不越界
+        let range = Self.frameRateRange(of: chosen.format, fps: option.fps)
+            ?? chosen.format.videoSupportedFrameRateRanges
+                .max(by: { $0.maxFrameRate < $1.maxFrameRate })
         do {
             try device.lockForConfiguration()
             device.activeFormat = chosen.format
@@ -2669,14 +2867,23 @@ extension CameraManager {
             device.automaticallyAdjustsVideoHDREnabled = false
             if chosen.hdr {
                 // 先切 HLG 色彩空间再开 HDR，避免 sRGB 下开
-                // HDR 抛 ObjC 异常
+                // HDR 抛 ObjC 异常（候选已校验支持 HLG）
                 device.activeColorSpace = .HLG_BT2020
                 device.isVideoHDREnabled = true
             } else {
                 if chosen.format.isVideoHDRSupported {
                     device.isVideoHDREnabled = false
                 }
-                device.activeColorSpace = .sRGB
+                // 只切 format 真支持的色彩空间，硬切不支持
+                // 的空间抛 ObjC 异常（切视频闪退根源之一）
+                let spaces = chosen.format.supportedColorSpaces
+                if spaces.contains(.sRGB) {
+                    device.activeColorSpace = .sRGB
+                } else if spaces.contains(.P3_D65) {
+                    device.activeColorSpace = .P3_D65
+                } else if let first = spaces.first {
+                    device.activeColorSpace = first
+                }
             }
             device.unlockForConfiguration()
         } catch {
@@ -2701,10 +2908,13 @@ extension CameraManager {
         DispatchQueue.main.async { self.videoHDRActive = chosen.hdr }
         let codecReady = applyMovieOutputSettings(hdr: chosen.hdr)
         applyExposureBiasToDevice()
+        applyManualExposure()
         let dims = CMVideoFormatDescriptionGetDimensions(
             chosen.format.formatDescription)
         let exact = dims.width == option.width
             && dims.height == option.height
+            && Self.frameRateRange(of: chosen.format,
+                                   fps: option.fps) != nil
         BootLog.write("videoFormat \(option.label) actual \(dims.width)x\(dims.height) fps=\(option.fps) exact=\(exact) hdr=\(chosen.hdr) codecReady=\(codecReady) colorSpace=\(device.activeColorSpace.rawValue) subtype=\(CMFormatDescriptionGetMediaSubType(chosen.format.formatDescription))")
         return VideoFormatResult(supported: codecReady, exact: exact,
                                  hdr: chosen.hdr)
@@ -2722,20 +2932,28 @@ extension CameraManager {
         guard let conn = movieOutput.connection(with: .video) else {
             return true
         }
-        guard movieOutput.availableVideoCodecTypes.contains(.hevc)
-        else {
-            BootLog.write("movie output: HEVC unavailable codecs=\(movieOutput.availableVideoCodecTypes.map(\.rawValue)), refusing ProRes/default")
-            return false
+        let codecs = movieOutput.availableVideoCodecTypes
+        // HEVC 优先（HDR 杜比视界）；不可用退 H.264；
+        // 列表为空（连接未定版）不清设置走系统默认——
+        // format 已排除 ProRes，默认不会落到 ProRes。
+        // 绝不因编码列表整档拒绝录制（无法录制根源之一）。
+        if codecs.contains(.hevc) {
+            var settings: [String: Any] = [
+                AVVideoCodecKey: AVVideoCodecType.hevc]
+            if hdr {
+                settings[AVVideoCompressionPropertiesKey] = [
+                    AVVideoProfileLevelKey:
+                        kVTProfileLevel_HEVC_Main10_AutoLevel]
+            }
+            movieOutput.setOutputSettings(settings, for: conn)
+            BootLog.write("movie output HEVC hdr=\(hdr)")
+        } else if codecs.contains(.h264), !hdr {
+            movieOutput.setOutputSettings(
+                [AVVideoCodecKey: AVVideoCodecType.h264], for: conn)
+            BootLog.write("movie output H264 fallback codecs=\(codecs.map(\.rawValue))")
+        } else {
+            BootLog.write("movie output default codec codecs=\(codecs.map(\.rawValue)) hdr=\(hdr)")
         }
-        var settings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.hevc]
-        if hdr {
-            settings[AVVideoCompressionPropertiesKey] = [
-                AVVideoProfileLevelKey:
-                    kVTProfileLevel_HEVC_Main10_AutoLevel]
-        }
-        movieOutput.setOutputSettings(settings, for: conn)
-        BootLog.write("movie output HEVC hdr=\(hdr)")
         return true
     }
 
@@ -2958,39 +3176,19 @@ extension CameraManager {
     /// 不住，校验就是防闪退的唯一防线（4K120 闪退根源：
     /// ProRes format + HEVC settings 不一致硬录）。
     private func validatedRecordingConfiguration() -> Bool {
-        let option = queueVideoFormat
+        // 只拦真会抛异常的组合：会话没跑/movie 不在会话/
+        // 连接不 active/ProRes format。尺寸帧率达不到目标
+        // 档已在选 format 时降档兜底，不再整档拒绝
+        // （旧校验 dims>=目标+帧率区间包含+HEVC 必在列，
+        // 前置/超广角/部分档位恒失败=无法录制）。
         guard session.isRunning,
               session.outputs.contains(movieOutput),
               let conn = movieOutput.connection(with: .video),
               conn.isActive,
               let device,
-              !Self.isProResFormat(device.activeFormat),
-              movieOutput.availableVideoCodecTypes.contains(.hevc)
+              !Self.isProResFormat(device.activeFormat)
         else {
-            BootLog.write("record validate failed basic running=\(session.isRunning) movieInSession=\(session.outputs.contains(movieOutput)) codecs=\(movieOutput.availableVideoCodecTypes.map(\.rawValue))")
-            return false
-        }
-        let dims = CMVideoFormatDescriptionGetDimensions(
-            device.activeFormat.formatDescription)
-        guard dims.width >= option.width, dims.height >= option.height,
-              let range = Self.frameRateRange(
-                of: device.activeFormat, fps: option.fps)
-        else {
-            BootLog.write("record validate failed format \(dims.width)x\(dims.height) want \(option.label)")
-            return false
-        }
-        let minDuration = device.activeVideoMinFrameDuration
-        let maxDuration = device.activeVideoMaxFrameDuration
-        if minDuration.isValid,
-           CMTimeCompare(minDuration, range.minFrameDuration) < 0
-            || CMTimeCompare(minDuration, range.maxFrameDuration) > 0 {
-            BootLog.write("record validate failed minFrameDuration=\(minDuration.seconds) range=\(range.minFrameDuration.seconds)...\(range.maxFrameDuration.seconds)")
-            return false
-        }
-        if maxDuration.isValid,
-           CMTimeCompare(maxDuration, range.minFrameDuration) < 0
-            || CMTimeCompare(maxDuration, range.maxFrameDuration) > 0 {
-            BootLog.write("record validate failed maxFrameDuration=\(maxDuration.seconds) range=\(range.minFrameDuration.seconds)...\(range.maxFrameDuration.seconds)")
+            BootLog.write("record validate failed running=\(session.isRunning) movieInSession=\(session.outputs.contains(movieOutput))")
             return false
         }
         return true
@@ -3028,27 +3226,48 @@ extension CameraManager {
             // 录制前重申防抖（预览/movie 减弱映射，photoLive 关）
             self.applyStabilization(self.effectiveStabilization, notify: false)
             if !codecReady || !self.validatedRecordingConfiguration() {
-                // 配置被换镜头/切档冲掉：按目标档重配一次再校验，
-                // 仍不满足 toast 取消，绝不硬录闪退
-                self.session.beginConfiguration()
-                let result = self.applyVideoFormat(
-                    self.queueVideoFormat, hdrAllowed: true)
-                self.applyConnectionSettings()
-                self.applyStabilization(self.effectiveStabilization,
-                                        notify: false)
-                self.session.commitConfiguration()
-                codecReady = result.supported
-                    && self.applyMovieOutputSettings(
+                // 配置被换镜头/切档冲掉：目标档起逐档降档
+                // 重配（4K120→4K60→4K30→1080P60→1080P30），
+                // 任一档可用即录并明示实际档，绝不硬录闪退、
+                // 也不整档拒绝
+                let chain: [VideoFormatOption] = [.uhd120, .uhd60,
+                                                  .uhd30, .hd60, .hd30]
+                let startIndex = chain.firstIndex(
+                    of: self.queueVideoFormat) ?? 0
+                var applied: VideoFormatOption? = nil
+                for option in chain[startIndex...] {
+                    self.session.beginConfiguration()
+                    let result = self.applyVideoFormat(
+                        option, hdrAllowed: true)
+                    self.applyConnectionSettings()
+                    self.applyStabilization(
+                        self.effectiveStabilization, notify: false)
+                    self.session.commitConfiguration()
+                    _ = self.applyMovieOutputSettings(
                         hdr: self.queueVideoHDRActive)
-                guard codecReady,
-                      self.validatedRecordingConfiguration() else {
-                    BootLog.write("record aborted format=\(self.queueVideoFormat.label) supported=\(result.supported)")
+                    if result.supported,
+                       self.validatedRecordingConfiguration() {
+                        applied = option
+                        break
+                    }
+                }
+                guard let applied else {
+                    BootLog.write("record aborted no usable format")
                     DispatchQueue.main.async {
                         self.isRecording = false
                         self.onVideoMessage?(
-                            "当前镜头不支持 \(self.queueVideoFormat.label) 录制，已取消，请换档位或镜头")
+                            "当前镜头无法录制视频，请换镜头重试")
                     }
                     return
+                }
+                if applied != self.queueVideoFormat {
+                    let requested = self.queueVideoFormat
+                    self.queueVideoFormat = applied
+                    DispatchQueue.main.async {
+                        self.videoFormat = applied
+                        self.onVideoMessage?(
+                            "当前镜头不支持 \(requested.label)，已用 \(applied.label) 录制")
+                    }
                 }
             }
             // 全量 metadata：创建时间/机型/软件/镜头参数/位置
