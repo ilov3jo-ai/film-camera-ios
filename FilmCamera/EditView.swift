@@ -248,13 +248,15 @@ struct EditView: View {
                     }
                     .frame(width: 68, height: 38)
                     .contentShape(Capsule())
-                    .background(Color.sunset, in: Capsule())
+                    .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
                 }
                 .disabled(isSaving)
             }
         }
         .frame(height: 46)
-        .liquidGlassContainer(spacing: 8)
+        .padding(.horizontal, 10)
+        .liquidGlassSurface(cornerRadius: 24, interactive: true)
+        .liquidGlassContainer(spacing: 6)
         // 标题/保存态平滑过渡，按钮位置不动
         .animation(.tapSelect, value: showsPalette)
         .animation(.tapSelect, value: panelTab)
@@ -310,7 +312,7 @@ struct EditView: View {
         .frame(maxWidth: .infinity)
         .frame(height: height)
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .liquidGlass(cornerRadius: 22)
+        .liquidGlassSurface(cornerRadius: 22)
         .glassMorphID("editPanel", in: glassNamespace)
         // 面板导航切换平滑过渡（风格/质感/调整/调色盘）
         .animation(.tapSelect, value: panelTab)
@@ -480,11 +482,13 @@ struct EditView: View {
                 Haptics.impact(.medium)
             } label: {
                 Label("重置参数", systemImage: "arrow.counterclockwise")
-                    .font(.footnote)
+                    .font(.footnote.bold())
                     .lineLimit(1)
+                    .padding(.horizontal, 16).padding(.vertical, 8)
+                    .liquidGlass(cornerRadius: 999, interactive: true)
             }
             .foregroundStyle(Color.sunset)
-            .frame(height: 30)
+            .frame(height: 36)
             .padding(.top, 2)
         }
         .foregroundStyle(Color.appPrimaryText)
@@ -1229,14 +1233,16 @@ struct AlbumView: View {
             }
             .frame(maxWidth: .infinity)
             .frame(height: 50)
-            .background(Color.sunset, in: Capsule())
+            .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
         }
         .disabled(isExportingBatch || selectedPaths.isEmpty)
         .opacity(selectedPaths.isEmpty && !isExportingBatch ? 0.4 : 1)
         .accessibilityLabel("导出所选照片到系统相册")
         }
-        .padding(.horizontal, 16)
-        .liquidGlassContainer(spacing: 8)
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .liquidGlassSurface(cornerRadius: 30, interactive: true)
+        .padding(.horizontal, 10)
+        .liquidGlassContainer(spacing: 6)
     }
 
     private var allSelected: Bool {
@@ -1997,7 +2003,7 @@ private struct PhotoViewerView: View {
             .foregroundStyle(Color.appPrimaryText)
             .padding(.horizontal, 9).padding(.vertical, 5)
             // 信息卡本身已是玻璃，徽标用实色底免嵌套 backdrop 模糊
-            .background(Color.appFill.opacity(0.14), in: Capsule())
+            .liquidGlass(cornerRadius: 999)
             .accessibilityLabel(title)
     }
 
@@ -2091,7 +2097,7 @@ private struct PhotoViewerView: View {
                     Label("编辑", systemImage: "slider.horizontal.3")
                         .font(.headline).foregroundStyle(.black)
                         .padding(.horizontal, 30).padding(.vertical, 13)
-                        .background(Color.sunset, in: Capsule())
+                        .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
                 }
                 .disabled(currentURL == nil)
                 .accessibilityLabel("编辑这张照片")

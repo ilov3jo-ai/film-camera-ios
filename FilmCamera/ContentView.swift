@@ -131,7 +131,9 @@ struct SharpeningToggle: View {
 
 // MARK: - 液态玻璃（全 App 统一：菜单/抽屉/面板/胶囊/弹窗）
 //
-// iOS 26 走原生 glassEffect(.regular.interactive())（可交互玻璃带
+// iOS 26 走原生 glassEffect(.regular[.tint][.interactive])（大玻璃：
+// 面板/菜单/按钮全覆盖，选中落日橙染色；玻璃下绝不垫不透明底色，
+// 否则折射被盖住看不见——续批二十四根因。可交互玻璃带
 // 触摸形变高光）；呼出用 glassEffectID 做按钮 -> 面板的液态形变
 // 动画。续批二十：顶栏/底栏/浮层按钮组用 GlassEffectContainer
 // 分组（spacing 小、只包按钮组不包主界面/取景/快门/相册网格，
@@ -142,14 +144,25 @@ struct LiquidGlassModifier: ViewModifier {
     var cornerRadius: CGFloat = 24
     /// 可交互玻璃（按钮/胶囊）：触摸时液态形变，iOS 26 原生手感
     var interactive: Bool = false
+    /// 染色玻璃（选中/主操作）：落日橙 tint 的真玻璃，
+    /// 不再实色填充盖住折射（续批二十四大玻璃）
+    var tint: Color? = nil
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            content.glassEffect(interactive ? .regular.interactive() : .regular,
+            // regular 大玻璃：面板/菜单/按钮统一；tint 只染
+            // 玻璃本体，interactive 触摸形变高光
+            var glass: Glass = .regular
+            if let tint { glass = glass.tint(tint) }
+            if interactive { glass = glass.interactive() }
+            content.glassEffect(glass,
                                 in: RoundedRectangle(cornerRadius: cornerRadius,
                                                      style: .continuous))
         } else {
             content
                 .background(.ultraThinMaterial,
+                            in: RoundedRectangle(cornerRadius: cornerRadius,
+                                                 style: .continuous))
+                .background((tint ?? Color.clear).opacity(tint == nil ? 0 : 0.72),
                             in: RoundedRectangle(cornerRadius: cornerRadius,
                                                  style: .continuous))
                 .overlay(
@@ -188,6 +201,34 @@ extension View {
     }
 }
 
+/// 大液态玻璃面（续批二十四）：顶/底 Dock、抽屉、菜单卡、
+/// 编辑面板等大面积表面统一走这里——regular 大玻璃铺满整面，
+/// 拍摄/编辑面恒深色 scheme（玻璃在取景/照片上恒深底白字，
+/// 不随浅色外观变白雾看不清；设置/样片/版本页不走此面）。
+/// 玻璃下绝不垫不透明/半透明底色，折射直接透取景画面。
+struct LiquidGlassSurface<Content: View>: View {
+    var cornerRadius: CGFloat = 32
+    var tint: Color? = nil
+    var interactive: Bool = false
+    @ViewBuilder var content: Content
+    var body: some View {
+        content
+            .environment(\.colorScheme, .dark)
+            .liquidGlass(cornerRadius: cornerRadius,
+                         interactive: interactive, tint: tint)
+    }
+}
+
+extension View {
+    /// 大玻璃面修饰版（Dock/抽屉/面板/菜单卡）
+    func liquidGlassSurface(cornerRadius: CGFloat = 32,
+                            tint: Color? = nil,
+                            interactive: Bool = false) -> some View {
+        LiquidGlassSurface(cornerRadius: cornerRadius, tint: tint,
+                           interactive: interactive) { self }
+    }
+}
+
 /// 玻璃形变标识：同一 id 的按钮与面板之间呼出/收起时液态形变过渡。
 /// id 为 nil 时不参与形变（避免按钮与面板同屏时 id 重复）。
 struct GlassMorphModifier: ViewModifier {
@@ -202,22 +243,22 @@ struct GlassMorphModifier: ViewModifier {
     }
 }
 
-/// 条件玻璃：选中态实色（原生选择样式）时关掉玻璃，未选中走液态玻璃
+/// 条件玻璃：enabled=选中走落日橙染色玻璃，未选中走普通玻璃，
+/// 两态都是真玻璃（旧版选中实色盖玻璃已废）
 struct GlassIfModifier: ViewModifier {
     var enabled: Bool
     var cornerRadius: CGFloat = 999
     func body(content: Content) -> some View {
-        if enabled {
-            content.liquidGlass(cornerRadius: cornerRadius, interactive: true)
-        } else {
-            content
-        }
+        content.liquidGlass(cornerRadius: cornerRadius, interactive: true,
+                            tint: enabled ? Color.sunset : nil)
     }
 }
 
 extension View {
-    func liquidGlass(cornerRadius: CGFloat = 24, interactive: Bool = false) -> some View {
-        modifier(LiquidGlassModifier(cornerRadius: cornerRadius, interactive: interactive))
+    func liquidGlass(cornerRadius: CGFloat = 24, interactive: Bool = false,
+                     tint: Color? = nil) -> some View {
+        modifier(LiquidGlassModifier(cornerRadius: cornerRadius,
+                                     interactive: interactive, tint: tint))
     }
     func glassMorphID(_ id: String?, in namespace: Namespace.ID) -> some View {
         modifier(GlassMorphModifier(id: id, namespace: namespace))
@@ -352,8 +393,11 @@ struct MarkControlsView: View, Equatable {
                             adj.customDateText = ""
                             Haptics.impact(.light)
                         } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(primaryText.opacity(0.55))
+                            Image(systemName: "xmark")
+                                .font(.caption.bold())
+                                .foregroundStyle(primaryText.opacity(0.75))
+                                .frame(width: 28, height: 28)
+                                .liquidGlass(cornerRadius: 999, interactive: true)
                         }
                         .accessibilityLabel("恢复默认日期")
                     }
@@ -377,8 +421,7 @@ struct MarkControlsView: View, Equatable {
                 .foregroundStyle(selected ? .black : primaryText.opacity(0.85))
                 .lineLimit(1).minimumScaleFactor(0.8)
                 .padding(.horizontal, 11).padding(.vertical, 7)
-                .background(selected ? Color.sunset : primaryText.opacity(0.10),
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .liquidGlass(cornerRadius: 999, interactive: true, tint: selected ? Color.sunset : nil)
                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .animation(.tapSelect, value: selected)
@@ -445,7 +488,7 @@ enum MarkExportRenderer {
                                height: extent.height.rounded())
         // 水印/日期由 FilmProcessor.drawMarks 统一绘制（format.scale=1）；
         // 这里再做像素尺寸归一化兜底，双保险防 439MP 复发。
-        guard let data = FilmProcessor.shared.renderJPEG(processed, adj: adj)
+        guard let data = FilmProcessor.shared.renderEncodedData(processed, adj: adj)
         else { return nil }
         return ExportImageNormalizer.exactPixelSize(data, target: pixelSize)
     }
@@ -466,6 +509,11 @@ enum ExportImageNormalizer {
               let height = props[kCGImagePropertyPixelHeight] as? Int
         else { return data }
         if width == targetW && height == targetH { return data }
+        // HEIF（带 HDR gain map）尺寸不一致也绝不转 JPEG
+        // 归一化——转码丢 gain map 且扩展名契约被破坏；
+        // renderHEIFData 输出尺寸恒等于 extent，此处不一致
+        // 只可能是取整差，原样返回保 HDR，落盘按魔数 .HEIC。
+        if PhotoSaver.isHEIF(data) { return data }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -786,9 +834,8 @@ struct TextureControlsView: View, Equatable {
                     .foregroundStyle(adj.texture == style ? .black : Color.appPrimaryText)
                     .frame(maxWidth: .infinity)
                     .frame(height: 44)
-                    .background(adj.texture == style ? Color.white
-                                    : Color.appFill.opacity(0.10),
-                                in: Capsule())
+                    .liquidGlass(cornerRadius: 999, interactive: true,
+                                    tint: adj.texture == style ? Color.sunset : nil)
                     .contentShape(Capsule())
                 }
                 .animation(.tapSelect, value: adj.texture)
@@ -1229,7 +1276,7 @@ struct StyleThumbnailStrip: View, Equatable {
                         .overlay(
                             RoundedRectangle(cornerRadius: compact ? 12 : 14,
                                              style: .continuous)
-                                .strokeBorder(selected ? Color.white : .white.opacity(0.25),
+                                .strokeBorder(selected ? Color.sunset : .white.opacity(0.25),
                                               lineWidth: selected ? 2.5 : 1))
                         if selected {
                             Image(systemName: "checkmark.circle.fill")
@@ -1486,11 +1533,10 @@ struct CameraSampleSheet: View {
                     }
                     .foregroundStyle(selected ? .black : Color.appPrimaryText)
                     .frame(maxWidth: .infinity).padding(.vertical, 9)
-                    .background(selected ? Color.white
-                                    : Color.appFill.opacity(0.10),
-                                in: Capsule())
+                    .liquidGlass(cornerRadius: 999, interactive: true,
+                                        tint: selected ? Color.sunset : nil)
                     .overlay(Capsule().strokeBorder(
-                        selected ? Color.white : Color.appFill.opacity(0.2),
+                        selected ? Color.sunset.opacity(0.65) : Color.appFill.opacity(0.2),
                         lineWidth: 1))
                     .contentShape(Capsule())
                 }
@@ -1530,9 +1576,8 @@ struct CameraSampleSheet: View {
                             }
                             .foregroundStyle(selected ? .black : Color.appPrimaryText)
                             .padding(.horizontal, 14).padding(.vertical, 9)
-                            .background(selected ? Color.white
-                                            : Color.appFill.opacity(0.10),
-                                        in: Capsule())
+                            .liquidGlass(cornerRadius: 999, interactive: true,
+                                        tint: selected ? Color.sunset : nil)
                             .contentShape(Capsule())
                         }
                         .id(cameraItem.id)
@@ -1566,7 +1611,7 @@ struct CameraSampleSheet: View {
                         Text(stock.name)
                             .font(.subheadline.bold()).foregroundStyle(.black)
                             .padding(.horizontal, 14).padding(.vertical, 9)
-                            .background(Color.white, in: Capsule())
+                            .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
                     }
                     ForEach(styles) { item in
                         let selected = stock.id == item.id
@@ -1590,9 +1635,8 @@ struct CameraSampleSheet: View {
                             }
                             .foregroundStyle(selected ? .black : Color.appPrimaryText)
                             .padding(.horizontal, 14).padding(.vertical, 9)
-                            .background(selected ? Color.sunset
-                                            : Color.appFill.opacity(0.10),
-                                        in: Capsule())
+                            .liquidGlass(cornerRadius: 999, interactive: true,
+                                        tint: selected ? Color.sunset : nil)
                             .contentShape(Capsule())
                         }
                         .id(item.id)
@@ -1982,6 +2026,7 @@ enum EditPanelTab: String, CaseIterable, Identifiable {
 /// 编辑页整体收缩：图标/文字/内边距一并缩小，高度让给图片。
 struct NativeEditTabBar: View, Equatable {
     @Binding var selection: EditPanelTab
+    @Namespace private var tabGlassNamespace
 
     static func == (lhs: NativeEditTabBar, rhs: NativeEditTabBar) -> Bool {
         lhs.selection == rhs.selection
@@ -2009,9 +2054,13 @@ struct NativeEditTabBar: View, Equatable {
                             .lineLimit(1).minimumScaleFactor(0.8)
                             .frame(height: 12)
                     }
-                    .foregroundStyle(selection == tab ? Color.appPrimaryText : Color.appPrimaryText.opacity(0.55))
+                    .foregroundStyle(selection == tab ? .black : Color.appPrimaryText.opacity(0.55))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 3)
+                    .liquidGlass(cornerRadius: 999, interactive: true,
+                                 tint: selection == tab ? Color.sunset : nil)
+                    .glassMorphID(selection == tab ? "editTabSelected" : nil,
+                                  in: tabGlassNamespace)
                     .contentShape(Rectangle())
                 }
                 .animation(.tapSelect, value: selection)
@@ -2019,11 +2068,12 @@ struct NativeEditTabBar: View, Equatable {
                 .accessibilityValue(selection == tab ? "当前" : "")
             }
         }
-        .padding(.horizontal, 18).padding(.vertical, 2)
+        .padding(.horizontal, 10).padding(.vertical, 4)
         .frame(maxWidth: .infinity)
-        // 圆角取栏高一半（24）：999 超高胶囊在液态玻璃下
-        // 两端被裁切（Fu 真机：导航两边不完整），24 才是真胶囊
-        .liquidGlass(cornerRadius: 24, interactive: true)
+        // 编辑底 Dock 大玻璃面（恒深色）；圆角取栏高一半
+        // （24）：999 超高胶囊两端被裁切（Fu 真机反馈）
+        .liquidGlassSurface(cornerRadius: 24, interactive: true)
+        .liquidGlassContainer(spacing: 6)
         .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .animation(.tapSelect, value: selection)
     }
@@ -2069,6 +2119,9 @@ enum CaptureMode: String, CaseIterable {
 /// 再点同一按钮或点菜单外区域收起，点其他顶栏按钮直接切换。
 enum TopMenu: Equatable, Hashable {
     case stabilization, flash, aspect, format, hdr, torch, videoFormat
+    /// 玻璃形变 id：顶栏按钮（菜单关时）与菜单卡（开时）
+    /// 同 id 互斥出现，呼出/收起液态形变
+    var morphID: String { "topMenu-\(self)" }
     /// 选择卡横向锚点：靠左的按钮卡片靠左，靠右的靠右，中间的居中，
     /// 卡片始终在顶栏下方，不压顶栏、不与底部控件重叠
     var alignment: Alignment {
@@ -2363,9 +2416,11 @@ struct ContentView: View {
 
     /// 主场景（取景 + 面板 + 提示），独立子视图便于类型检查
     private var mainScene: some View {
-        // GlassEffectContainer 只包顶/底按钮组（见 topBar/
-        // bottomControls），不包主界面：整屏融合会把倍数/
-        // 模式胶囊和圆钮拉变形、快门外圈缺一块（真机反馈）
+        // 大玻璃容器（续批二十四）：spacing=6 小融合距离，
+        // 只有相邻/同 id 形变（顶栏按钮->菜单卡、六点->
+        // 面板、选中模式/变焦）才融合，远距离玻璃互不拉扯；
+        // 快门本体不套玻璃外圈不变形。拍摄面恒深色 scheme。
+        LiquidGlassContainer(spacing: 6) {
         ZStack {
                 Color.appBackground.ignoresSafeArea()
                 // 极淡光晕给底部玻璃一点折射底色，不抢取景
@@ -2385,7 +2440,7 @@ struct ContentView: View {
                             .opacity(showFilmDrawer || showControlPanel || showGuide ? 0.3 : 1)
                             .allowsHitTesting(!(showFilmDrawer || showControlPanel || showGuide))
                         preview(width: geo.size.width,
-                                height: max(240, geo.size.height - 58 - 176))
+                                height: max(240, geo.size.height - 72 - 198))
                         bottomControls
                             .opacity(anyPanelOpen ? 0.18 : 1)
                             .allowsHitTesting(!anyPanelOpen)
@@ -2410,6 +2465,8 @@ struct ContentView: View {
         .animation(glassSpring, value: showGuide)
         .animation(glassSpring, value: toast)
         .animation(glassSpring, value: camera.errorMessage)
+        }
+        .environment(\.colorScheme, .dark)
     }
 
     @ViewBuilder private var panelOverlays: some View {
@@ -2686,6 +2743,8 @@ struct ContentView: View {
                     Spacer()
                     Button("跳过") { finishGuide() }
                         .font(.subheadline.bold()).foregroundStyle(Color.appPrimaryText.opacity(0.8))
+                        .padding(.horizontal, 16).padding(.vertical, 7)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
                 }
                 Image(systemName: pages[guidePage].0)
                     .font(.system(size: 44, weight: .light))
@@ -2716,13 +2775,11 @@ struct ContentView: View {
                     Text(guidePage < pages.count - 1 ? "下一步" : "开始拍摄")
                         .font(.headline).foregroundStyle(.black)
                         .frame(maxWidth: .infinity).padding(.vertical, 13)
-                        .background(Color.sunset, in: Capsule())
+                        .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
                 }
             }
             .padding(24)
-            .background(Color.appPanel,
-                        in: RoundedRectangle(cornerRadius: 32, style: .continuous))
-            .liquidGlass(cornerRadius: 32)
+            .liquidGlassSurface(cornerRadius: 32)
             .padding(.horizontal, 28)
             // 引导卡垂直居中（Fu：之前太靠上）
             .simultaneousGesture(swipeDownToDismiss { finishGuide() })
@@ -2872,8 +2929,14 @@ struct ContentView: View {
             }
             // 导出像素 = 裁切后原图尺寸（水印绘制 scale=1，见 MarkExportRenderer）
             // HDR 优先 HEIF+gain map（屏幕高亮），失败回退 JPEG
+            // Live 静图无 gain map 也走 HEIF 对齐原生格式
+            // （旧链路回退 JPEG）；编码失败再回退 JPEG
             guard let jpeg = FilmProcessor.shared.renderHEIF(
                     processed, gainMap: gainMap, adj: currentAdj)
+                ?? (capture.isLiveCameraCapture
+                    ? FilmProcessor.shared.renderHEIFStill(
+                        processed, adj: currentAdj)
+                    : nil)
                 ?? MarkExportRenderer.jpeg(processed: processed,
                                            adj: currentAdj)
             else {
@@ -2997,9 +3060,8 @@ struct ContentView: View {
         }
         .padding(18)
         .frame(width: menu.cardWidth)
-        .background(Color.appPanel,
-                    in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .liquidGlass(cornerRadius: 28)
+        .liquidGlassSurface(cornerRadius: 28)
+        .glassMorphID(menu.morphID, in: glassNamespace)
         .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
         .onTapGesture {}
     }
@@ -3141,11 +3203,6 @@ struct ContentView: View {
         }
     }
 
-    /// 顶栏按钮打开态底衬（对应二级菜单展开时高亮）
-    private func topButtonBackground(_ menu: TopMenu) -> some View {
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .fill(topMenu == menu ? Color.appFill.opacity(0.16) : Color.clear)
-    }
 
     // MARK: 顶栏（照片闪光/HDR/画幅/格式；Live 帧率/防抖；视频常亮/格式）
 
@@ -3178,6 +3235,7 @@ struct ContentView: View {
                             .foregroundStyle(Color.appPrimaryText)
                     }
                     .padding(.horizontal, 12).padding(.vertical, 6)
+                    .liquidGlass(cornerRadius: 999)
                     .transition(.opacity)
                 }
                 videoFormatTopButton
@@ -3196,7 +3254,11 @@ struct ContentView: View {
         }
         .font(.system(size: 19, weight: .medium))
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 6).padding(.top, 6).padding(.bottom, 4)
+        .padding(.horizontal, 8).padding(.vertical, 5)
+        // 顶部 Dock 大玻璃面：整条顶栏一块 regular 玻璃，
+        // 内嵌按钮玻璃在容器内形变融合（续批二十四）
+        .liquidGlassSurface(cornerRadius: 26)
+        .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 4)
         // 防抖图标显隐时其余按钮平滑补位，不跳不留空；
         // 顶栏各图标状态/打开态统一点选过渡，不生硬跳变
         .animation(.tapSelect, value: camera.liveStabilizationUnavailable)
@@ -3204,7 +3266,6 @@ struct ContentView: View {
         .animation(.tapSelect, value: camera.hdrEnabled)
         .animation(.tapSelect, value: camera.flashMode)
         .animation(.tapSelect, value: captureMode)
-        .liquidGlassContainer(spacing: 6)
     }
 
     /// Live 防抖按钮：点开二级菜单选 关闭/一级/二级/三级。
@@ -3230,8 +3291,10 @@ struct ContentView: View {
             }
             .foregroundStyle(level != .off ? Color.sunset : .gray)
             .frame(width: 42, height: 48)
-            .background(topButtonBackground(.stabilization))
-            .liquidGlass(cornerRadius: 14, interactive: true)
+            .liquidGlass(cornerRadius: 14, interactive: true,
+                         tint: topMenu == .stabilization ? Color.sunset : nil)
+            .glassMorphID(topMenu == .stabilization ? nil : TopMenu.stabilization.morphID,
+                          in: glassNamespace)
             .contentShape(Rectangle())
         }
         .accessibilityLabel("防抖 \(level.label)，点开选择")
@@ -3244,8 +3307,10 @@ struct ContentView: View {
             Image(systemName: camera.torchOn ? "bolt.fill" : "bolt.slash.fill")
                 .foregroundStyle(camera.torchOn ? Color.sunset : .gray)
                 .frame(width: 42, height: 48)
-                .background(topButtonBackground(.torch))
-            .liquidGlass(cornerRadius: 14, interactive: true)
+                .liquidGlass(cornerRadius: 14, interactive: true,
+                         tint: topMenu == .torch ? Color.sunset : nil)
+            .glassMorphID(topMenu == .torch ? nil : TopMenu.torch.morphID,
+                          in: glassNamespace)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("常亮灯，点开选择")
@@ -3259,8 +3324,10 @@ struct ContentView: View {
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(Color.appPrimaryText)
                 .frame(width: 84, height: 48)
-                .background(topButtonBackground(.videoFormat))
-            .liquidGlass(cornerRadius: 14, interactive: true)
+                .liquidGlass(cornerRadius: 14, interactive: true,
+                         tint: topMenu == .videoFormat ? Color.sunset : nil)
+            .glassMorphID(topMenu == .videoFormat ? nil : TopMenu.videoFormat.morphID,
+                          in: glassNamespace)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("视频格式 \(camera.videoFormat.label)，点开选择")
@@ -3300,8 +3367,10 @@ struct ContentView: View {
                 }
             }
             .frame(width: 42, height: 48)
-            .background(topButtonBackground(.flash))
-            .liquidGlass(cornerRadius: 14, interactive: true)
+            .liquidGlass(cornerRadius: 14, interactive: true,
+                         tint: topMenu == .flash ? Color.sunset : nil)
+            .glassMorphID(topMenu == .flash ? nil : TopMenu.flash.morphID,
+                          in: glassNamespace)
             .contentShape(Rectangle())
         }
         .accessibilityLabel("闪光灯，点开选择")
@@ -3379,8 +3448,10 @@ struct ContentView: View {
             }
             .foregroundStyle(frontLandscapeActive ? Color.sunset : Color.appPrimaryText)
             .frame(width: 44, height: 48)
-            .background(topButtonBackground(.aspect))
-            .liquidGlass(cornerRadius: 14, interactive: true)
+            .liquidGlass(cornerRadius: 14, interactive: true,
+                         tint: topMenu == .aspect ? Color.sunset : nil)
+            .glassMorphID(topMenu == .aspect ? nil : TopMenu.aspect.morphID,
+                          in: glassNamespace)
             .contentShape(Rectangle())
         }
         .accessibilityLabel(frontLandscapeActive
@@ -3400,8 +3471,10 @@ struct ContentView: View {
             }
             .foregroundStyle(camera.rawEnabled ? Color.sunset : Color.appPrimaryText)
             .frame(width: 50, height: 48)
-            .background(topButtonBackground(.format))
-            .liquidGlass(cornerRadius: 14, interactive: true)
+            .liquidGlass(cornerRadius: 14, interactive: true,
+                         tint: topMenu == .format ? Color.sunset : nil)
+            .glassMorphID(topMenu == .format ? nil : TopMenu.format.morphID,
+                          in: glassNamespace)
             .contentShape(Rectangle())
         }
         .accessibilityLabel("格式与像素，点开选择")
@@ -3422,8 +3495,10 @@ struct ContentView: View {
             }
             .foregroundStyle(camera.hdrEnabled ? Color.sunset : .gray)
             .frame(width: 42, height: 48)
-            .background(topButtonBackground(.hdr))
-            .liquidGlass(cornerRadius: 14, interactive: true)
+            .liquidGlass(cornerRadius: 14, interactive: true,
+                         tint: topMenu == .hdr ? Color.sunset : nil)
+            .glassMorphID(topMenu == .hdr ? nil : TopMenu.hdr.morphID,
+                          in: glassNamespace)
             .contentShape(Rectangle())
         }
         .accessibilityLabel(camera.hdrEnabled ? "HDR 开，点开选择" : "HDR 关，点开选择")
@@ -3478,10 +3553,8 @@ struct ContentView: View {
         }
         .padding(18)
         .frame(width: 292)
-        .background(Color.appPanel,
-                    in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .liquidGlass(cornerRadius: 28)
-        .glassMorphID("formatPanel", in: glassNamespace)
+        .liquidGlassSurface(cornerRadius: 28)
+        .glassMorphID(TopMenu.format.morphID, in: glassNamespace)
         .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
         .onTapGesture {}
     }
@@ -3501,8 +3574,7 @@ struct ContentView: View {
                 .lineLimit(1).minimumScaleFactor(0.8)
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 8).padding(.vertical, 9)
-                .background(selected ? tint : Color.appFill.opacity(0.10),
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .liquidGlass(cornerRadius: 14, interactive: true, tint: selected ? tint : nil)
                 .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .scaleEffect(selected ? 1 : 0.98)
         }
@@ -3651,7 +3723,6 @@ struct ContentView: View {
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(camera.frontWide ? Color.sunset : Color.appPrimaryText)
                             .frame(width: 48, height: 48)
-                            .background(.black.opacity(0.45), in: Circle())
                             .liquidGlass(cornerRadius: 999, interactive: true)
                             .contentShape(Circle())
                     }
@@ -3666,7 +3737,6 @@ struct ContentView: View {
                     } label: {
                         RotateFrameIcon(active: frontLandscapeActive)
                             .frame(width: 48, height: 48)
-                            .background(.black.opacity(0.45), in: Circle())
                             .liquidGlass(cornerRadius: 999, interactive: true)
                             .contentShape(Circle())
                     }
@@ -3793,7 +3863,7 @@ struct ContentView: View {
                 .frame(width: 110, height: 28)
         }
         .frame(width: 44, height: 150)
-        .liquidGlass(cornerRadius: 22, interactive: true)
+        .liquidGlassSurface(cornerRadius: 22, interactive: true)
         .position(x: x, y: point.y)
         .simultaneousGesture(TapGesture(count: 2).onEnded {
             camera.setExposureBias(0)
@@ -3884,7 +3954,7 @@ struct ContentView: View {
                 .frame(width: 220)
             }
             .padding(.vertical, 8).padding(.horizontal, 14)
-            .liquidGlass(cornerRadius: 20, interactive: true)
+            .liquidGlassSurface(cornerRadius: 20, interactive: true)
             .padding(.bottom, 68)
         }
         .simultaneousGesture(
@@ -3914,10 +3984,10 @@ struct ContentView: View {
                 } label: {
                     Text(stop == 0.5 ? ".5" : stop == 1 ? "1×" : "\(Int(stop))")
                         .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(selected ? Color.sunset : Color.appPrimaryText)
+                        .foregroundStyle(selected ? .black : Color.appPrimaryText)
                         .frame(width: 42, height: 42)
-                        .background(selected ? Color.appFill.opacity(0.18) : Color.clear,
-                                    in: Circle())
+                        .liquidGlass(cornerRadius: 999, interactive: true, tint: selected ? Color.sunset : nil)
+                        .glassMorphID(selected ? "selectedZoom" : nil, in: glassNamespace)
                         .contentShape(Circle())
                         .scaleEffect(selected ? 1.08 : 1)
                 }
@@ -3927,22 +3997,25 @@ struct ContentView: View {
             }
         }
         .padding(.horizontal, 6).padding(.vertical, 4)
-        .liquidGlass(cornerRadius: 999, interactive: true)
+        .liquidGlassSurface(cornerRadius: 999, interactive: true)
         .fixedSize()
         .disabled(camera.state != .running)
         .opacity(camera.state == .running ? 1 : 0.45)
-        .liquidGlassContainer(spacing: 6)
     }
 
     // MARK: 底部（曝光补偿 / 大快门 / 六点面板 + 相册 / 模式胶囊 / 翻转）
 
     private var bottomControls: some View {
-        VStack(spacing: 12) {
+        // 底部 Dock 大玻璃面：快门行+模式行整块 regular
+        // 玻璃（快门本体仍原生环不套玻璃），选中模式/
+        // 变焦染色玻璃在容器内形变（续批二十四）
+        VStack(spacing: 10) {
             shutterRow
             modeRow
         }
-        .padding(.top, 14).padding(.bottom, 8)
-        .liquidGlassContainer(spacing: 8)
+        .padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 10)
+        .liquidGlassSurface(cornerRadius: 36)
+        .padding(.horizontal, 10).padding(.bottom, 6)
     }
 
     private var shutterRow: some View {
@@ -3975,9 +4048,11 @@ struct ContentView: View {
                     }
                 }
                 .foregroundStyle(showAperture || adj.aperture < 15.9
-                                 ? Color.sunset : Color.appPrimaryText)
+                                 ? .black : Color.appPrimaryText)
                 .frame(width: 58, height: 58, alignment: .center)
-                .liquidGlass(cornerRadius: 999, interactive: true)
+                .liquidGlass(cornerRadius: 999, interactive: true,
+                             tint: showAperture || adj.aperture < 15.9
+                                 ? Color.sunset : nil)
             }
             .disabled(camera.state != .running)
             .opacity(camera.state == .running ? 1 : 0.45)
@@ -4105,10 +4180,14 @@ struct ContentView: View {
                             }
                         }
                     }
-                    .foregroundStyle(showControlPanel || adj.texture != .standard
+                    .foregroundStyle(showControlPanel ? .black
+                                     : adj.texture != .standard
                                      ? Color.sunset : Color.appPrimaryText)
                     .frame(width: 58, height: 58)
-                    .liquidGlass(cornerRadius: 999, interactive: true)
+                    .liquidGlass(cornerRadius: 999, interactive: true,
+                                 tint: showControlPanel ? Color.sunset : nil)
+                    .glassMorphID(showControlPanel ? nil : "controlPanel",
+                                  in: glassNamespace)
                 }
                 .accessibilityLabel("相机模拟与质感")
                 .transition(.scale(scale: 0.7).combined(with: .opacity))
@@ -4156,11 +4235,12 @@ struct ContentView: View {
                         Text(mode.rawValue)
                             .font(.subheadline.bold())
                             .foregroundStyle(captureMode == mode
-                                             ? Color.sunset : Color.appPrimaryText.opacity(0.85))
+                                             ? .black : Color.appPrimaryText.opacity(0.85))
                             .padding(.horizontal, 20).padding(.vertical, 10)
-                            .background(captureMode == mode
-                                        ? Color.appFill.opacity(0.16) : Color.clear,
-                                        in: Capsule())
+                            .liquidGlass(cornerRadius: 999, interactive: true,
+                                        tint: captureMode == mode ? Color.sunset : nil)
+                            .glassMorphID(captureMode == mode ? "selectedMode" : nil,
+                                          in: glassNamespace)
                             .scaleEffect(captureMode == mode ? 1.04 : 1)
                     }
                     .animation(.tapSelect, value: captureMode)
@@ -4244,7 +4324,7 @@ struct ContentView: View {
                 }
             }
             .padding(28)
-            .liquidGlass(cornerRadius: 30)
+            .liquidGlassSurface(cornerRadius: 30)
             .padding(36)
         }
     }
@@ -4289,9 +4369,7 @@ struct ContentView: View {
                 filmDrawerContent
             }
             .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 18)
-            .background(Color.appPanel,
-                        in: RoundedRectangle(cornerRadius: 34, style: .continuous))
-            .liquidGlass(cornerRadius: 34)
+            .liquidGlassSurface(cornerRadius: 34)
             .glassMorphID("filmDrawer", in: glassNamespace)
             .padding(.horizontal, 10).padding(.bottom, 8)
             .simultaneousGesture(swipeDownToDismiss {
@@ -4331,7 +4409,7 @@ struct ContentView: View {
             } label: {
                 Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
                     .padding(.horizontal, 18).padding(.vertical, 8)
-                    .background(Color.sunset, in: Capsule())
+                    .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
             }
         }
     }
@@ -4438,9 +4516,7 @@ struct ContentView: View {
                 }
             }
             .padding(.horizontal, 18).padding(.top, 6).padding(.bottom, 12)
-            .background(Color.appPanel,
-                        in: RoundedRectangle(cornerRadius: 34, style: .continuous))
-            .liquidGlass(cornerRadius: 34)
+            .liquidGlassSurface(cornerRadius: 34)
             .glassMorphID("controlPanel", in: glassNamespace)
             // 预设切换时面板内容平滑过渡（原生/油润 <-> 胶片）
             .animation(.tapSelect, value: adj.originalMode)
@@ -4495,10 +4571,9 @@ struct ContentView: View {
             }
             .foregroundStyle(selected ? .black : Color.appPrimaryText)
             .frame(maxWidth: .infinity).padding(.vertical, 10)
-            .background(selected ? Color.white : Color.appFill.opacity(0.10),
-                        in: Capsule())
-            .overlay(Capsule().strokeBorder(
-                selected ? Color.white : Color.appFill.opacity(0.2), lineWidth: 1))
+            .liquidGlass(cornerRadius: 999, interactive: true,
+                                        tint: selected ? Color.sunset : nil)
+            .glassMorphID(selected ? "selectedPreset" : nil, in: glassNamespace)
             .contentShape(Capsule())
             .scaleEffect(selected ? 1.03 : 1)
         }
@@ -4608,6 +4683,8 @@ struct ContentView: View {
                 } label: {
                     Label("导入 .cube", systemImage: "plus.circle.fill")
                         .font(.caption.bold()).foregroundStyle(Color.sunset)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
                 }
             }
             if importedLUTNames.isEmpty {
@@ -4636,13 +4713,14 @@ struct ContentView: View {
                             deleteImportedLUT(name: name)
                         } label: {
                             Image(systemName: "trash")
-                                .font(.caption).foregroundStyle(Color.appPrimaryText.opacity(0.55))
+                                .font(.caption).foregroundStyle(Color.appPrimaryText.opacity(0.75))
+                                .frame(width: 32, height: 32)
+                                .liquidGlass(cornerRadius: 999, interactive: true)
                         }
                         .accessibilityLabel("删除 \(name)")
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(Color.appFill.opacity(0.07),
-                                in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .liquidGlass(cornerRadius: 14, interactive: true)
                 }
             }
         }
@@ -4754,7 +4832,7 @@ struct ContentView: View {
                             Text(tag).font(.caption.bold())
                                 .foregroundStyle(Color.appPrimaryText.opacity(0.85))
                                 .padding(.horizontal, 10).padding(.vertical, 4)
-                                .background(Color.appFill.opacity(0.14), in: Capsule())
+                                .liquidGlass(cornerRadius: 999)
                         }
                     }
                 }
@@ -4858,9 +4936,7 @@ struct ContentView: View {
                             .font(.headline)
                             .foregroundStyle(selected ? .black : Color.appPrimaryText)
                             .frame(maxWidth: .infinity).padding(.vertical, 16)
-                            .background(selected ? Color.sunset : Color.appFill.opacity(0.10),
-                                        in: RoundedRectangle(cornerRadius: 16,
-                                                             style: .continuous))
+                            .liquidGlass(cornerRadius: 16, interactive: true, tint: selected ? Color.sunset : nil)
                             .overlay(RoundedRectangle(cornerRadius: 16,
                                                       style: .continuous)
                                 .strokeBorder(selected ? Color.sunset
@@ -4967,10 +5043,10 @@ struct ContentView: View {
                             }
                             .foregroundStyle(selected ? .black : Color.appPrimaryText)
                             .padding(.horizontal, 14).padding(.vertical, 9)
-                            .background(selected ? Color.white : Color.appFill.opacity(0.10),
-                                        in: Capsule())
+                            .liquidGlass(cornerRadius: 999, interactive: true,
+                                        tint: selected ? Color.sunset : nil)
                             .overlay(Capsule().strokeBorder(
-                                selected ? Color.white : Color.appFill.opacity(0.2), lineWidth: 1))
+                                selected ? Color.sunset.opacity(0.65) : Color.appFill.opacity(0.2), lineWidth: 1))
                         }
                         .id(cameraItem.id)
                         .animation(.tapSelect, value: selected)
@@ -5055,6 +5131,7 @@ struct NativeVideoPreviewView: UIViewRepresentable {
     private static func applyRotation(
         _ layer: AVCaptureVideoPreviewLayer) {
         guard let conn = layer.connection, conn.isEnabled,
+              conn.isActive,
               conn.videoRotationAngle != 90,
               conn.isVideoRotationAngleSupported(90) else { return }
         conn.videoRotationAngle = 90
@@ -5512,7 +5589,7 @@ struct SettingsView: View {
                         Button { dismiss() } label: {
                             Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
                                 .padding(.horizontal, 18).padding(.vertical, 8)
-                                .background(Color.sunset, in: Capsule())
+                                .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
                         }
                     }
                     .padding(.horizontal, 20).padding(.top, 18)
@@ -5646,9 +5723,7 @@ struct SettingsView: View {
                         }
                         .foregroundStyle(selected ? .black : primaryText)
                         .frame(maxWidth: .infinity).padding(.vertical, 10)
-                        .background(selected ? Color.sunset
-                                        : primaryText.opacity(0.08),
-                                    in: Capsule())
+                        .liquidGlass(cornerRadius: 999, interactive: true, tint: selected ? Color.sunset : nil)
                         .contentShape(Capsule())
                         .scaleEffect(selected ? 1.03 : 1)
                     }
@@ -5792,6 +5867,8 @@ struct SettingsView: View {
                 Image(systemName: "chevron.right")
                     .font(.caption.bold()).foregroundStyle(primaryText.opacity(0.45))
             }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .liquidGlass(cornerRadius: 16, interactive: true)
             .contentShape(Rectangle())
         }
     }
@@ -5808,6 +5885,24 @@ struct VersionNotesView: View {
 
     /// 1.0.2：续批十一至二十合并（光圈景深、视频修复、稳定性、液态玻璃）
     private let sections102: [(String, [String])] = [
+        ("续批二十四", [
+            "液态大玻璃：顶/底 Dock、抽屉、菜单、编辑面板整块玻璃面，折射透取景",
+            "选中态落日橙染色玻璃，按钮到面板、选中胶囊液态形变",
+            "拍摄/编辑玻璃恒深色，浅色外观下也看得清",
+        ]),
+        ("续批二十三", [
+            "视频入口再收紧：卸下输出的连接不再硬设旋转/镜像/防抖",
+            "切视频先收敛输出再切预设，格式/帧时长相同不重复下发",
+        ]),
+        ("续批二十二", [
+            "Live 静图信息对齐原生：焦距不再 65535mm，镜头显示主相机与等效焦距",
+            "Live 静图改 HEIF 格式保存导出，不再 JPEG",
+        ]),
+        ("续批二十一", [
+            "滤镜管线加固：LUT 滤镜缓存有界+稳定指纹，导入多款不占内存不串色",
+            "HDR gain map 裁切后宽高比对齐，导出不再把 HEIF 转 JPEG 丢高光",
+            "调色微调：P9 鲜艳少死黑红橙更足、CN 绿回收、5s 古早蓝少青",
+        ]),
         ("续批二十", [
             "性能：处理缓存升级小 LRU，并发渲染/保存不串图",
             "相册信息按需读元数据，左右滑不整图进内存；参数口径统一",
@@ -6021,7 +6116,7 @@ struct VersionNotesView: View {
                     Button { dismiss() } label: {
                         Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
                             .padding(.horizontal, 18).padding(.vertical, 8)
-                            .background(Color.sunset, in: Capsule())
+                            .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
                     }
                 }
                 .padding(.horizontal, 20).padding(.top, 18)

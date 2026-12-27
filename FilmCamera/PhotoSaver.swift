@@ -225,8 +225,9 @@ enum PhotoSaver {
                 .joined(separator: " · ")
         }
         var focalText: String? {
+            // 旧成片可能带 65535 哨兵焦距，超界不显示
             guard let focal = focalLength35MM ?? focalLengthMM,
-                  focal > 0 else { return nil }
+                  focal > 0, focal <= 400 else { return nil }
             return "\(Int(focal.rounded()))mm"
         }
         var apertureText: String? {
@@ -508,9 +509,14 @@ enum PhotoSaver {
             let existing = shootingInfo(from: data)
             let hasMakerApple = imageProperties(from: data)?[
                 kCGImagePropertyMakerAppleDictionary as String] != nil
+            // 焦距哨兵/超界（旧 Live 成片 65535）不算齐，
+            // 必须走下方清洗/覆盖，不能短路原样返回
+            let focalSane = (existing.focalLength35MM ?? 0) <= 400
+                && (existing.focalLengthMM ?? 0) <= 400
             if existing.model != nil, existing.lensModel != nil,
                existing.iso != nil, existing.fNumber != nil,
-               existing.exposureTimeSeconds != nil, hasMakerApple {
+               existing.exposureTimeSeconds != nil, hasMakerApple,
+               focalSane {
                 captureMetadata = nil
             }
         }
@@ -580,9 +586,30 @@ enum PhotoSaver {
                     && k != (kCGImagePropertyTIFFOrientation as String) {
                     tiff[k as CFString] = v
                 }
+                // 拍摄参数键以 captureMetadata 为权威覆盖：
+                // 成片渲染文件可能自带错误值（如 Live 帧
+                // 渲染出的 FocalLenIn35mmFilm=65535、
+                // LensModel=Back Camera），只补缺失会把
+                // 错值留到系统相册。captureMetadata 来源
+                // 是 AVCapturePhoto.metadata / 按下瞬间
+                // device 状态 / 相册原图属性，覆盖同键
+                // 不丢真值；其余 EXIF 键仍只补缺失。
+                let authoritativeKeys: Set<String> = [
+                    kCGImagePropertyExifLensMake as String,
+                    kCGImagePropertyExifLensModel as String,
+                    kCGImagePropertyExifFocalLength as String,
+                    kCGImagePropertyExifFocalLenIn35mmFilm as String,
+                    kCGImagePropertyExifFNumber as String,
+                    kCGImagePropertyExifApertureValue as String,
+                    kCGImagePropertyExifISOSpeedRatings as String,
+                    kCGImagePropertyExifExposureTime as String,
+                    kCGImagePropertyExifShutterSpeedValue as String,
+                    kCGImagePropertyExifExposureBiasValue as String,
+                ]
                 for (k, v) in normalizedKeys(
                         src[kCGImagePropertyExifDictionary as String])
-                where exif[k as CFString] == nil {
+                where exif[k as CFString] == nil
+                    || authoritativeKeys.contains(k) {
                     exif[k as CFString] = v
                 }
                 if props[kCGImagePropertyMakerAppleDictionary] == nil,
@@ -590,6 +617,28 @@ enum PhotoSaver {
                                     as String] {
                     props[kCGImagePropertyMakerAppleDictionary] = maker
                 }
+            }
+            // 焦距类型归一化：SHORT 键只留整数（小数
+            // Double 会被 ImageIO 写成 65535），物理
+            // 焦距与等效焦距超界/哨兵值直接删除，
+            // 宁缺勿错（相册不再显示 65535 mm）
+            if let focal35 = (exif[
+                    kCGImagePropertyExifFocalLenIn35mmFilm]
+                    as? NSNumber)?.doubleValue {
+                if focal35 > 0, focal35 <= 400 {
+                    exif[kCGImagePropertyExifFocalLenIn35mmFilm] =
+                        Int(focal35.rounded())
+                } else {
+                    exif.removeValue(
+                        forKey: kCGImagePropertyExifFocalLenIn35mmFilm)
+                }
+            }
+            if let focal = (exif[
+                    kCGImagePropertyExifFocalLength]
+                    as? NSNumber)?.doubleValue,
+               !(focal > 0 && focal <= 400) {
+                exif.removeValue(
+                    forKey: kCGImagePropertyExifFocalLength)
             }
             // 相机信息兜底：metadata 缺 Make/Model 时补本机，
             // 至少系统相册不显示「无相机信息」
@@ -1445,7 +1494,13 @@ private enum AppAlbumCore {
         }
         // 直通且元数据/GPS/Live 标识都已在文件里：零重编码导出。
         // 缺任一项才同一次重编码补齐（0.98 + 保 gain map）。
-        let passthroughComplete = still.data == originalData
+        // 旧 Live 成片焦距哨兵 65535 时不直通，走下方
+        // embeddingMetadata 清洗/覆盖后再导出
+        let exportFocal = PhotoSaver.shootingInfo(from: originalData)
+        let exportFocalSane = (exportFocal.focalLength35MM ?? 0) <= 400
+            && (exportFocal.focalLengthMM ?? 0) <= 400
+        let passthroughComplete = exportFocalSane
+            && still.data == originalData
             && !((exportMetadata?[exifKey] as? [String: Any])?.isEmpty ?? true)
             && (exportLocation == nil
                 || PhotoSaver.gpsLocation(from: originalData) != nil)

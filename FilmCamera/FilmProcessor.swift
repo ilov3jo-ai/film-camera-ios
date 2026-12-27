@@ -60,7 +60,7 @@ final class FilmProcessor {
     /// 保存时后一次覆盖前一次，gain map/成片配对/主体掩膜
     /// 都可能串图。容量封顶 4，命中提升为最近使用，超出
     /// 淘汰最久未用；调用方各自持锁/串行队列保护。
-    private struct SmallLRU<Key: Hashable, Value> {
+    fileprivate struct SmallLRU<Key: Hashable, Value> {
         let capacity: Int
         private var order: [Key] = []
         private var values: [Key: Value] = [:]
@@ -1306,6 +1306,15 @@ final class FilmProcessor {
     /// HEIC 存 .HEIC，像素尺寸不变，HDR 不再在编辑保存时丢失。
     func renderJPEG(_ image: CIImage, quality: CGFloat = 0.98,
                     adj: FilmAdjustments) -> Data? {
+        renderEncodedData(image, quality: quality, adj: adj)
+    }
+
+    /// 显式编码契约：登记有 gain map 时返回 HEIF（带 HDR），
+    /// 否则 JPEG。落盘层必须按魔数分流扩展名（PhotoSaver
+    /// isHEIF -> .HEIC，AppAlbum.save 已做）；新调用方用本名，
+    /// 不要再假设 renderJPEG(adj:) 恒为 JPEG。
+    func renderEncodedData(_ image: CIImage, quality: CGFloat = 0.98,
+                           adj: FilmAdjustments) -> Data? {
         if let gainMap = registeredGainMap(forProcessed: image),
            let data = renderHEIFData(image: image, gainMap: gainMap,
                                      quality: quality, adj: adj) {
@@ -1332,6 +1341,42 @@ final class FilmProcessor {
                               quality: quality, adj: adj)
     }
 
+    /// SDR HEIF 静图（无 gain map）：Live 相机静图来自
+    /// 视频帧、恒无 gain map，旧链路 renderHEIF 返回 nil
+    /// 后回退 JPEG，与原生 Live 静图 HEIF 格式不一致
+    /// （真机对比 JPEG 6MP vs 原生 HEIF）。本方法同
+    /// renderHEIFData 的基底处理（原点归零、水印画进
+    /// 基底、像素尺寸不变）但不带 gain map 编码 HEIF；
+    /// 编码失败返回 nil，调用方回退 JPEG 不丢照片。
+    /// 像素数仍是视频帧尺寸（4K 帧裁 3:4 约 6MP），
+    /// 不放大冒充原生 24MP 照片静图。
+    func renderHEIFStill(_ image: CIImage,
+                         quality: CGFloat = 0.98,
+                         adj: FilmAdjustments) -> Data? {
+        let extent = image.extent
+        guard extent.width > 0, extent.height > 0,
+              extent.width.isFinite, extent.height.isFinite
+        else { return nil }
+        var base = image.cropped(to: extent).transformed(
+            by: CGAffineTransform(translationX: -extent.origin.x,
+                                  y: -extent.origin.y))
+        if !adj.originalMode, adj.markStyle != .off {
+            guard let marked = imageWithMarks(base, adj: adj) else {
+                return nil
+            }
+            base = marked
+        }
+        let options: [CIImageRepresentationOption: Any] = [
+            CIImageRepresentationOption(
+                rawValue: kCGImageDestinationLossyCompressionQuality
+                    as String): quality]
+        guard let data = try? context.heifRepresentation(
+                of: base, format: .RGBA8,
+                colorSpace: Self.sRGBSpace, options: options),
+              !data.isEmpty else { return nil }
+        return data
+    }
+
     /// HEIF+gain map 编码核（拍摄保存/编辑保存/归一化共用）。
     /// adj 为 nil 时不做胶片补偿、不画水印（纯转码保 HDR）。
     ///
@@ -1353,14 +1398,18 @@ final class FilmProcessor {
               extent.width.isFinite, extent.height.isFinite,
               gainMap.extent.width > 0, gainMap.extent.height > 0
         else { return nil }
+        // gain map 几何对齐：宽高比与基底不一致（裁切/旋转
+        // 后 gain 未同步裁）时居中裁 gain 到基底宽高比，
+        // 不非等比拉伸（拉伸会让高光增益横向错位）；宽高比
+        // 一致时原样保留 gain 原分辨率，编码器自行缩放。
+        var gain = Self.alignedGainMap(gainMap, to: extent)
         // 胶片补偿（原片不补偿：基底未改，原 gain 即满强度）
-        var gain = gainMap
         var compensated = false
         if let adj, !adj.originalMode,
            let originalBase = processInput(matching: image,
                                            clear: false),
            originalBase.extent.size == extent.size {
-            gain = compensatedGainMap(gainMap, processed: image,
+            gain = compensatedGainMap(gain, processed: image,
                                       originalBase: originalBase,
                                       adj: adj)
             compensated = true
@@ -1405,6 +1454,34 @@ final class FilmProcessor {
               Int(gain.extent.width), Int(gain.extent.height),
               compensated ? "yes" : "no", data.count)
         return data
+    }
+
+    /// gain map 宽高比对齐基底：不一致时居中裁切（保留
+    /// 原分辨率与 properties），一致/无效时原样返回。
+    private static func alignedGainMap(_ gainMap: CIImage,
+                                       to extent: CGRect) -> CIImage {
+        let ge = gainMap.extent
+        guard ge.width > 0, ge.height > 0,
+              extent.width > 0, extent.height > 0,
+              ge.width.isFinite, ge.height.isFinite else {
+            return gainMap
+        }
+        let gainAspect = ge.width / ge.height
+        let baseAspect = extent.width / extent.height
+        guard abs(gainAspect - baseAspect) / baseAspect > 0.005 else {
+            return gainMap
+        }
+        let size = gainAspect > baseAspect
+            ? CGSize(width: ge.height * baseAspect, height: ge.height)
+            : CGSize(width: ge.width, height: ge.width / baseAspect)
+        NSLog("[LumenFilm] gainMap aspect align gain=%dx%d base=%dx%d",
+              Int(ge.width), Int(ge.height),
+              Int(extent.width), Int(extent.height))
+        return gainMap.cropped(to: CGRect(
+            x: ge.midX - size.width / 2,
+            y: ge.midY - size.height / 2,
+            width: size.width, height: size.height))
+            .settingStringProperties(gainMap.properties)
     }
 
     /// 逐像素亮度比补偿 gain map：g' = min(1, r×g)，
@@ -1662,29 +1739,43 @@ struct CubeLUT {
     var id: String = ""
     let dimension: Int
     let data: Data
+    /// 内容稳定指纹（FNV-1a 64，全数据，解析时算一次）：
+    /// 不用 hashValue（跨进程随机种子不稳定），同名 .cube
+    /// 被替换时指纹必变，缓存不会串旧色彩。
+    let fingerprint: UInt64
+
+    static func fingerprint(of data: Data) -> UInt64 {
+        var hash: UInt64 = 0xcbf29ce484222325
+        data.withUnsafeBytes { raw in
+            for byte in raw {
+                hash ^= UInt64(byte)
+                hash &*= 0x100000001b3
+            }
+        }
+        return hash
+    }
 
     /// CIColorCube 滤镜模板缓存：每帧新建 CIFilter+传
     /// 575KB cube 数据是预览热点。模板只存 cube 参数，
     /// 每次 copy 后设输入图，线程互不干扰。缓存键含内容
-    /// 指纹（首尾各 64 字节哈希+长度+维度）：换滤镜、
+    /// 指纹（解析时全数据 FNV-1a，见 fingerprint）：换滤镜、
     /// 同名 .cube 文件被替换，下一帧立即用新模板，
-    /// 绝不缓存旧色彩；指纹只算 128 字节，不拖预览。
-    private static var filterCache: [String: CIFilter] = [:]
+    /// 绝不缓存旧色彩；有界 LRU 容量 16，导入再多 .cube
+    /// 也不无限占内存（内置 13 款全常驻不淘汰）。
+    private static var filterCache =
+        FilmProcessor.SmallLRU<String, CIFilter>(capacity: 16)
     private static let filterCacheLock = NSLock()
 
     func apply(to image: CIImage) -> CIImage? {
-        let head = data.prefix(64)
-        let tail = data.suffix(64)
-        let key = "\(id)|\(dimension)|\(data.count)"
-            + "|\(head.hashValue)|\(tail.hashValue)"
+        let key = "\(id)|\(dimension)|\(data.count)|\(fingerprint)"
         Self.filterCacheLock.lock()
-        var template = Self.filterCache[key]
+        var template = Self.filterCache.get(key)
         if template == nil {
             template = CIFilter(name: "CIColorCubeWithColorSpace", parameters: [
                 "inputCubeDimension": dimension,
                 "inputCubeData": data,
                 "inputColorSpace": FilmProcessor.sRGBSpace])
-            if let template { Self.filterCache[key] = template }
+            if let template { Self.filterCache.set(template, for: key) }
         }
         Self.filterCacheLock.unlock()
         guard let filter = template?.copy() as? CIFilter else { return nil }
@@ -1728,7 +1819,10 @@ struct CubeLUT {
         for i in stride(from: 0, to: values.count, by: 3) {
             rgba.append(values[i]); rgba.append(values[i + 1]); rgba.append(values[i + 2]); rgba.append(1)
         }
-        return CubeLUT(id: url.deletingPathExtension().lastPathComponent, dimension: size, data: Data(bytes: rgba, count: rgba.count * 4))
+        let data = Data(bytes: rgba, count: rgba.count * 4)
+        return CubeLUT(id: url.deletingPathExtension().lastPathComponent,
+                       dimension: size, data: data,
+                       fingerprint: fingerprint(of: data))
     }
 }
 

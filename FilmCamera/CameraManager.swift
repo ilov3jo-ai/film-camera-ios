@@ -149,6 +149,11 @@ struct CapturedPhoto: Identifiable {
     /// orientedImage 同方向/镜像；光圈关或设备不支持时 nil。
     var depthImage: CIImage? = nil
     var matteImage: CIImage? = nil
+    /// Live 相机静图（点按无配对片段也算）：静图来自视频帧、
+    /// 无 HDR gain map，保存层据此走 HEIF 编码对齐原生
+    /// Live 静图格式，不再落 JPEG（真机对比：原生 HEIF、
+    /// 本 app JPEG）。照片档恒 false，编码路径不变。
+    var isLiveCameraCapture: Bool = false
     /// 拍摄光圈 ƒ 值（sidecar 读回，编辑页重调初始值）
     var apertureValue: Double = 16
     /// 非破坏编辑原图数据（sidecar 存的拍摄原文件，
@@ -661,28 +666,40 @@ final class CameraManager: NSObject, ObservableObject {
     /// - 前置镜像只在连接层做一次（isVideoMirrored），预览帧/成片/Live/视频
     ///   全部一致；连接不支持镜像时才回退帧/成片手动翻转（见回调处标志）。
     private func applyConnectionSettings() {
+        // 续批二十三：只触碰会话内输出的连接。纯视频已卸下
+        // photo/video 输出，卸下输出的连接对象可能仍存在，
+        // 对其硬设旋转/镜像/防抖是打开视频闪退剩余异常面
+        // （与卸下输出硬设 videoSettings 同类）；值相同不
+        // 重复下发，减少重配面。回照片/Live 重新挂上时
+        // 本函数自然补设。
         let mirror = currentPosition == .front && queueMirrorFront
-        if let conn = videoOutput.connection(with: .video) {
-            if conn.isVideoRotationAngleSupported(90) { conn.videoRotationAngle = 90 }
-            conn.automaticallyAdjustsVideoMirroring = false
-            previewMirroredByConnection = conn.isVideoMirroringSupported
-            if conn.isVideoMirroringSupported { conn.isVideoMirrored = mirror }
-        }
-        if let conn = photoOutput.connection(with: .video) {
-            if conn.isVideoRotationAngleSupported(queueCaptureRotationAngle) {
-                conn.videoRotationAngle = queueCaptureRotationAngle
+        func apply(_ output: AVCaptureOutput, angle: CGFloat,
+                   mirroredFlag: ((Bool) -> Void)? = nil) {
+            guard session.outputs.contains(output),
+                  let conn = output.connection(with: .video) else {
+                mirroredFlag?(false)
+                return
             }
-            conn.automaticallyAdjustsVideoMirroring = false
-            photoMirroredByConnection = conn.isVideoMirroringSupported
-            if conn.isVideoMirroringSupported { conn.isVideoMirrored = mirror }
-        }
-        if let conn = movieOutput.connection(with: .video) {
-            if conn.isVideoRotationAngleSupported(queueCaptureRotationAngle) {
-                conn.videoRotationAngle = queueCaptureRotationAngle
+            if conn.videoRotationAngle != angle,
+               conn.isVideoRotationAngleSupported(angle) {
+                conn.videoRotationAngle = angle
             }
-            conn.automaticallyAdjustsVideoMirroring = false
-            if conn.isVideoMirroringSupported { conn.isVideoMirrored = mirror }
+            if conn.automaticallyAdjustsVideoMirroring {
+                conn.automaticallyAdjustsVideoMirroring = false
+            }
+            mirroredFlag?(conn.isVideoMirroringSupported)
+            if conn.isVideoMirroringSupported,
+               conn.isVideoMirrored != mirror {
+                conn.isVideoMirrored = mirror
+            }
         }
+        apply(videoOutput, angle: 90) {
+            self.previewMirroredByConnection = $0
+        }
+        apply(photoOutput, angle: queueCaptureRotationAngle) {
+            self.photoMirroredByConnection = $0
+        }
+        apply(movieOutput, angle: queueCaptureRotationAngle)
         publishFrameState()
     }
 
@@ -929,9 +946,9 @@ final class CameraManager: NSObject, ObservableObject {
         }
         // 防抖只属于 Live 相机；纯视频/照片恒关所有连接，
         // 不让旧 Live 档位残留到原生视频管线。
-        if queueVideoMode {
-            photoOutput.connection(with: .video)?.isEnabled = false
-        }
+        // 续批二十三：不再禁用 photo 连接（isEnabled=false
+        // 会在输出卸下/重挂后残留，回照片连接仍禁用）；
+        // 纯视频下方整组卸下输出即可
         applyStabilization(effectiveStabilization, notify: false)
         if queueVideoMode && !queueLiveMode {
             if session.outputs.contains(photoOutput) {
@@ -1376,10 +1393,15 @@ final class CameraManager: NSObject, ObservableObject {
     private func applyStabilization(_ level: LiveStabilizationLevel,
                                     notify: Bool, confirm: Bool = false,
                                     quiet: Bool = false) {
+        // 续批二十三：卸下输出的连接不触碰（见
+        // applyConnectionSettings 注释）
         let named: [(name: String, conn: AVCaptureConnection?)] = [
-            ("preview", videoOutput.connection(with: .video)),
-            ("photoLive", photoOutput.connection(with: .video)),
-            ("movie", movieOutput.connection(with: .video)),
+            ("preview", session.outputs.contains(videoOutput)
+                ? videoOutput.connection(with: .video) : nil),
+            ("photoLive", session.outputs.contains(photoOutput)
+                ? photoOutput.connection(with: .video) : nil),
+            ("movie", session.outputs.contains(movieOutput)
+                ? movieOutput.connection(with: .video) : nil),
         ]
         let existing = named.compactMap { item in
             item.conn.map { (name: item.name, conn: $0) }
@@ -1770,15 +1792,21 @@ final class CameraManager: NSObject, ObservableObject {
             if cur > 0 { self.currentShutterSeconds = cur }
         }
         guard queueManualISO != nil || queueManualShutterSeconds != nil else {
-            do {
-                try device.lockForConfiguration()
-                if device.isExposureModeSupported(.continuousAutoExposure) {
+            // 续批二十三：已是连续自动时不重复锁设备/重置
+            // 曝光（applyVideoFormat 每次切视频都走到这里，
+            // 无谓的设备重配面）；EV 补偿按需下发不强制
+            if device.exposureMode != .continuousAutoExposure,
+               device.isExposureModeSupported(.continuousAutoExposure) {
+                do {
+                    try device.lockForConfiguration()
                     device.exposureMode = .continuousAutoExposure
-                }
-                device.unlockForConfiguration()
-            } catch {}
-            lastExposureApplied = .nan
-            applyExposureBiasToDevice(force: true)
+                    device.unlockForConfiguration()
+                } catch {}
+                lastExposureApplied = .nan
+                applyExposureBiasToDevice(force: true)
+            } else {
+                applyExposureBiasToDevice()
+            }
             return
         }
         guard device.isExposureModeSupported(.custom) else {
@@ -2521,11 +2549,11 @@ extension CameraManager {
             }
             BootLog.write("setPipelineMode apply video=\(video) live=\(live) format=\(format.label) outputs=\(self.session.outputs.map { String(describing: type(of: $0)) }) preset=\(self.session.sessionPreset.rawValue)")
             self.session.beginConfiguration()
-            let targetPreset: AVCaptureSession.Preset =
-                video ? .inputPriority : .photo
-            if self.session.sessionPreset != targetPreset {
-                self.session.sessionPreset = targetPreset
-            }
+            // 续批二十三：先卸/挂输出再切 preset——旧顺序在
+            // 48MP 拍照 format+photo/video 输出仍挂着时切
+            // .inputPriority，preset 变更与手动 format/大输出
+            // 组合提交是异常面；输出集合先收敛到目标管线，
+            // preset 最后切（applyVideoFormat 前已生效）。
             // 纯视频原生管线（AVCam）：只留 movie+预览层，
             // 拍照/帧输出整组卸下——48MP photoOutput 与
             // 4K60 movie 同会话超管线带宽是闪退来源。
@@ -2556,6 +2584,12 @@ extension CameraManager {
                 self.videoOutput.automaticallyConfiguresOutputBufferDimensions = false
                 self.videoOutput.deliversPreviewSizedOutputBuffers = !live
             }
+            let targetPreset: AVCaptureSession.Preset =
+                video ? .inputPriority : .photo
+            if self.session.sessionPreset != targetPreset {
+                self.session.sessionPreset = targetPreset
+            }
+            BootLog.write("setPipelineMode step=outputs+preset outputs=\(self.session.outputs.map { String(describing: type(of: $0)) }) preset=\(self.session.sessionPreset.rawValue)")
             if video {
                 if !live, !self.session.outputs.contains(self.movieOutput) {
                     if self.session.canAddOutput(self.movieOutput) {
@@ -2938,7 +2972,9 @@ extension CameraManager {
                 .max(by: { $0.maxFrameRate < $1.maxFrameRate })
         do {
             try device.lockForConfiguration()
-            device.activeFormat = chosen.format
+            if device.activeFormat != chosen.format {
+                device.activeFormat = chosen.format
+            }
             // 帧时长钳进 format 区间：先重置为 invalid 再设，
             // 避免 min>max 的中间态越界抛异常
             // 帧时长用精确 timescale（1/120 = value 1/
@@ -2954,10 +2990,13 @@ extension CameraManager {
                     duration = range.maxFrameDuration
                 }
             }
-            device.activeVideoMinFrameDuration = .invalid
-            device.activeVideoMaxFrameDuration = .invalid
-            device.activeVideoMaxFrameDuration = duration
-            device.activeVideoMinFrameDuration = duration
+            if device.activeVideoMinFrameDuration != duration
+                || device.activeVideoMaxFrameDuration != duration {
+                device.activeVideoMinFrameDuration = .invalid
+                device.activeVideoMaxFrameDuration = .invalid
+                device.activeVideoMaxFrameDuration = duration
+                device.activeVideoMinFrameDuration = duration
+            }
             // 变焦钳进新 format 上限：拍照档大变焦（如 10×）
             // 切到 maxZoom 更低的视频 format（4K120 等）时
             // 残留 zoom 越界可能抛异常，钳制并记日志，
@@ -2974,7 +3013,8 @@ extension CameraManager {
             }
             // HDR 属性只在 format 真支持 HDR 时触碰，
             // 不支持的 format 硬设自动调整开关无必要
-            if chosen.format.isVideoHDRSupported {
+            if chosen.format.isVideoHDRSupported,
+               device.automaticallyAdjustsVideoHDREnabled {
                 device.automaticallyAdjustsVideoHDREnabled = false
             }
             if chosen.hdr {
@@ -2996,11 +3036,13 @@ extension CameraManager {
                         device.activeColorSpace = .sRGB
                     }
                 }
-                if chosen.format.isVideoHDRSupported {
+                if chosen.format.isVideoHDRSupported,
+                   !device.isVideoHDREnabled {
                     device.isVideoHDREnabled = true
                 }
             } else {
-                if chosen.format.isVideoHDRSupported {
+                if chosen.format.isVideoHDRSupported,
+                   device.isVideoHDREnabled {
                     device.isVideoHDREnabled = false
                 }
                 // 只切 format 真支持的色彩空间，硬切不支持
@@ -3097,22 +3139,81 @@ extension CameraManager {
         return id.isEmpty ? UIDevice.current.model : id
     }
 
-    /// 当前 device 拍摄参数一行（镜头/等效焦距/光圈/ISO/快门），
-    /// 视频 description 与合成 Live 静图 EXIF 共用同一口径。
-    /// 等效焦距由 format 水平 FOV 推算（18/tan(FOV/2)×变焦），
-    /// 无公开 API 给真实焦距，属近似值。
-    private func shootingSummary() -> (lens: String, focal35: Double,
-                                       fNumber: Double, iso: Double,
-                                       shutter: Double) {
-        guard let device else { return ("", 0, 0, 0, 0) }
+    /// 当前 device 拍摄参数（原生式镜头名/等效焦距/物理
+    /// 焦距/光圈/ISO/快门），视频 metadata 与合成 Live
+    /// 静图 EXIF 共用同一口径。
+    ///
+    /// 焦距口径（真机 65535mm 修复）：EXIF
+    /// FocalLenIn35mmFilm 是 SHORT 整数、FocalLength 是
+    /// 物理焦距有理数。旧版把等效焦距 Double（如 23.46）
+    /// 同时写进两键：SHORT 键收到小数被 ImageIO 写成
+    /// 65535（-1 哨兵），物理焦距又写成等效值，相册底栏
+    /// 显示「65535 mm」、镜头行只剩 localizedName 的
+    /// 「Back Camera」。现三值分开：等效焦距取整 Int、
+    /// 物理焦距按镜头类型换算、镜头名按原生格式拼
+    /// 「iPhone 16 Pro back triple camera 6.765mm f/1.78」，
+    /// 相册据此映射「主相机 — 24 mm」。
+    ///
+    /// 基础等效焦距由 format 水平 FOV 推算
+    /// （18/tan(FOV/2)÷变焦），视频 format 有裁切 FOV
+    /// 偏窄、推算偏大，按镜头类型吸附到原生档位
+    /// （主摄 24/超广 13/前置 23，吸附窗内才吸附，
+    /// 窗外保留推算值不编造）；有效等效 = 基础×变焦。
+    /// 物理焦距 = 基础等效÷该镜头裁切比（主摄 3.547→
+    /// 24mm 对 6.765mm、超广 5.856→13 对 2.22、前置
+    /// 8.55→23 对 2.69，与原生 EXIF 一致），变焦不改
+    /// 物理焦距与镜头名（原生数码变焦同理）。
+    private func shootingSummary()
+        -> (lens: String, focal35: Int, physicalFocal: Double,
+            fNumber: Double, iso: Double, shutter: Double) {
+        guard let device else { return ("", 0, 0, 0, 0, 0) }
+        let zoom = max(Double(device.videoZoomFactor), 1)
         let fov = Double(device.activeFormat.videoFieldOfView)
-        let focal = fov > 1 && fov < 179
-            ? 18 / tan(fov * .pi / 360)
-                * Double(device.videoZoomFactor)
+        let estimatedBase = fov > 1 && fov < 179
+            ? 18 / tan(fov * .pi / 360) / zoom : 0
+        let isFront = device.position == .front
+        let isUltraWide = device.deviceType == .builtInUltraWideCamera
+        let snapBase: Double = isFront ? 23 : isUltraWide ? 13 : 24
+        let baseFocal35 = estimatedBase > 0
+            && abs(estimatedBase - snapBase) <= snapBase * 0.22
+            ? snapBase : estimatedBase
+        let focal35 = baseFocal35 > 0
+            ? min(max(Int((baseFocal35 * zoom).rounded()), 1), 400)
             : 0
-        return (device.localizedName,
-                min(max(focal, 0), 400),
-                Double(device.lensAperture),
+        let cropRatio = isFront ? 8.55 : isUltraWide ? 5.856 : 3.547
+        let physicalFocal = baseFocal35 > 0
+            ? baseFocal35 / cropRatio : 0
+        let fNumber = Double(device.lensAperture)
+        // 原生式镜头名：机型 + 镜头组 + 物理焦距 + 光圈。
+        // Pro 机型后置三摄、非 Pro 后置双摄（单摄机型
+        // localizedName 兜底不冒充）；物理焦距/光圈任一
+        // 缺失时回退 localizedName，不拼半截假名。
+        let model = Self.deviceModelName()
+        var lens = device.localizedName
+        if physicalFocal > 0, fNumber > 0 {
+            let physicalText = String(
+                format: "%.3f", physicalFocal)
+                .replacingOccurrences(of: "0+$", with: "",
+                                      options: .regularExpression)
+                .replacingOccurrences(of: "\\.$", with: "",
+                                      options: .regularExpression)
+            let apertureText = String(format: "%.2f", fNumber)
+                .replacingOccurrences(of: "0+$", with: "",
+                                      options: .regularExpression)
+                .replacingOccurrences(of: "\\.$", with: "",
+                                      options: .regularExpression)
+            let group: String
+            if isFront {
+                group = "front TrueDepth camera"
+            } else if model.contains("Pro") {
+                group = "back triple camera"
+            } else {
+                group = "back dual camera"
+            }
+            lens = "\(model) \(group) \(physicalText)mm"
+                + " f/\(apertureText)"
+        }
+        return (lens, focal35, physicalFocal, fNumber,
                 Double(device.iso),
                 device.exposureDuration.seconds)
     }
@@ -3142,7 +3243,7 @@ extension CameraManager {
             let parts = [
                 summary.lens,
                 summary.focal35 > 0
-                    ? "\(Int(summary.focal35.rounded()))mm" : nil,
+                    ? "\(summary.focal35)mm" : nil,
                 summary.fNumber > 0
                     ? String(format: "ƒ/%.1f", summary.fNumber) : nil,
                 summary.iso > 0
@@ -3179,7 +3280,7 @@ extension CameraManager {
         if summary.focal35 > 0 {
             items.append(qtItem(
                 "com.apple.quicktime.camera.focal_length.35mm_equivalent",
-                "\(Int(summary.focal35.rounded()))"))
+                "\(summary.focal35)"))
         }
         return items
     }
@@ -3213,10 +3314,15 @@ extension CameraManager {
             exif[kCGImagePropertyExifLensModel as String] = summary.lens
         }
         if summary.focal35 > 0 {
+            // SHORT 整数键只写 Int（写 Double 小数会被
+            // ImageIO 写成 65535 哨兵）；FocalLength 写
+            // 物理焦距有理数，与原生 EXIF 同口径
             exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] =
                 summary.focal35
-            exif[kCGImagePropertyExifFocalLength as String] =
-                summary.focal35
+            if summary.physicalFocal > 0 {
+                exif[kCGImagePropertyExifFocalLength as String] =
+                    summary.physicalFocal
+            }
         }
         if summary.fNumber > 0 {
             exif[kCGImagePropertyExifFNumber as String] =
@@ -3226,7 +3332,7 @@ extension CameraManager {
         }
         if summary.iso > 0 {
             exif[kCGImagePropertyExifISOSpeedRatings as String] =
-                [summary.iso]
+                [Int(summary.iso.rounded())]
         }
         if summary.shutter > 0, summary.shutter.isFinite {
             exif[kCGImagePropertyExifExposureTime as String] =
@@ -3662,7 +3768,8 @@ extension CameraManager {
             cropAspect: captureAspect,
             location: captureLocation,
             metadata: captureMetadata,
-            liveContentIdentifier: liveContentIdentifier)
+            liveContentIdentifier: liveContentIdentifier,
+            isLiveCameraCapture: true)
         DispatchQueue.main.async {
             self.lastCaptureInfo = liveURL != nil
                 ? "Live · 防抖合成" : "Live 相机照片"
