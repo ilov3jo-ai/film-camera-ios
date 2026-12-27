@@ -269,3 +269,27 @@
 10. 镜头名中文：EXIF LensModel 写「主摄像头 24mm f/1.78」式，超广/长焦对应中文。
 11. 拖动气泡果冻椭圆：横向拉伸至约 1.34、纵向压至 0.85，速度相关，松手弹回圆。
 - 油润 EV 只保留 CameraManager 一处 -0.3（避免与界面层叠成 -0.6）；去锐化模糊混合 0.38→0.24 收油腻。
+
+## 续批三十五（2026-12-28 油润干净向）
+- 油润（originalMode 且锐化关）改「数毛不锐化」：FilmProcessor.applyOilyClean——影调曲线黑位锚定 0/暗部 0.25→0.245/中间调不动/高光肩部 0.75→0.73、1→0.97 平缓滚降；饱和 0.96 微收、对比 1.02，不移色相、无光晕无抬黑（油润路径本就无 halation/LUT）。
+- 微反差：大半径（长边 0.8%，下限 6px）CIUnsharpMask 量 0.10，局部对比立纹理、无边缘白边；去锐化模糊混合 0.24→0.14、半径 0.0009→0.0007 长边，只压系统锐化峰。
+- 预览同步影调/色彩步（此前预览原片直通），微反差/去锐化只在成片；原生（锐化开）路径不变。曝光 -0.3EV 仍只 CameraManager 一处。
+- 保留「油润」名与预设，不新增档位；App 内/VERSION 油润亮点文案同步为干净通透向。
+
+## 续批三十六（2026-12-28 滤镜优化）
+- check_luts.py 质量护栏：硬失败=数值越界[0,1]/DOMAIN 非 0..1/1D 混排/灰阶亮度倒退>0.002/灰阶单步>0.10（断层）/邻格跳变>0.50（撕裂）；警告不阻断=邻格跳变>0.18、灰阶色偏>0.12、高光裁切>10%、灰阶单步>0.06、网格<33。现 13 款全 33³ 通过，警告 14 条（808 鲜艳邻格 0.432、富士 CN 0.362、P9 鲜艳 0.345、哈苏 HNCS 裁切 17.4%、富士 NN 灰阶色偏 0.202 等，属性格不强改）。Codemagic/GitHub CI 已挂此脚本。
+- 色彩守护核 lumenFilterGuard（强度混合后、预览成片共用，量随 effectiveStrength，强度 0 恒等，默认 UI 0.66/实际约 0.60 保持不变）：高光肩部 0.80 以上压缩（默认 1→0.988）；肤色/美食暖色（r>g>b、中高亮度）过饱和轻收（≤0.14×amount）；暗部去饱和（≤0.16×amount，越暗越收）。核不可用回退纯肩部 CIToneCurve。
+- 中间调微反差：大半径（长边 0.6%，下限 3px）CIUnsharpMask 量 0.08×effectiveStrength（默认约 0.05），预览/成片共用、半径按 extent 比例对齐，非边缘锐化。
+- 颗粒改亮度加权核 lumenGrain：中间调权重峰值、暗部/高光约 1/4，单色只动亮度；旧恒定 alpha overlay 仅作核不可用回退。量 grainAmount×0.22 与旧观感接近。
+- 预览/成片对齐审计：色彩步（LUT/矩阵/曲线/黑位锚定/vibrance/强度混合/守护/微反差）预览成片同源同 adj 快照；预览仍跳过 halation/漏光/暗角/质感/柔化/颗粒（重活与发雾项，刻意）；编辑预览与保存、Live 帧、缩略图均走全量 process。视频 rawPreview 原生层直通、彻底旁路滤镜（不空跑 0 强度），4K120 不受影响。
+- 未动：.cube 色彩本身、默认强度、油润/原生路径。
+
+## 续批三十七（2026-12-28 4K120 点录制闪退根治）
+- 根因（真机崩溃日志）：EXC_CRASH/SIGABRT，film.camera.session 队列 startRecording(withAudio:) 内 commitConfiguration 触发 _validateAudioConfiguration 未捕获 NSException；内存约 306MB 非 Jetsam。旧版录制瞬间分两次提交：先单独挂麦克风输入（120 档 movieOutput 已卸、无音频输出的中间态），再挂 writerAudioOutput；且 Live 残留 audioOutput 可与 writerAudioOutput 双挂。
+- 修法：新增 ensureRecordingAudioInput(reason:)，在 configure/setPipelineMode/setVideoFormat/replaceInput 既有事务内把麦克风输入与音频输出（120=writerAudioOutput，非 120=movieOutput 收音并卸 writer 音频输出）一次挂齐，canAddInput/canAddOutput 全守卫，输出挂不上撤输入保提交合法；未授权不挂。ensureLiveAudioInput 同步互斥（先卸 writerAudioOutput、输出挂不上撤输入）。退视频一并卸 audioOutput/writerAudioOutput。
+- startRecording 永不改会话配置（零 begin/commit）：只核对 audioInput 在会话内 + 音频输出/连接就绪，未就绪降级无声录制 + toast「录制中（音频未就绪，无声）」+ BootLog fallback；movie 无声时关音频连接防残留输入偷录。首次麦克风授权回来走 prepareRecordingAudio 独立事务（FIFO 在 startRecording 前），不在录制入口内配。
+
+## 续批三十八（2026-12-28 抽屉误触 + 相册拖选）
+- 胶片抽屉误触：删取景 simultaneous DragGesture 上滑呼出（height<-60 任意上滑即开，调曝光/握持易蹭）；抽屉唯一入口改六点面板顶栏「风格」按钮（视频模式不显示，与六点钮同规则），openFilmDrawer 本就关面板/顶栏菜单。引导文案同步。
+- 相册拖选不生效根因：LongPress sequenced Drag 挂 ScrollView .gesture 被滚动手势吞；且 albumScroll/albumGrid 两个 coordinateSpace 叠同一 ScrollView 互相覆盖。
+- 修法：albumGrid 坐标系移到 LazyVGrid（内容坐标，格子 frame 与落点同系不随滚动漂），拖选手势 simultaneous 挂网格手工状态机——普通模式长按 0.35s（移动>24pt 判滚动放弃本次触摸）定锚拖选，多选模式移动>12pt 直接滑动连选；拖选中 scrollDisabled 锁滚动、近边缘自动滚动保留；松手 suppressTapUntil 0.35s 防同触摸 tap 把锚点切回；下拉返回手势加 !dragSelecting 守卫。
