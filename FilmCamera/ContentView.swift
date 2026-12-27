@@ -2000,7 +2000,6 @@ struct ContentView: View {
     @State private var countdownTask: Task<Void, Never>?
     @State private var livePressTask: Task<Void, Never>?
     @State private var livePressTriggered = false
-    @State private var liveHapticTrigger = false
     /// 收藏状态源（与风格条共用同一实例，星标一改相机条立即置顶刷新）
     @ObservedObject private var favorites = FavoriteStocksStore.shared
     /// 相机条已滚到的相机 id（与风格条 lastScrolledStockID 同理：
@@ -2769,9 +2768,11 @@ struct ContentView: View {
                     .onTapGesture { closeTopMenu() }
             }
             topMenuCard(menu)
-                // 菜单间直接切换（点另一个顶栏按钮）时卡片交叉
-                // 展开/收起，不再整卡硬换内容
-                .id(menu)
+                // 菜单间直接切换不销毁重建整卡（续批三十二）：
+                // 同一外壳内容交叉淡换+尺寸弹簧，玻璃形变连贯；
+                // menuDrop 只管出现/消失
+                .contentTransition(.opacity)
+                .animation(glassSpring, value: menu)
                 .transition(.menuDrop)
                 .simultaneousGesture(swipeDownToDismiss { closeTopMenu() })
                 .padding(.top, 66)
@@ -3781,6 +3782,7 @@ struct ContentView: View {
                     Text(stop == 0.5 ? ".5" : stop == 1 ? "1×" : "\(Int(stop))")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(i == activeIndex ? Color.sunset : Color.white)
+                        .lineLimit(1)
                         .opacity(zoomDragX != nil && i == activeIndex ? 0.2 : 1)
                         .frame(width: item, height: item)
                 }
@@ -3804,7 +3806,8 @@ struct ContentView: View {
         }
         .frame(width: width, height: item + 8)
         .contentShape(Capsule())
-        .gesture(DragGesture(minimumDistance: 0)
+        // 高优先级+局部坐标：防外层抽屉/滑动手势抢走横拖（续批三十一）
+        .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
             .onChanged { v in
                 guard camera.state == .running else { return }
                 let x = min(max(v.location.x, centers.first ?? 0), centers.last ?? width)
@@ -3814,7 +3817,8 @@ struct ContentView: View {
                         zoomDragX = x
                     }
                 } else {
-                    zoomDragX = x
+                    var tx = Transaction(); tx.disablesAnimations = true
+                    withTransaction(tx) { zoomDragX = x }
                 }
                 let idx = centers.indices.min(by: { abs(centers[$0] - x) < abs(centers[$1] - x) }) ?? 0
                 if idx != zoomDragIndex {
@@ -3823,7 +3827,17 @@ struct ContentView: View {
                     camera.setDisplayZoom(stops[idx])
                 }
             }
-            .onEnded { _ in
+            .onEnded { v in
+                // 松手按最终落点兜底吸附：极快划过/边缘抬起时
+                // onChanged 可能漏最后一档，以落点为准补切倍率
+                if camera.state == .running {
+                    let x = min(max(v.location.x, centers.first ?? 0), centers.last ?? width)
+                    let idx = centers.indices.min(by: { abs(centers[$0] - x) < abs(centers[$1] - x) }) ?? 0
+                    if idx != zoomDragIndex {
+                        Haptics.impact(.light)
+                        camera.setDisplayZoom(stops[idx])
+                    }
+                }
                 withAnimation(.tapSelect) { zoomDragX = nil; zoomDragIndex = nil }
             })
         .disabled(camera.state != .running)
@@ -3948,10 +3962,9 @@ struct ContentView: View {
                 if pressed {
                     guard livePressTask == nil,
                           !camera.isCapturing else { return }
-                    // sensoryFeedback 对照（GPT 审查）：与
-                    // generator 双路触发，任一路生效即有感；
-                    // prepare 预热在 impact 内已做
-                    liveHapticTrigger.toggle()
+                    // 震动单路（续批三十二去重）：真机已确认
+                    // generator 路生效，sensoryFeedback 双路
+                    // 同帧连震发闷，删之；合成完成 doubleLight
                     Haptics.impact(.medium)
                     livePressTriggered = false
                     livePressTask = Task {
@@ -3976,9 +3989,6 @@ struct ContentView: View {
                     livePressTriggered = false
                 }
             })
-            .sensoryFeedback(trigger: liveHapticTrigger) { _, _ in
-                Haptics.enabled ? .impact(weight: .medium) : nil
-            }
             Spacer()
             // 六点按钮：胶片/质感面板。视频模式原始录制不套滤镜，隐藏此钮占位
             if captureMode == .video {
@@ -4085,10 +4095,12 @@ struct ContentView: View {
         let centers = modes.indices.map { pad + item / 2 + CGFloat($0) * step }
         let current = modes.firstIndex(of: captureMode) ?? 1
         let activeIndex = modeDragIndex ?? current
+        let isLocked = camera.isRecording || camera.isLiveSynthesizing
         return ZStack(alignment: .leading) {
             Color.clear.frame(width: width, height: height + pad * 2)
-                .liquidGlass(cornerRadius: 999, interactive: true)
-            Capsule().fill(Color.white.opacity(0.28))
+                .liquidGlass(cornerRadius: 999, interactive: !isLocked)
+            Capsule().fill(Color.white.opacity(modeDragX == nil ? 0.28 : 0.14))
+                .overlay(Capsule().strokeBorder(.white.opacity(0.38), lineWidth: 0.7))
                 .frame(width: item, height: height)
                 .scaleEffect(modeDragX == nil ? 1 : 1.06)
                 .opacity(modeDragX == nil ? 1 : 0.35)
@@ -4099,6 +4111,7 @@ struct ContentView: View {
                         .font(.subheadline.bold())
                         .foregroundStyle(i == activeIndex
                                          ? Color.sunset : Color.white.opacity(0.9))
+                        .lineLimit(1)
                         .opacity(modeDragX != nil && i == activeIndex ? 0.2 : 1)
                         .frame(width: item, height: height)
                 }
@@ -4118,8 +4131,10 @@ struct ContentView: View {
             }
         }
         .frame(width: width, height: height + pad * 2)
+        .opacity(isLocked ? 0.65 : 1)
         .contentShape(Capsule())
-        .gesture(DragGesture(minimumDistance: 0)
+        // 高优先级+局部坐标：防外层手势抢走横拖（续批三十一）
+        .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
             .onChanged { v in
                 let x = min(max(v.location.x, centers.first ?? 0), centers.last ?? width)
                 // 首次按下弹簧展开气泡，拖动中直接跟手不带动画
@@ -4128,7 +4143,8 @@ struct ContentView: View {
                         modeDragX = x
                     }
                 } else {
-                    modeDragX = x
+                    var tx = Transaction(); tx.disablesAnimations = true
+                    withTransaction(tx) { modeDragX = x }
                 }
                 let idx = centers.indices.min(by: { abs(centers[$0] - x) < abs(centers[$1] - x) }) ?? current
                 if idx != modeDragIndex {
@@ -4136,12 +4152,20 @@ struct ContentView: View {
                     Haptics.impact(.light)
                 }
             }
-            .onEnded { _ in
-                let idx = modeDragIndex ?? current
+            .onEnded { v in
+                // 松手按最终落点兜底算档（极快划过/边缘抬起时
+                // modeDragIndex 可能滞后），先收气泡再切模式，
+                // 视觉回弹与管线切换不打架（续批三十一）
+                let x = min(max(v.location.x, centers.first ?? 0), centers.last ?? width)
+                let idx = centers.indices.min(by: { abs(centers[$0] - x) < abs(centers[$1] - x) }) ?? current
                 withAnimation(.tapSelect) { modeDragX = nil; modeDragIndex = nil }
                 // 松手吸附后才切管线（拖动中不反复重配会话）；
                 // 录制/合成拦截与提示走 switchMode 原逻辑
-                if modes[idx] != captureMode { switchMode(modes[idx]) }
+                if modes.indices.contains(idx), modes[idx] != captureMode {
+                    if isLocked {
+                        showToast(camera.isRecording ? "录制中，先停止录制再切换" : "合成中，请稍候再切换")
+                    } else { switchMode(modes[idx]) }
+                }
             })
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("拍摄模式选择器，可拖动或点按")
@@ -4151,7 +4175,7 @@ struct ContentView: View {
     private func switchMode(_ mode: CaptureMode) {
         guard mode != captureMode else { return }
         guard !camera.isRecording, !camera.isLiveSynthesizing else {
-            showToast("录制中，先停止录制再切换")
+            showToast(camera.isRecording ? "录制中，先停止录制再切换" : "合成中，请稍候再切换")
             return
         }
         cancelCountdown()   // 切模式取消未完成的定时，视频不生效
@@ -4164,10 +4188,15 @@ struct ContentView: View {
             showAperture = false
         }
         camera.setLiveFilter(stock: stock, adj: adj, cubeLUT: cubeLUT)
+        // 状态收口：三档互斥一次到位。setLiveMode(true) 内部
+        // setPipelineMode(video:true, live:true)，live 标记即
+        // 清除纯视频状态（纯视频判定恒 isVideoMode && !isLiveMode）；
+        // 不先调 setVideoMode(false) 再开 Live，避免会话连拆连装
+        // 两次重配（闪退面）。录制/合成已在上方守卫拦截。
         switch mode {
-        case .video: camera.setVideoMode(true)
-        case .live: camera.setLiveMode(true)
-        case .photo: camera.setVideoMode(false)
+        case .video: camera.setVideoMode(true)   // 纯视频，清 Live 标记
+        case .live: camera.setLiveMode(true)     // Live 管线，清纯视频状态
+        case .photo: camera.setVideoMode(false)  // 照片，两标记全清
         }
     }
 
@@ -4244,8 +4273,18 @@ struct ContentView: View {
             Spacer(minLength: 64)
             ScrollView(showsIndicators: false) {
             VStack(spacing: 14) {
-                Capsule().fill(Color.appFill.opacity(0.35)).frame(width: 44, height: 5)
-                filmDrawerHeader
+                // 下滑关闭只绑抓手+顶栏区（续批三十二），
+                // 抽屉内滚动看风格不再误触发收起
+                VStack(spacing: 14) {
+                    Capsule().fill(Color.appFill.opacity(0.35)).frame(width: 44, height: 5)
+                    filmDrawerHeader
+                }
+                .contentShape(Rectangle())
+                .simultaneousGesture(swipeDownToDismiss {
+                    if drawerShowsPalette {
+                        withAnimation(glassSpring) { drawerShowsPalette = false }
+                    } else { closeFilmDrawer() }
+                })
                 filmDrawerContent
             }
             .frame(maxWidth: .infinity)
@@ -4255,12 +4294,6 @@ struct ContentView: View {
             .liquidGlassSurface(cornerRadius: 34)
             .glassMorphID("filmDrawer", in: glassNamespace)
             .padding(.horizontal, 10).padding(.bottom, 8)
-            .simultaneousGesture(swipeDownToDismiss {
-                // 下滑返回上一级：调色盘先回风格条，再下滑才关闭
-                if drawerShowsPalette {
-                    withAnimation(glassSpring) { drawerShowsPalette = false }
-                } else { closeFilmDrawer() }
-            })
         }
         .background(Color.black.opacity(0.25).ignoresSafeArea()
             .onTapGesture { closeFilmDrawer() })
@@ -5781,6 +5814,17 @@ struct VersionNotesView: View {
 
     /// 1.0.2：续批十一至二十合并（光圈景深、视频修复、稳定性、液态玻璃）
     private let sections102: [(String, [String])] = [
+        ("续批三十三", [
+            "玻璃更通透：面板黑衬底大降，折射透出取景画面",
+            "拖动气泡色散彩边降噪，旧系统染色玻璃不再实心",
+        ]),
+        ("续批三十二", [
+            "模式胶囊锁定明示、气泡跟手去动画、顶栏菜单形变连贯、抽屉下滑只绑抓手、Live 震动去重",
+        ]),
+        ("续批三十一", [
+            "变焦/模式胶囊拖动跟手：高优先级手势防外层抢拖，松手按落点吸附",
+            "模式气泡先收起再切管线，切 Live 状态一次收口不残留",
+        ]),
         ("续批三十", [
             "工程护栏：LUT 清单构建前自动校验，参考素材不进仓库",
             "巨型文件纯结构拆分：玻璃组件与相机类型各抽独立文件，逻辑不变",

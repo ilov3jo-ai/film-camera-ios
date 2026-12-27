@@ -163,7 +163,7 @@ struct LiquidGlassModifier: ViewModifier {
                 .background(.ultraThinMaterial,
                             in: RoundedRectangle(cornerRadius: cornerRadius,
                                                  style: .continuous))
-                .background((tint ?? Color.clear).opacity(tint == nil ? 0 : 0.72),
+                .background((tint ?? Color.clear).opacity(tint == nil ? 0 : 0.40),
                             in: RoundedRectangle(cornerRadius: cornerRadius,
                                                  style: .continuous))
                 .overlay(
@@ -206,7 +206,8 @@ extension View {
 /// 编辑面板等大面积表面统一走这里——regular 大玻璃铺满整面，
 /// 拍摄/编辑面恒深色 scheme（玻璃在取景/照片上恒深底白字，
 /// 不随浅色外观变白雾看不清；设置/样片/版本页不走此面）。
-/// 玻璃下绝不垫不透明/半透明底色，折射直接透取景画面。
+/// 玻璃下只垫极轻暗层（黑 0.10，续批三十三由 0.38 降）保亮景
+/// 白字可读，折射基本透取景画面，不再吃掉通透感成暗色磨砂卡。
 struct LiquidGlassSurface<Content: View>: View {
     var cornerRadius: CGFloat = 32
     var tint: Color? = nil
@@ -215,7 +216,7 @@ struct LiquidGlassSurface<Content: View>: View {
     var body: some View {
         content
             .environment(\.colorScheme, .dark)
-            .background(Color.black.opacity(0.38),
+            .background(Color.black.opacity(0.10),
                         in: RoundedRectangle(cornerRadius: cornerRadius,
                                              style: .continuous))
             .liquidGlass(cornerRadius: cornerRadius,
@@ -293,15 +294,15 @@ struct LiquidDragBubble: View {
             Circle()
                 .strokeBorder(
                     AngularGradient(
-                        colors: [Color.cyan.opacity(0.55),
-                                 Color(red:1,green:0,blue:1).opacity(0.35),
-                                 Color.yellow.opacity(0.45),
-                                 Color.cyan.opacity(0.55)],
+                        colors: [Color.cyan.opacity(0.28),
+                                 Color(red:1,green:0,blue:1).opacity(0.18),
+                                 Color.yellow.opacity(0.24),
+                                 Color.cyan.opacity(0.28)],
                         center: .center),
                     lineWidth: 1.6)
                 .frame(width: diameter, height: diameter)
             Circle()
-                .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.8)
+                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
                 .frame(width: diameter - 3, height: diameter - 3)
             Text(label)
                 .font(.system(size: fontSize, weight: .bold))
@@ -309,7 +310,7 @@ struct LiquidDragBubble: View {
                 .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
         }
         .frame(width: diameter, height: diameter)
-        .shadow(color: .black.opacity(0.3), radius: 12, y: 5)
+        .shadow(color: .black.opacity(0.2), radius: 12, y: 5)
         .allowsHitTesting(false)
     }
 }
