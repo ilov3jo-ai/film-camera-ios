@@ -2055,7 +2055,7 @@ enum TopMenu: Equatable, Hashable {
 
 /// 拍摄页：按原生相机排布——顶栏小图标、全屏取景（网格/水平仪/变焦胶囊）、
 /// 曝光补偿 / 大快门 / 六点面板、相册缩略图 / 模式胶囊 / 翻转。
-/// 防抖放顶栏最前面（与 Live 解耦，独立开关），像素/格式收进顶栏胶囊弹窗。
+/// Live 防抖在 Live 顶栏；纯视频顶栏只有常亮灯/格式/设置。
 /// 所有面板/胶囊/弹窗统一液态玻璃，呼出走玻璃形变动画。
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
@@ -2111,7 +2111,6 @@ struct ContentView: View {
     @AppStorage("setRaw") private var preferRaw = false
     @AppStorage("setResolution") private var preferResolution = 24
     @AppStorage("setLiveStab") private var preferLiveStab = 0   // Live 防抖默认关
-    @AppStorage("setStab") private var preferStab = 2
     @AppStorage("setHDR") private var preferHDR = true   // HDR 默认开（Fu 定版）
     @AppStorage("hdrDefaultOn101") private var hdrDefaultOn101 = false
     @AppStorage("setMarkStyle") private var preferMarkStyle = 0   // 水印/时间戳默认关闭
@@ -2245,14 +2244,9 @@ struct ContentView: View {
             }
     }
 
-    /// 段 3：防抖/日期戳/水印/水平仪偏好同步
+    /// 段 3：日期戳/水印/水平仪偏好同步（视频无防抖偏好）
     private var outputPrefsSyncView: some View {
         capturePrefsSyncView
-            .onChange(of: preferStab) { _, v in
-                if let level = LiveStabilizationLevel(rawValue: v) {
-                    camera.setStabilization(level)
-                }
-            }
             .onChange(of: adj.markStyle) { _, v in preferMarkStyle = Self.markStyleCode(v) }
             .onChange(of: adj.markPosition) { _, v in preferMarkPosition = Self.markPositionCode(v) }
             .onChange(of: adj.customDateText) { _, v in preferMarkText = v }
@@ -2270,11 +2264,10 @@ struct ContentView: View {
                 preferLiveStab = v.rawValue
             }
             .onChange(of: camera.hdrEnabled) { _, v in preferHDR = v }
-            .onChange(of: camera.stabilization) { _, v in preferStab = v.rawValue }
             .onChange(of: camera.liveStabilizationUnavailable) { _, unavailable in
-                // 照片防抖变不可用时图标隐藏；菜单正开着就一并收起，
-                // 不留一个无入口的悬空菜单（视频模式不触发）
-                if unavailable && captureMode != .video
+                // 防抖变不可用时菜单正开着就一并收起，
+                // 不留一个无入口的悬空菜单（纯视频无防抖菜单）
+                if unavailable && captureMode == .live
                     && topMenu == .stabilization {
                     withAnimation(glassSpring) { topMenu = nil }
                 }
@@ -2566,7 +2559,7 @@ struct ContentView: View {
         }
     }
 
-    /// 保留设置开：恢复上次格式/像素/Live/防抖/HDR/镜像/声音/水印日期；
+    /// 保留设置开：恢复上次格式/像素/Live 防抖/HDR/镜像/声音/水印日期；
     /// 关：每次启动回到默认（原生「保留设置」行为）
     private func applyPersistedSettings() {
         // 1.0.3：水印/时间戳改默认关闭，老用户存的日期戳一次性清掉，
@@ -2577,7 +2570,7 @@ struct ContentView: View {
         }
         if !retainSettings {
             preferRaw = false; preferResolution = 24; preferLiveStab = 0
-            preferStab = 2; preferHDR = true; preferMarkStyle = 0
+            preferHDR = true; preferMarkStyle = 0
             preferMarkPosition = 0; preferMarkText = ""
             showGrid = true; showLevel = true
             showHistogram = false; showZebra = false
@@ -2585,7 +2578,6 @@ struct ContentView: View {
         camera.rawEnabled = preferRaw
         camera.resolution = PhotoResolution(rawValue: preferResolution) ?? .mp24
         camera.liveStabilization = LiveStabilizationLevel(rawValue: preferLiveStab) ?? .off
-        camera.stabilization = LiveStabilizationLevel(rawValue: preferStab) ?? .level2
         camera.hdrEnabled = preferHDR
         camera.mirrorFront = mirrorFront
         camera.shutterSound = shutterSound
@@ -2952,22 +2944,15 @@ struct ContentView: View {
         HStack(spacing: 6) { content() }
     }
 
+    /// 防抖菜单只属于 Live 相机；纯视频模式无防抖入口。
     private var stabilizationMenuCard: some View {
         menuCard(.stabilization, title: "防抖",
-                 note: captureMode == .live
-                    ? "Live 防抖默认关闭，手动开启；片段与静图同滤镜"
-                    : "视频防抖，4K 60 最高二级，4K 120 关闭") {
+                 note: "Live 防抖默认关闭，手动开启；片段与静图同滤镜") {
             menuSegments {
                 ForEach(LiveStabilizationLevel.allCases) { level in
                     segmentButton(level.label,
-                                  selected: (captureMode == .live
-                                             ? camera.liveStabilization
-                                             : camera.stabilization) == level) {
-                        if captureMode == .live {
-                            camera.setLiveStabilization(level)
-                        } else {
-                            camera.setStabilization(level)
-                        }
+                                  selected: camera.liveStabilization == level) {
+                        camera.setLiveStabilization(level)
                         closeTopMenu()
                     }
                 }
@@ -3064,7 +3049,7 @@ struct ContentView: View {
                  title: captureMode == .live ? "Live 格式" : "视频格式",
                  note: captureMode == .live
                     ? "滤镜烘入片段；点按照片，长按 Live；防抖在顶栏手动开"
-                    : "原始相机录制，不套滤镜；4K 60 防抖最高二级，4K 120 防抖关闭") {
+                    : "原生相机录制，不套滤镜、不要防抖") {
             VStack(alignment: .leading, spacing: 10) {
                 menuSegments {
                     ForEach([VideoFormatOption.hd30, .hd60]) { option in
@@ -3086,26 +3071,6 @@ struct ContentView: View {
                         .opacity(captureMode == .live && option == .uhd120 ? 0.35 : 1)
                     }
                 }
-                // 视频防抖收进视频格式菜单；Live 防抖在顶栏
-                // 设置与帧率之间单独按钮，此处不重复
-                if captureMode == .video {
-                Text("防抖").font(.caption.bold())
-                    .foregroundStyle(Color.appPrimaryText.opacity(0.65))
-                menuSegments {
-                    ForEach(LiveStabilizationLevel.allCases) { level in
-                        let greyed = captureMode == .video
-                            && camera.videoFormat == .uhd120
-                        segmentButton(level.label,
-                                      selected: greyed
-                                        ? level == .off
-                                        : camera.stabilization == level) {
-                            camera.setStabilization(level)
-                        }
-                        .disabled(greyed)
-                        .opacity(greyed ? 0.35 : 1)
-                    }
-                }
-                }
             }
         }
     }
@@ -3116,7 +3081,7 @@ struct ContentView: View {
             .fill(topMenu == menu ? Color.appFill.opacity(0.16) : Color.clear)
     }
 
-    // MARK: 顶栏（原生小图标一排：闪光 / HDR / Live / 防抖 / 画幅 / 格式像素）
+    // MARK: 顶栏（照片闪光/HDR/画幅/格式；Live 帧率/防抖；视频常亮/格式）
 
     private var topBar: some View {
         HStack(spacing: 0) {
@@ -3175,8 +3140,8 @@ struct ContentView: View {
         .animation(.tapSelect, value: captureMode)
     }
 
-    /// 防抖按钮：点开二级菜单选 关闭/一级/二级/三级。
-    /// 照片模式 Live 开才生效（Live 关显示关闭，菜单内说明）；视频恒生效。
+    /// Live 防抖按钮：点开二级菜单选 关闭/一级/二级/三级。
+    /// 只在 Live 顶栏出现；纯视频模式无此按钮。
     private var stabilizationTopButton: some View {
         // 图标显示实际生效档（封顶/降级后如实显示，不拿偏好档冒充）
         let level = camera.actualStabilization
@@ -5706,6 +5671,7 @@ struct VersionNotesView: View {
     /// 1.0.1：本批 18 项（+ 光圈按钮图标居中）
     private let sections101: [(String, [String])] = [
         ("续批八", [
+            "视频纯原生：格式菜单保留，只删防抖与滤镜，预览层直连会话、系统默认编码",
             "视频录制去拦截：编码读回只记录不拦录制，全档位全镜头可录，4K 不闪退",
             "Live 合成降内存防偶发闪退，震动主线程触发：开始一下结束两下",
             "曝光面板缩小，竖竖横布局不变",

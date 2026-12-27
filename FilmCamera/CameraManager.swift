@@ -16,18 +16,12 @@ enum PhotoResolution: Int, CaseIterable, Identifiable {
     var targetPixels: Double { Double(rawValue) * 1_000_000 }
 }
 
-/// 防抖等级：关闭 / 一级 / 二级 / 三级，默认二级。
-/// 照片 Live 映射：off / cinematic / cinematicExtended /
-/// cinematicExtendedEnhanced（Live 片段短，强防抖才看得出）。
-/// 视频映射整体减弱一档（Fu 2026-12-27：视频三级区别不明显、
-/// 整体太强）：off / standard / cinematic / cinematicExtended，
-/// 相邻档物理差距拉开；不支持的镜头/格式系统自动降级并 toast。
-/// 连接分工（防抖优先策略）：照片模式 Live 开时只有照片 Live
-/// 连接上所选等级，预览/movie 连接防抖关，管线资源全让给 Live；
-/// 视频模式预览/movie 连接上减弱映射，照片连接关。绝不靠封顶/
-/// 关闭照片防抖来保 Live——宁可降像素档搜真支持强防抖的 format，
-/// 搜不到就发布 liveStabilizationUnavailable 让 UI 隐藏照片防抖
-/// 控制（视频防抖不受影响）。
+/// Live 防抖等级：关闭 / 一级 / 二级 / 三级，默认关闭。
+/// 仅 Live 相机使用；纯视频模式走原生管线、不设防抖
+/// （Fu 定版：视频不要防抖，连接恒 off）。
+/// Live 连接映射整体减弱一档：off / standard / cinematic /
+/// cinematicExtended，相邻档物理差距拉开；不支持的镜头/格式
+/// 系统自动降级并 toast。
 enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
     case off = 0, level1 = 1, level2 = 2, level3 = 3
     var id: Int { rawValue }
@@ -50,7 +44,7 @@ enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
             return .cinematicExtended
         }
     }
-    /// 视频连接映射（整体减弱一档，三级差距拉开）
+    /// Live 连接映射（整体减弱一档，三级差距拉开）
     var videoMode: AVCaptureVideoStabilizationMode {
         switch self {
         case .off: return .off
@@ -83,7 +77,7 @@ enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
         default: return 0
         }
     }
-    /// 视频实际档位反查（与 videoMode 对应）
+    /// Live 实际档位反查（与 videoMode 对应）
     init(videoMode mode: AVCaptureVideoStabilizationMode) {
         if #available(iOS 18.0, *), mode == .cinematicExtendedEnhanced {
             self = .level3
@@ -292,22 +286,19 @@ final class CameraManager: NSObject, ObservableObject {
     /// 曝光补偿可用范围（设备 min/max 与 UI ±2 取交集，
     /// 换镜头/format 后刷新发布，滑杆据此钳制不越界）
     @Published var exposureBiasLimits: ClosedRange<Float> = -2...2
-    /// 防抖等级（默认二级），切换不中断预览；照片模式只作用于
-    /// 照片 Live 连接，视频模式作用于预览/movie 连接
-    @Published var stabilization: LiveStabilizationLevel = .level2
-    /// Live 档防抖独立档位：默认关闭、用户手动开启
-    /// （Fu 定版），与视频防抖互不影响；持久化由 UI 层
+    /// Live 档防抖档位：默认关闭、用户手动开启（Fu 定版）；
+    /// 纯视频模式无防抖状态/逻辑。持久化由 UI 层
     /// AppStorage 首次默认 0 实现
     @Published var liveStabilization: LiveStabilizationLevel = .off
-    /// 实际生效防抖：恒由成片连接的 activeVideoStabilizationMode
-    /// 反查发布（照片模式看 photoLive、视频模式看 movie），
-    /// 不拿偏好/preferred 档冒充实际档，顶栏图标显示这个。
+    /// Live 实际生效防抖：由 Live 连接 activeVideoStabilizationMode
+    /// 反查发布，不拿偏好/preferred 档冒充实际档，顶栏图标显示这个。
+    /// 纯视频/照片模式恒 off。
     @Published var actualStabilization: LiveStabilizationLevel = .off
     /// 照片 Live 强防抖不可用：Live 开且防抖非关时，已穷尽
     /// （有界）搜索支持 cinematicExtended/Enhanced 且支持 Live
     /// 的 format（降像素档/降质量优先都试过），仍无一能让
     /// photoLive 连接 active 防抖非 off。UI 据此隐藏照片模式
-    /// 防抖控制/图标；视频模式防抖与此无关，照常显示。
+    /// 防抖控制/图标；纯视频模式无防抖控制。
     /// Live 关或防抖选关闭时为 false（控制需保留供用户开启）。
     @Published var liveStabilizationUnavailable = false
     /// 预览帧宽高比（竖屏 <1）：点按对焦把取景框坐标换算到
@@ -400,7 +391,6 @@ final class CameraManager: NSObject, ObservableObject {
     /// 会话队列副本：避免帧/会话线程跨线程读 @Published（数据竞态）
     private var queueResolution: PhotoResolution = .mp24
     private var queueRawEnabled = false
-    private var queueStabilization: LiveStabilizationLevel = .level2
     private var queueMirrorFront = true
     private var queueLiveEnabled = false
     private var queueLiveStabilization: LiveStabilizationLevel = .off
@@ -735,7 +725,7 @@ final class CameraManager: NSObject, ObservableObject {
 
     /// 主线程把设置同步到会话队列副本（调用方在主线程）
     private func syncQueueCopies() {
-        let res = resolution, raw = rawEnabled, stab = stabilization
+        let res = resolution, raw = rawEnabled
         let mirror = mirrorFront, live = false
         let liveStab = liveStabilization
         let original = originalMode, sharpen = sharpeningEnabled
@@ -743,7 +733,6 @@ final class CameraManager: NSObject, ObservableObject {
         sessionQueue.async {
             self.queueResolution = res
             self.queueRawEnabled = raw
-            self.queueStabilization = stab
             self.queueMirrorFront = mirror
             self.queueLiveEnabled = live
             self.queueLiveStabilization = liveStab
@@ -753,31 +742,18 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 应应用的防抖等级（会话队列读，Fu 定版联动）：
-    /// - 照片模式：Live 开且非 RAW 防抖才生效，否则关闭；
-    /// - 视频模式：防抖恒生效（与 Live 无关），4K60 封顶二级
-    ///   （视频映射减弱后二级=cinematic，与旧封顶物理档一致）。
+    /// 应应用的防抖等级（会话队列读，Fu 定版）：
+    /// 只有 Live 相机可开防抖（默认关、手动开，4K60 封顶二级）；
+    /// 纯视频模式原生管线不要防抖，照片模式也不开，恒 off。
     /// 这是偏好侧等级；实际生效看 actualStabilization
     /// （由连接 active 模式反查，不拿此值冒充）。
     private var effectiveStabilization: LiveStabilizationLevel {
-        // 照片模式防抖不开（Fu 定版：图标隐藏，防抖只在
-        // Live/视频界面）；Live 模式恒生效；视频 4K120
-        // 防抖默认关闭，4K60 封顶二级，切回自动恢复偏好档
-        guard queueVideoMode else { return .off }
-        if queueLiveMode {
-            // Live 防抖默认关、手动开（独立档位）
-            if queueVideoFormat == .uhd60,
-               queueLiveStabilization.rawValue > LiveStabilizationLevel.level2.rawValue {
-                return .level2
-            }
-            return queueLiveStabilization
-        }
-        if queueVideoFormat == .uhd120 { return .off }
+        guard queueLiveMode else { return .off }
         if queueVideoFormat == .uhd60,
-           queueStabilization.rawValue > LiveStabilizationLevel.level2.rawValue {
+           queueLiveStabilization.rawValue > LiveStabilizationLevel.level2.rawValue {
             return .level2
         }
-        return queueStabilization
+        return queueLiveStabilization
     }
 
     /// Live 开关统一入口：不只翻开关。开启时在最终配置下重新探针，
@@ -890,9 +866,8 @@ final class CameraManager: NSObject, ObservableObject {
                 }
             }
         }
-        // 防抖：照片模式只上 photoLive 连接、预览关（视频模式
-        // 预览/movie 上减弱映射，4K60 封顶二级）；最终档位由
-        // 随后 reconcile 在开 Live 前定版并验证 active
+        // 防抖只属于 Live 相机；纯视频/照片恒关所有连接，
+        // 不让旧 Live 档位残留到原生视频管线。
         if queueVideoMode {
             photoOutput.connection(with: .video)?.isEnabled = false
         }
@@ -1381,7 +1356,7 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     /// 发布照片 Live 强防抖不可用标志（主线程；UI 据此隐藏
-    /// 照片防抖控制，视频防抖不看此标志）
+    /// 照片防抖控制；纯视频无防抖，不看此标志）
     private func publishLiveStabilizationUnavailable(_ unavailable: Bool) {
         DispatchQueue.main.async {
             self.liveStabilizationUnavailable = unavailable
@@ -1466,10 +1441,7 @@ final class CameraManager: NSObject, ObservableObject {
             // 防抖优先：实际档低于偏好可能是为保 Live 强防抖
             // 降的像素，如实明示；active 防抖档位一并报
             let stabActive = self.photoLiveActiveStabilizationMode
-            let stabUnavailable = self.queueLiveEnabled
-                && !self.queueRawEnabled
-                && self.queueStabilization != .off
-                && !(liveOK && stabActive != .off)
+            let stabUnavailable = false
             DispatchQueue.main.async {
                 self.isSwitchingResolution = false
                 self.resolution = target
@@ -1516,35 +1488,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 切换防抖等级：照片模式 Live 开时走 reconcile 防抖优先
-    /// 搜索（换 format/降像素保强防抖，preferred 在开 Live 前
-    /// 设定），搜完再按 active 实际档 toast；其余情况只改
-    /// 连接 preferred。相机未就绪时也必须写会话队列副本
-    /// （旧逻辑未就绪直接 return 不写副本，configure 用旧档位
-    /// =切换无效）。
-    func setStabilization(_ level: LiveStabilizationLevel) {
-        // 同档点选也重新应用：实际档可能被换镜头/格式冲掉，
-        // 图标要如实刷新，不能因偏好没变就跳过
-        stabilization = level
-        BootLog.write("setStabilization \(level.label)")
-        if state != .running {
-            onStabilizationMessage?("防抖\(level.label)（相机就绪后生效）")
-        }
-        sessionQueue.async {
-            self.queueStabilization = level
-            guard self.isConfigured else { return }
-            if !self.queueVideoMode {
-                // 照片模式防抖不开：只记偏好档，连接恒关，
-                // 不再 reconcile 搜索（切 Live/视频时恢复）
-                self.applyStabilization(.off, notify: false)
-            } else {
-                self.applyStabilization(self.effectiveStabilization,
-                                        notify: true, confirm: true)
-            }
-        }
-    }
-
-    /// Live 档防抖开关（默认关、手动开，独立于视频防抖）
+    /// Live 档防抖开关（默认关、手动开；纯视频无此逻辑）
     func setLiveStabilization(_ level: LiveStabilizationLevel) {
         liveStabilization = level
         BootLog.write("setLiveStabilization \(level.label)")
@@ -1556,48 +1500,28 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 由成片连接 active 防抖模式反查实际档并发布给顶栏图标：
-    /// 照片模式只看 photoLive 连接，视频模式看 movie 连接
-    /// （未挂会话时退看预览）；连接不存在/不支持恒关闭。
-    /// 恒认 active，绝不拿偏好/preferred 冒充。会话队列调用，
-    /// 返回实际档供 toast 核对。
+    /// 由 Live 连接 active 防抖模式反查实际档并发布给顶栏图标。
+    /// 纯视频/照片模式恒 off；恒认 active，绝不拿偏好/preferred
+    /// 冒充。会话队列调用，返回实际档供 toast 核对。
     @discardableResult
     private func publishActualStabilization() -> LiveStabilizationLevel {
         let actual: LiveStabilizationLevel
-        if queueLiveMode {
-            if let conn = videoOutput.connection(with: .video),
-               conn.isVideoStabilizationSupported {
-                actual = LiveStabilizationLevel(
-                    videoMode: conn.activeVideoStabilizationMode)
-            } else {
-                actual = .off
-            }
-        } else if queueVideoMode {
-            if let conn = movieOutput.connection(with: .video),
-               conn.isVideoStabilizationSupported {
-                actual = LiveStabilizationLevel(
-                    videoMode: conn.activeVideoStabilizationMode)
-            } else if let conn = videoOutput.connection(with: .video),
-                      conn.isVideoStabilizationSupported {
-                actual = LiveStabilizationLevel(
-                    videoMode: conn.activeVideoStabilizationMode)
-            } else {
-                actual = .off
-            }
+        if queueLiveMode,
+           let conn = videoOutput.connection(with: .video),
+           conn.isVideoStabilizationSupported {
+            actual = LiveStabilizationLevel(
+                videoMode: conn.activeVideoStabilizationMode)
         } else {
-            actual = .off   // 照片模式防抖不开
+            actual = .off
         }
         DispatchQueue.main.async { self.actualStabilization = actual }
         return actual
     }
 
     /// 把防抖应用到三条连接（会话队列调用）：
-    /// - 照片模式：只有 photoLive 连接上所选等级强映射，
-    ///   预览/movie 连接防抖关，管线资源全让给 Live
-    ///   （预览上强防抖与 Live 同抢管线，是 Live 防抖恒
-    ///   不生效的根源之一）；level 为 off 时三条全关。
-    /// - 视频模式：预览/movie 连接上减弱映射，photoLive 关，
-    ///   视频防抖照常（与 liveStabilizationUnavailable 无关）。
+    /// 只有 Live 相机给预览连接上所选等级；纯视频模式原生
+    /// 管线不要防抖、照片模式也不开，三条连接恒 off，
+    /// 清掉切模式前可能残留的 preferred 档位。
     /// preferred 只在档位不同时才赋值，不打断已生效管线/
     /// Live 预录；调用方须保证开 Live 前先调本函数设定
     /// preferred（probe/reassert 已处理顺序）。
@@ -1626,12 +1550,9 @@ final class CameraManager: NSObject, ObservableObject {
             return
         }
         for item in existing where item.conn.isVideoStabilizationSupported {
-            let target: AVCaptureVideoStabilizationMode
-            if queueVideoMode {
-                target = item.name == "photoLive" ? .off : level.videoMode
-            } else {
-                target = item.name == "photoLive" ? level.mode : .off
-            }
+            let target: AVCaptureVideoStabilizationMode =
+                queueLiveMode && item.name != "photoLive"
+                ? level.videoMode : .off
             if item.conn.preferredVideoStabilizationMode != target {
                 item.conn.preferredVideoStabilizationMode = target
             }
@@ -1639,19 +1560,18 @@ final class CameraManager: NSObject, ObservableObject {
         if !quiet {
             publishActualStabilization()
             for item in existing {
-                BootLog.write("stabilization conn=\(item.name) supported=\(item.conn.isVideoStabilizationSupported) preferred=\(item.conn.preferredVideoStabilizationMode.rawValue) active=\(item.conn.activeVideoStabilizationMode.rawValue) selected=\(queueStabilization.label) applied=\(level.label) videoMode=\(queueVideoMode) liveEnabled=\(queueLiveEnabled)")
+                BootLog.write("stabilization conn=\(item.name) supported=\(item.conn.isVideoStabilizationSupported) preferred=\(item.conn.preferredVideoStabilizationMode.rawValue) active=\(item.conn.activeVideoStabilizationMode.rawValue) selected=\(queueLiveStabilization.label) applied=\(level.label) videoMode=\(queueVideoMode) liveEnabled=\(queueLiveEnabled)")
             }
         }
         guard !quiet else { return }
         // 等系统把 active 档位定下来再复核发布，避免图标停在
         // 切换前的旧 active；期间切档/换模式/Live 开关变化
         // 则以最新一次应用的复核为准，不发布旧结果
-        let selectedSnapshot = queueLiveMode ? queueLiveStabilization : queueStabilization
+        let selectedSnapshot = queueLiveStabilization
         let videoModeSnapshot = queueVideoMode
         let liveSnapshot = queueLiveEnabled
         sessionQueue.asyncAfter(deadline: .now() + 0.5) {
-            guard (self.queueLiveMode ? self.queueLiveStabilization
-                   : self.queueStabilization) == selectedSnapshot,
+            guard self.queueLiveStabilization == selectedSnapshot,
                   self.queueVideoMode == videoModeSnapshot,
                   self.queueLiveEnabled == liveSnapshot else { return }
             let actual = self.publishActualStabilization()
@@ -1661,22 +1581,19 @@ final class CameraManager: NSObject, ObservableObject {
             BootLog.write("stabilization settled previewActive=\(self.videoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) photoLiveActive=\(self.photoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) movieActive=\(self.movieOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) actual=\(actual.label) selected=\(selectedSnapshot.label) videoMode=\(videoModeSnapshot)")
             guard notify else { return }
             let selected = selectedSnapshot
-            let capped4K60 = self.queueVideoMode
+            let capped4K60 = self.queueLiveMode
                 && self.queueVideoFormat == .uhd60
                 && selected.rawValue > LiveStabilizationLevel.level2.rawValue
             DispatchQueue.main.async {
-                if actual.rawValue < selected.rawValue {
+                if self.queueLiveMode, actual.rawValue < selected.rawValue {
                     BootLog.write("stabilization degraded selected=\(selected.label) actual=\(actual.label) capped4K60=\(capped4K60)")
                     self.onStabilizationMessage?(
-                        self.queueVideoMode && !self.queueLiveMode
-                            && self.queueVideoFormat == .uhd120
-                        ? "4K 120 防抖关闭，切回 30/60 恢复"
-                        : capped4K60
+                        capped4K60
                         ? "4K60 防抖最高二级，已按\(actual.label)生效"
                         : actual == .off
                             ? "当前镜头/格式防抖未生效（实际关闭）"
                             : "当前镜头/格式防抖最高\(actual.label)，已按\(actual.label)生效")
-                } else if confirm {
+                } else if confirm, self.queueLiveMode {
                     self.onStabilizationMessage?(
                         level == .off ? "防抖已关闭" : "防抖\(actual.label)")
                 }
@@ -1767,15 +1684,14 @@ final class CameraManager: NSObject, ObservableObject {
         lastExposureApplied = .nan
         applyExposureBiasToDevice(force: true)
         applyManualExposure()
-        // 新镜头重新应用防抖等级；照片模式先关 Live 再设
-        // preferred（顺序硬约束），随后 reconcile 搜索定版
-        // 并 toast，此处不抢报搜索前的旧 active 档；视频模式
-        // 直接按 settled active 提示实际档位
+        // 新镜头重新应用防抖：只有 Live 相机可开；纯视频/
+        // 照片恒关。照片模式先关 Live 再设 preferred（顺序
+        // 硬约束），随后 reconcile 搜索定版。
         if !queueVideoMode {
             photoOutput.isLivePhotoCaptureEnabled = false
         }
         applyStabilization(effectiveStabilization,
-                           notify: queueVideoMode)
+                           notify: queueLiveMode)
         session.commitConfiguration()
         // 拍照模式：新镜头最终配置下复核 Live
         if !queueVideoMode {
@@ -2657,7 +2573,7 @@ extension CameraManager {
             // 来源之一）；回照片档恢复。
             self.photoOutput.connection(with: .video)?.isEnabled = !video
             self.applyStabilization(self.effectiveStabilization,
-                                    notify: video)
+                                    notify: live)
             self.session.commitConfiguration()
             if video {
                 self.publishPhotoFeatureState()
@@ -2701,8 +2617,9 @@ extension CameraManager {
             self.session.beginConfiguration()
             let result = self.applyVideoFormat(option, hdrAllowed: !self.queueLiveMode)
             self.applyConnectionSettings()
-            // 切 4K60 封顶/不支持时 toast 实际档位
-            self.applyStabilization(self.effectiveStabilization, notify: true)
+            // Live 切 4K60 封顶时 toast 实际档位；纯视频恒关不提示
+            self.applyStabilization(self.effectiveStabilization,
+                                    notify: self.queueLiveMode)
             self.session.commitConfiguration()
             DispatchQueue.main.async {
                 let hdrText = self.queueLiveMode ? " · 滤镜烘入" : result.hdr ? " · HDR" : " · SDR（当前镜头不支持 HDR）"
@@ -2765,7 +2682,7 @@ extension CameraManager {
     /// 纯 Apple Log format（Log 直出灰片不当 HDR，supported
     /// ColorSpaces 不含目标空间即不合格），校验尺寸不小于
     /// 目标且帧率区间真包含目标 fps。精确尺寸优先，其次
-    /// 不小于目标的最小者；同尺寸优先强防抖、最高帧率贴近
+    /// 不小于目标的最小者；Live 同尺寸优先强防抖、最高帧率贴近
     /// 目标者（不为 30 帧选 120 format 白耗管线）。
     /// HDR：activeColorSpace=.HLG_BT2020 + isVideoHDREnabled，
     /// movie 输出 HEVC Main10（Dolby Vision 兼容 profile），
@@ -2840,7 +2757,9 @@ extension CameraManager {
                         colorPenalty = 100
                     }
                 }
-                let stabCapable = format
+                // 纯视频不要防抖：不因防抖能力偏选 format；
+                // 只有 Live 相机保留强防抖 tiebreak。
+                let stabCapable = self.queueLiveMode && format
                     .isVideoStabilizationModeSupported(
                         .cinematicExtended)
                 let score = sizePenalty + fpsPenalty + colorPenalty
@@ -3182,8 +3101,8 @@ extension CameraManager {
             // 录制方向=按下录制时设备方向（横拍录横视频），镜像与预览一致
             if let recordAngle { self.queueCaptureRotationAngle = recordAngle }
             self.applyConnectionSettings()
-            // 编码系统默认（原生管线），不手动下发不拦截。
-            self.applyStabilization(self.effectiveStabilization, notify: false)
+            // 编码系统默认（原生管线），不手动下发不拦截；
+            // 防抖已在进入视频/切档/换镜头时恒关，录制不碰。
             if !self.session.isRunning {
                 self.session.startRunning()
             }
