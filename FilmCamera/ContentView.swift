@@ -1942,7 +1942,7 @@ struct ContentView: View {
     /// 供预览/成片管线定位焦点用
     @State private var focusImagePoint: CGPoint?
     @State private var appeared = false
-    /// 胶片风格抽屉（取景上滑呼出，默认隐藏）
+    /// 胶片风格抽屉（六点面板「风格」按钮呼出，默认隐藏）
     @State private var showFilmDrawer = false
     /// 六点面板：胶片/质感（默认打开先看到胶片选项）
     @State private var showControlPanel = false
@@ -2535,7 +2535,7 @@ struct ContentView: View {
     /// 新手引导：首次打开出现，可跳过，只出现一次（设置页可重看）
     private var guideOverlay: some View {
         let pages: [(String, String, String)] = [
-            ("camera.aperture", "光圈与风格", "点快门左侧光圈钮调 ƒ 值景深虚化（双击关闭）；取景上滑选模拟相机，横滑缩略图换风格"),
+            ("camera.aperture", "光圈与风格", "点快门左侧光圈钮调 ƒ 值景深虚化（双击关闭）；点右下六点、再点「风格」选模拟相机，横滑缩略图换风格"),
             ("circle.grid.3x3.fill", "六点选相机和质感", "点右下六点选原生/油润/胶片预设与模拟相机/质感，上拉展开三级详情"),
             ("doc.on.doc", "RAW 双存", "顶栏 HEIF 胶囊切普通/RAW 与 12/24/48MP；RAW 存模拟成片 + 原片两张"),
             ("gearshape", "设置", "顶栏齿轮里有网格、水平仪、直方图、斑马纹、镜像前置等，都会记住"),
@@ -3602,13 +3602,9 @@ struct ContentView: View {
                 camera.setDisplayZoom((pinchBaseZoom ?? 1) * value)
             }
             .onEnded { _ in pinchBaseZoom = nil })
-        .simultaneousGesture(DragGesture(minimumDistance: 40)
-            .onEnded { value in
-                if value.translation.height < -60 && !showFilmDrawer && captureMode != .video {
-                    openFilmDrawer()
-                    Haptics.impact(.light)
-                }
-            })
+        // 胶片抽屉不再由取景上滑呼出（续批三十八）：上滑
+        // 极易误触（调曝光/捏合/握持滑动都会蹭到），只认
+        // 六点面板顶栏「风格」按钮明确点按打开
         // 按住看原图：长按 0.3s 后预览直通原图，松手恢复；
         // simultaneous 不抢点按对焦（tap 仍走 onTapGesture）
         .simultaneousGesture(
@@ -4703,6 +4699,28 @@ struct ContentView: View {
                 .animation(.tapSelect, value: currentLookName)
 
             Spacer(minLength: 0)
+
+            // 风格抽屉唯一入口（续批三十八）：取景上滑已删
+            // （误触），只认这里明确点按；视频纯原生不套
+            // 滤镜不显示，与六点钮同规则
+            if captureMode != .video {
+                Button {
+                    Haptics.impact(.light)
+                    openFilmDrawer()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "film")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("风格").font(.subheadline.bold())
+                            .lineLimit(1).minimumScaleFactor(0.8)
+                    }
+                    .foregroundStyle(Color.appPrimaryText)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .liquidGlass(cornerRadius: 999, interactive: true)
+                    .contentShape(Capsule())
+                }
+                .accessibilityLabel("打开风格抽屉选模拟相机")
+            }
 
             // 样片：三预设对应全（原生/油润/胶片当前相机当前风格，
             // 胶片全部风格可达），打开即对应当前预设
@@ -5971,11 +5989,11 @@ struct VersionNotesView: View {
             "拍完还能在编辑里重调光圈；静物、宠物也能虚化",
         ]),
         ("油润直出", [
-            "点「油润」自动 48MP、无滤镜、无锐化，曝光微降保高光，保留自然油润质感",
-            "原生与油润分得更清：原生带锐化、油润更柔，照片信息里也写得明明白白",
+            "点「油润」自动 48MP、无滤镜、无锐化；质感更干净通透，细节立得住，高光不过曝、不油腻",
+            "原生与油润分得更清：原生带锐化、油润干净自然，照片信息里也写得明明白白",
         ]),
         ("视频与 Live", [
-            "4K120 实时录制不再慢动作，HDR 杜比视界，打开视频更稳",
+            "4K120 实时录制不再慢动作、点录制不再闪退，HDR 杜比视界，打开视频更稳",
             "Live 按下轻震、结束双震，静图信息与格式对齐原生相册",
         ]),
         ("液态玻璃与操作", [
@@ -5985,9 +6003,10 @@ struct VersionNotesView: View {
         ]),
         ("色彩与稳定", [
             "几款相机性格再拉开，暗部更透、不过艳",
+            "高光更耐看、肤色和美食不发腻，渐变不易断层，颗粒更细腻",
         ]),
         ("相册与面板", [
-            "相册与面板更顺手：风格缩略图打开就有，不用等",
+            "相册长按滑动拖选、多选时直接滑动连选；取景上滑不再误开风格抽屉，点六点里的「风格」打开",
             "切模式、相册、编辑更顺手，少闪退少卡顿",
         ]),
     ]

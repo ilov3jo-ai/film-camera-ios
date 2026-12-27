@@ -667,8 +667,11 @@ final class CameraManager: NSObject, ObservableObject {
     /// 收敛录制输出集合（调用方已 beginConfiguration）：
     /// 纯视频 120 只挂 writerVideoOutput（不与 movieOutput
     /// 双挂抢 4K120 带宽），其余纯视频只挂 movieOutput，
-    /// Live/照片两者都卸。writerAudioOutput 在按下录制、
-    /// 麦克风输入就绪后才挂（无输入时 canAdd 必假）。
+    /// Live/照片两者都卸。writerAudioOutput 与麦克风输入
+    /// 在进视频/切档事务里由 ensureRecordingAudioInput
+    /// 一并挂（续批三十七：录制瞬间分两次 commit、中间态
+    /// 音频输入无音频输出，_validateAudioConfiguration
+    /// 抛 NSException 闪退，崩溃日志坐实）。
     private func reconcileRecordOutputs(video: Bool, live: Bool,
                                         format: VideoFormatOption) {
         let wantWriter = video && !live && format == .uhd120
@@ -815,6 +818,9 @@ final class CameraManager: NSObject, ObservableObject {
             let result = applyVideoFormat(queueVideoFormat,
                                           hdrAllowed: !queueLiveMode)
             configureWriter120Output()
+            if !queueLiveMode {
+                ensureRecordingAudioInput(reason: "configure")
+            }
             applyConnectionSettings()
             if !result.supported || !result.hdr {
                 DispatchQueue.main.async {
@@ -1482,6 +1488,11 @@ final class CameraManager: NSObject, ObservableObject {
                                    format: queueVideoFormat)
             let result = applyVideoFormat(queueVideoFormat, hdrAllowed: !queueLiveMode)
             configureWriter120Output()
+            if queueLiveMode {
+                ensureLiveAudioInput()
+            } else {
+                ensureRecordingAudioInput(reason: "replaceInput")
+            }
             applyConnectionSettings()
             if !queueLiveMode, !result.supported || !result.hdr {
                 DispatchQueue.main.async {
@@ -2584,7 +2595,12 @@ extension CameraManager {
                 let result = self.applyVideoFormat(format, hdrAllowed: !live)
                 self.configureWriter120Output()
                 self.applyConnectionSettings()
-                if live { self.ensureLiveAudioInput() }
+                if live {
+                    self.ensureLiveAudioInput()
+                } else {
+                    self.ensureRecordingAudioInput(
+                        reason: "setPipelineMode")
+                }
                 DispatchQueue.main.async {
                     self.onVideoMessage?(live
                         ? self.liveStabilization == .off ? "Live 相机 · 点按照片长按 Live" : "Live 相机 · 防抖开 · 点按照片长按 Live"
@@ -2606,6 +2622,13 @@ extension CameraManager {
                 if let audioInput = self.audioInput {
                     self.session.removeInput(audioInput)
                     self.audioInput = nil
+                }
+                if self.session.outputs.contains(self.audioOutput) {
+                    self.session.removeOutput(self.audioOutput)
+                }
+                if self.session.outputs.contains(
+                    self.writerAudioOutput) {
+                    self.session.removeOutput(self.writerAudioOutput)
                 }
                 if let device = self.device {
                     // 退视频必重申像素档（视频 format 已冲掉
@@ -2656,19 +2679,123 @@ extension CameraManager {
         }
     }
 
-    /// Live 环形缓冲声音：已授权才挂麦克风输入，未授权静音合成不崩
+    /// Live 环形缓冲声音：已授权才挂麦克风输入，未授权静音合成不崩。
+    /// 调用方已 beginConfiguration。续批三十七：先卸
+    /// writerAudioOutput，绝不让两个音频数据输出同挂一支
+    /// 麦克风（音频配置校验异常面）；audioOutput 挂不上时
+    /// 连输入一起撤，提交的恒是合法音频配置。
     private func ensureLiveAudioInput() {
-        guard audioInput == nil,
-              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
-              let mic = AVCaptureDevice.default(for: .audio),
-              let input = try? AVCaptureDeviceInput(device: mic),
-              session.canAddInput(input) else { return }
-        session.addInput(input)
-        audioInput = input
-        if session.canAddOutput(audioOutput) {
+        if session.outputs.contains(writerAudioOutput) {
+            session.removeOutput(writerAudioOutput)
+        }
+        if let audioInput, !session.inputs.contains(audioInput) {
+            self.audioInput = nil
+        }
+        guard AVCaptureDevice.authorizationStatus(for: .audio)
+                == .authorized else {
+            BootLog.write("liveAudio skip unauthorized")
+            return
+        }
+        if audioInput == nil {
+            guard let mic = AVCaptureDevice.default(for: .audio),
+                  let input = try? AVCaptureDeviceInput(device: mic)
+            else {
+                BootLog.write("liveAudio no mic/input, silent")
+                return
+            }
+            guard session.canAddInput(input) else {
+                BootLog.write("liveAudio canAddInput=false, silent")
+                return
+            }
+            session.addInput(input)
+            audioInput = input
+        }
+        if !session.outputs.contains(audioOutput) {
+            guard session.canAddOutput(audioOutput) else {
+                BootLog.write("liveAudio canAddOutput=false, silent")
+                if let audioInput {
+                    session.removeInput(audioInput)
+                    self.audioInput = nil
+                }
+                return
+            }
             session.addOutput(audioOutput)
         }
         audioOutput.setSampleBufferDelegate(self, queue: liveQueue)
+        BootLog.write("liveAudio ready")
+    }
+
+    /// 纯视频录音配置（调用方已 beginConfiguration，会话
+    /// 队列）：麦克风输入与音频输出在同一事务内一次挂齐，
+    /// 提交时音频配置恒完整合法。续批三十七根治 4K120
+    /// 点录制闪退：旧版在 startRecording 里先单独 commit
+    /// 麦克风输入（120 档 movieOutput 已卸、无音频输出的
+    /// 中间态）、再 commit writerAudioOutput，
+    /// _validateAudioConfiguration 抛未捕获 NSException
+    /// SIGABRT（真机崩溃日志坐实，非内存）。未授权/
+    /// canAdd 失败一律不挂、录制走无声兜底，绝不硬上。
+    private func ensureRecordingAudioInput(reason: String) {
+        // Live 的音频数据输出与录制音频输出互斥，同挂校验必炸
+        if session.outputs.contains(audioOutput) {
+            session.removeOutput(audioOutput)
+        }
+        if let audioInput, !session.inputs.contains(audioInput) {
+            self.audioInput = nil
+        }
+        guard AVCaptureDevice.authorizationStatus(for: .audio)
+                == .authorized else {
+            BootLog.write("recordAudio skip unauthorized reason=\(reason)")
+            return
+        }
+        if audioInput == nil {
+            guard let mic = AVCaptureDevice.default(for: .audio),
+                  let input = try? AVCaptureDeviceInput(device: mic)
+            else {
+                BootLog.write("recordAudio no mic/input silent reason=\(reason)")
+                return
+            }
+            guard session.canAddInput(input) else {
+                BootLog.write("recordAudio canAddInput=false silent reason=\(reason)")
+                return
+            }
+            session.addInput(input)
+            audioInput = input
+        }
+        if queueUsesWriter120 {
+            if !session.outputs.contains(writerAudioOutput) {
+                guard session.canAddOutput(writerAudioOutput) else {
+                    // 输入已挂、输出挂不上：撤输入保提交合法，
+                    // 本档无声录制不闪退
+                    BootLog.write("recordAudio canAddWriterAudio=false silent reason=\(reason)")
+                    if let audioInput {
+                        session.removeInput(audioInput)
+                        self.audioInput = nil
+                    }
+                    return
+                }
+                session.addOutput(writerAudioOutput)
+            }
+            writerAudioOutput.setSampleBufferDelegate(
+                self, queue: writerQueue)
+        } else if session.outputs.contains(writerAudioOutput) {
+            // 非 120 由 movieOutput 收音频，writer 音频输出卸下
+            session.removeOutput(writerAudioOutput)
+        }
+        BootLog.write("recordAudio ready reason=\(reason) writer120=\(queueUsesWriter120) input=\(audioInput != nil)")
+    }
+
+    /// 首次授权后补配录音（独立事务、startRecording 之前
+    /// FIFO 入队）：授权弹窗回来时管线已建好，只能在此
+    /// 一次挂齐；与 startRecording 分离，录制入口永不改
+    /// 会话配置。失败静默，startRecording 无声兜底。
+    private func prepareRecordingAudio() {
+        sessionQueue.async {
+            guard self.queueVideoMode, !self.queueLiveMode,
+                  !self.isRecording else { return }
+            self.session.beginConfiguration()
+            self.ensureRecordingAudioInput(reason: "micGranted")
+            self.session.commitConfiguration()
+        }
     }
 
     func setVideoFormat(_ option: VideoFormatOption) {
@@ -2695,6 +2822,12 @@ extension CameraManager {
                                         format: option)
             let result = self.applyVideoFormat(option, hdrAllowed: !self.queueLiveMode)
             self.configureWriter120Output()
+            if self.queueLiveMode {
+                self.ensureLiveAudioInput()
+            } else {
+                self.ensureRecordingAudioInput(
+                    reason: "setVideoFormat")
+            }
             self.applyConnectionSettings()
             // Live 切 4K60 封顶时 toast 实际档位；纯视频恒关不提示
             self.applyStabilization(self.effectiveStabilization,
@@ -3892,7 +4025,11 @@ extension CameraManager {
             startRecording(withAudio: true)
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
-                DispatchQueue.main.async { self?.startRecording(withAudio: granted) }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if granted { self.prepareRecordingAudio() }
+                    self.startRecording(withAudio: granted)
+                }
             }
         default:
             startRecording(withAudio: false)
@@ -3914,31 +4051,26 @@ extension CameraManager {
                 }
                 return
             }
-            if withAudio, self.audioInput == nil,
-               let mic = AVCaptureDevice.default(for: .audio),
-               let input = try? AVCaptureDeviceInput(device: mic) {
-                self.session.beginConfiguration()
-                if self.session.canAddInput(input) {
-                    self.session.addInput(input)
-                    self.audioInput = input
-                }
-                self.session.commitConfiguration()
+            // 续批三十七：录制入口永不改会话配置（不 begin/
+            // commit、不挂输入输出）。音频在进视频/切档/
+            // 换镜头/首次授权时已一次配齐；此处只核对就绪，
+            // 未就绪降级无声录制并明示，绝不硬上闪退。
+            let audioInputReady = withAudio
+                && self.audioInput != nil
+                && self.session.inputs.contains(self.audioInput!)
+            let audioOutputReady = self.queueUsesWriter120
+                ? self.session.outputs.contains(self.writerAudioOutput)
+                    && (self.writerAudioOutput.connection(with: .audio)?
+                        .isEnabled ?? false)
+                : self.movieOutput.connection(with: .audio) != nil
+            let effectiveWithAudio = audioInputReady && audioOutputReady
+            if withAudio, !effectiveWithAudio {
+                BootLog.write("record audio fallback silent inputReady=\(audioInputReady) outputReady=\(audioOutputReady) writer120=\(self.queueUsesWriter120)")
             }
-            // 录制输出与档位对齐（120=writer 数据输出，
-            // 其余=movieOutput）；120 有声时音频数据输出
-            // 在麦克风输入就绪后一并挂上
-            self.session.beginConfiguration()
-            self.reconcileRecordOutputs(video: true, live: false,
-                                        format: self.queueVideoFormat)
-            if self.queueUsesWriter120 {
-                self.configureWriter120Output()
-                if withAudio, self.audioInput != nil,
-                   !self.session.outputs.contains(self.writerAudioOutput),
-                   self.session.canAddOutput(self.writerAudioOutput) {
-                    self.session.addOutput(self.writerAudioOutput)
-                }
-            }
-            self.session.commitConfiguration()
+            let silentToast = withAudio && !effectiveWithAudio
+                ? "录制中（音频未就绪，无声）"
+                : effectiveWithAudio
+                    ? "录制中" : "录制中（无麦克风权限，无声）"
             // 录制方向=按下录制时设备方向（横拍录横视频），镜像与预览一致
             if let recordAngle { self.queueCaptureRotationAngle = recordAngle }
             self.applyConnectionSettings()
@@ -3977,11 +4109,11 @@ extension CameraManager {
                     metadata: self.movieMetadataItems(
                         location: recordLocation),
                     hdrMode: self.queueVideoHDRMode,
-                    withAudio: withAudio && self.audioInput != nil,
+                    withAudio: effectiveWithAudio,
                     audioSampleRate: sampleRate,
                     audioChannels: channels,
                     colorSpace: self.device?.activeColorSpace ?? .sRGB)
-                BootLog.write("record start format=\(self.queueVideoFormat.label) writer120=true hdr=\(self.queueVideoHDRActive) audio=\(withAudio)")
+                BootLog.write("record start format=\(self.queueVideoFormat.label) writer120=true hdr=\(self.queueVideoHDRActive) audio=\(effectiveWithAudio)")
                 DispatchQueue.main.async {
                     self.isRecording = true
                     self.recordingSeconds = 0
@@ -3989,7 +4121,7 @@ extension CameraManager {
                     self.recordTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                         self?.recordingSeconds += 1
                     }
-                    self.onVideoMessage?(withAudio ? "录制中" : "录制中（无麦克风权限，无声）")
+                    self.onVideoMessage?(silentToast)
                 }
                 return
             }
@@ -4059,7 +4191,13 @@ extension CameraManager {
                 location: recordLocation)
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("video-\(UUID().uuidString).mov")
-            BootLog.write("record start format=\(self.queueVideoFormat.label) hdr=\(self.queueVideoHDRActive) audio=\(withAudio)")
+            BootLog.write("record start format=\(self.queueVideoFormat.label) hdr=\(self.queueVideoHDRActive) audio=\(effectiveWithAudio)")
+            // 无声兜底时关 movie 音频连接，防残留输入偷录；
+            // 有声时确保连接开启（连接属性可直接改，不重配会话）
+            if let audioConn = self.movieOutput.connection(with: .audio),
+               audioConn.isEnabled != effectiveWithAudio {
+                audioConn.isEnabled = effectiveWithAudio
+            }
             self.movieOutput.startRecording(to: url, recordingDelegate: self)
             DispatchQueue.main.async {
                 self.isRecording = true
@@ -4068,7 +4206,7 @@ extension CameraManager {
                 self.recordTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                     self?.recordingSeconds += 1
                 }
-                self.onVideoMessage?(withAudio ? "录制中" : "录制中（无麦克风权限，无声）")
+                self.onVideoMessage?(silentToast)
             }
         }
     }

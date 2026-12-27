@@ -1075,413 +1075,74 @@ struct AlbumView: View {
     /// 每帧重绘 = 滚动卡顿不跟手；盒子赋值不触发 SwiftUI 刷新，
     /// 下拉手势起手时读当前值即可。
     @State private var scrollBox = AlbumScrollBox()
-    /// 长按滑动拖选：格子 frame 表 + 锚点/模式/拖选前选中集
-    /// 格子 frame 表存引用盒子：滚动每帧 preference 更新，
-    /// @State 赋值会让整个相册页每帧重算 = 滚动卡顿；
-    /// 盒子赋值不触发刷新，拖选时读当前值即可
-    @State private var cellFrameBox = AlbumCellFrameBox()
-    @State private var dragSelecting = false
-    @State private var dragAnchorIndex: Int?
-    @State private var dragSelectMode = true
-    @State private var dragBaseSelection: Set<String> = []
-    @State private var albumPullStartOffsetY: CGFloat?
-    @State private var albumPullOffset: CGFloat = 0
-
-    private let columns = [GridItem(.flexible(), spacing: 3),
-                           GridItem(.flexible(), spacing: 3),
-                           GridItem(.flexible(), spacing: 3)]
-    private static let imageExtensions: Set<String> =
-        ["jpg", "jpeg", "heic", "heif", "png"]
-
-    var body: some View {
-        ZStack {
-            Color.appBackground.ignoresSafeArea()
-            VStack(spacing: 12) {
-                header
-                content
-                if isSelecting {
-                    selectionBar
-                }
-                if let toast {
-                    Text(toast).font(.footnote).foregroundStyle(Color.appPrimaryText.opacity(0.85))
-                        .lineLimit(2).multilineTextAlignment(.center)
-                        .padding(.horizontal, 20)
-                }
-            }
-            .padding(.top, 10).padding(.bottom, 12)
-            .offset(y: albumPullOffset * 0.4)
-        }
-        .appAppearance()
-        .buttonStyle(TapPressButtonStyle())
-        // 多选模式/选中数切换平滑过渡，不生硬跳变
-        .animation(.tapSelect, value: isSelecting)
-        .animation(.tapSelect, value: selectedPaths.count)
-        .task { await load() }
-        .fullScreenCover(item: $editingCapture) { capture in
-            EditView(capture: capture, cubeCache: cubeCache, stock: stock, adj: adj)
-        }
-        .fullScreenCover(item: $viewing) { item in
-            // 大图可左右滑切换全部照片，从点开的那张开始；
-            // 编辑作用于当前滑到的那张
-            PhotoViewerView(urls: items,
-                            initialIndex: items.firstIndex(of: item.url) ?? 0) { url in
-                // 先关看图页，再进编辑页，避免两个全屏呈现冲突
-                viewing = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    open(url)
-                }
-            }
-        }
-        .onChange(of: pickerItems) { _, items in
-            if !items.isEmpty { importPicked(items) }
-        }
-        // 删除确认挂根视图（非底栏/网格内）：系统 action sheet
-        // 从安全区底部完整升起，不被多选底栏/网格裁切或压住
-        .confirmationDialog(
-            "删除所选 \(selectedPaths.count) 张照片？",
-            isPresented: $showDeleteConfirm, titleVisibility: .visible) {
-            Button("删除（含 Live/RAW 配对）", role: .destructive) {
-                deleteSelected()
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("只删 APP 相册里的副本，系统相册不受影响")
-        }
-        .onChange(of: viewing?.id) { _, newID in
-            if newID == nil { Task { await load() } }
-        }
-        .onChange(of: editingCapture?.id) { _, newID in
-            // 编辑保存返回后刷新网格，新照片出现在最前面
-            if newID == nil { Task { await load() } }
-        }
-    }
-
-    /// 顶栏固定 38 高：普通模式关闭+标题+「选择」；多选模式
-    /// 取消+已选数+「全选/取消全选」，切换模式顶栏不跳动。
-    /// 批量导出进行中所有顶栏按钮禁用，避免中途改选/退出。
-    private var header: some View {
-        HStack(spacing: 12) {
-            if isSelecting {
-                Button {
-                    exitSelection()
-                } label: {
-                    Text("取消").font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
-                        .lineLimit(1)
-                        .frame(width: 64, height: 38)
-                        .liquidGlass(cornerRadius: 999, interactive: true)
-                        .contentShape(Capsule())
-                }
-                .disabled(isExportingBatch)
-                .accessibilityLabel("取消多选")
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(selectedPaths.isEmpty
-                         ? "选择照片" : "已选 \(selectedPaths.count) 张")
-                        .font(.headline).foregroundStyle(Color.appPrimaryText)
-                        .lineLimit(1)
-                    Text("含 Live/RAW 配对文件一并导出")
-                        .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.55))
-                        .lineLimit(1).minimumScaleFactor(0.8)
-                }
-                Spacer()
-                Button {
-                    toggleSelectAll()
-                } label: {
-                    Text(allSelected ? "取消全选" : "全选")
-                        .font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
-                        .lineLimit(1)
-                        .frame(width: 76, height: 38)
-                        .liquidGlass(cornerRadius: 999, interactive: true)
-                        .contentShape(Capsule())
-                }
-                .disabled(isExportingBatch || items.isEmpty)
-                .accessibilityLabel(allSelected ? "取消全选" : "全选")
-            } else {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 15, weight: .bold)).foregroundStyle(Color.appPrimaryText)
-                        .frame(width: 38, height: 38)
-                        .liquidGlass(cornerRadius: 999, interactive: true)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Circle())
-                }
-                .accessibilityLabel("关闭相册")
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("APP 相册").font(.headline).foregroundStyle(Color.appPrimaryText)
-                    Text("照片先存这里，点大图可保存到系统相册或编辑")
-                        .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.55))
-                        .lineLimit(1).minimumScaleFactor(0.8)
-                }
-                Spacer()
-                PhotosPicker(selection: $pickerItems, maxSelectionCount: 20,
-                             matching: .images) {
-                    Group {
-                        if isImporting {
-                            ProgressView().tint(Color.appPrimaryText)
-                        } else {
-                            Image(systemName: "square.and.arrow.down")
-                                .font(.system(size: 15, weight: .bold))
-                                .foregroundStyle(Color.appPrimaryText)
-                        }
-                    }
-                    .frame(width: 38, height: 38)
-                    .liquidGlass(cornerRadius: 999, interactive: true)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Circle())
-                }
-                .disabled(isImporting)
-                .accessibilityLabel("导入系统照片到 APP 相册加滤镜")
-                Button {
-                    isSelecting = true
-                    toast = nil
-                } label: {
-                    Text("选择").font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
-                        .lineLimit(1)
-                        .frame(width: 64, height: 38)
-                        .liquidGlass(cornerRadius: 999, interactive: true)
-                        .contentShape(Capsule())
-                }
-                .disabled(isLoading || items.isEmpty)
-                .opacity(isLoading || items.isEmpty ? 0.4 : 1)
-                .accessibilityLabel("选择多张照片批量导出或删除")
-            }
-        }
-        .frame(height: 44)
-        .padding(.horizontal, 16)
-    }
-
-    /// 多选底栏：导出到系统相册（黄色胶囊，导出中显示进度），
-    /// 未选任何照片时禁用置灰
-    private var selectionBar: some View {
-        HStack(spacing: 10) {
-        Button(role: .destructive) {
-            showDeleteConfirm = true
-        } label: {
-            Label("删除", systemImage: "trash")
-                .font(.headline).foregroundStyle(.red)
-                .frame(width: 104, height: 50)
-                .liquidGlass(cornerRadius: 999, interactive: true)
-                .contentShape(Capsule())
-        }
-        .disabled(isExportingBatch || selectedPaths.isEmpty)
-        .opacity(selectedPaths.isEmpty ? 0.4 : 1)
-        .accessibilityLabel("删除所选照片")
-        Button {
-            exportSelectedToSystem()
-        } label: {
-            Group {
-                if isExportingBatch {
-                    HStack(spacing: 8) {
-                        ProgressView().tint(.black)
-                        Text("正在导出 \(exportDone)/\(exportTotal)…")
-                            .font(.headline).foregroundStyle(.black)
-                            .lineLimit(1)
-                    }
-                } else {
-                    Label(selectedPaths.isEmpty
-                          ? "导出到系统相册"
-                          : "导出到系统相册（\(selectedPaths.count) 张）",
-                          systemImage: "square.and.arrow.down")
-                        .font(.headline).foregroundStyle(.black)
-                        .lineLimit(1).minimumScaleFactor(0.8)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 50)
-            .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
-            .contentShape(Capsule())
-        }
-        .disabled(isExportingBatch || selectedPaths.isEmpty)
-        .opacity(selectedPaths.isEmpty && !isExportingBatch ? 0.4 : 1)
-        .accessibilityLabel("导出所选照片到系统相册")
-        }
-        .padding(.horizontal, 10).padding(.vertical, 8)
-        .padding(.horizontal, 10)
-    }
-
-    private var allSelected: Bool {
-        !items.isEmpty && selectedPaths.count >= items.count
-    }
-
-    private func toggleSelectAll() {
-        if allSelected {
-            selectedPaths.removeAll()
-        } else {
-            selectedPaths = Set(items.map(\.path))
-        }
-        Haptics.impact(.light)
-    }
-
-    private func exitSelection() {
-        isSelecting = false
-        selectedPaths.removeAll()
-    }
-
-    private func toggleSelection(_ url: URL) {
-        if selectedPaths.contains(url.path) {
-            selectedPaths.remove(url.path)
-        } else {
-            selectedPaths.insert(url.path)
-        }
-        Haptics.impact(.light)
-    }
-
-    /// 批量导出：按相册顺序逐张复用单张 exportToSystem（同名
-    /// .MOV 作为 Live 配对、.DNG 作为 RAW 独立资产已由它一并
-    /// 导出），逐张更新进度；全部成功退出多选，部分失败只保留
-    /// 失败项选中留在多选模式可重试，toast 报清成功/失败数。
-    /// @MainActor：toast/exportDone/selectedPaths 全在主线程
-    /// 更新；Task 继承主 actor，await 导出挂起不阻塞 UI，
-    /// 每张完成回主线程更新进度（续批二十）。
-    @MainActor
-    private func exportSelectedToSystem() {
-        guard !isExportingBatch else { return }
-        let targets = items.filter { selectedPaths.contains($0.path) }
-        guard !targets.isEmpty else { return }
-        isExportingBatch = true
-        exportDone = 0
-        exportTotal = targets.count
-        toast = "正在导出 0/\(targets.count)…"
-        Task {
-            var failedPaths: Set<String> = []
-            var lastError: String?
-            for url in targets {
-                do {
-                    try await PhotoSaver.AppAlbum.exportToSystem(url: url)
-                } catch {
-                    failedPaths.insert(url.path)
-                    lastError = error.localizedDescription
-                }
-                exportDone += 1
-                toast = "正在导出 \(exportDone)/\(exportTotal)…"
-            }
-            isExportingBatch = false
-            let succeeded = targets.count - failedPaths.count
-            if failedPaths.isEmpty {
-                Haptics.success()
-                toast = "已导出 \(succeeded) 张到系统相册"
-                exitSelection()
-            } else {
-                selectedPaths = failedPaths
-                toast = succeeded > 0
-                    ? "已导出 \(succeeded) 张，\(failedPaths.count) 张失败，可重试"
-                    : "导出失败：\(lastError ?? "请重试")"
-            }
-        }
-    }
-
-    @ViewBuilder private var content: some View {
-        if isLoading {
-            Spacer()
-            ProgressView().tint(Color.appPrimaryText)
-            Spacer()
-        } else if items.isEmpty {
-            Spacer()
-            VStack(spacing: 14) {
-                Image(systemName: "photo.on.rectangle.angled")
-                    .font(.system(size: 44, weight: .light))
-                    .foregroundStyle(Color.appPrimaryText.opacity(0.8))
-                Text("APP 相册还没有照片，拍一张会先存到这里")
-                    .font(.subheadline).foregroundStyle(Color.appPrimaryText.opacity(0.85))
-                    .multilineTextAlignment(.center)
-            }
-            .padding(28)
-            Spacer()
-        } else {
-            ScrollViewReader { proxy in
-            ScrollView {
-                LazyVGrid(columns: columns, spacing: 3) {
-                    ForEach(items, id: \.path) { url in
-                        AlbumThumbnailView(
-                            url: url,
-                            isOpening: openingURL == url,
-                            isSelecting: isSelecting,
-                            isSelected: selectedPaths.contains(url.path))
-                            .equatable()
-                            .onTapGesture {
-                                if isSelecting {
-                                    // 导出中不改选，避免进度与选中集对不上
-                                    guard !isExportingBatch else { return }
-                                    toggleSelection(url)
-                                } else {
-                                    viewing = ViewingItem(url: url)
-                                }
-                            }
-                            .accessibilityLabel(isSelecting
-                                ? (selectedPaths.contains(url.path)
-                                   ? "已选照片，点按取消选择" : "照片，点按选择")
-                                : "照片，点按查看大图")
-                            .accessibilityAddTraits(
-                                isSelecting && selectedPaths.contains(url.path)
-                                ? [.isButton, .isSelected] : .isButton)
-                            .id(url.path)
-                            .background(GeometryReader { geo in
-                                Color.clear.preference(
-                                    key: AlbumCellFrameKey.self,
-                                    value: [url.path: geo.frame(
-                                        in: .named("albumGrid"))])
-                            })
-                    }
-                }
-                .padding(.horizontal, 3)
-                .background(
-                    GeometryReader { geo in
-                        Color.clear.preference(
-                            key: AlbumScrollOffsetKey.self,
-                            value: geo.frame(in: .named("albumScroll")).minY)
-                    })
-            }
-            .coordinateSpace(name: "albumScroll")
-            .onPreferenceChange(AlbumScrollOffsetKey.self) { value in
-                scrollBox.offsetY = value
-            }
-            .coordinateSpace(name: "albumGrid")
-            .onPreferenceChange(AlbumCellFrameKey.self) { cellFrameBox.frames = $0 }
-            .scrollDisabled(dragSelecting)
-            .gesture(dragSelectGesture(proxy: proxy))
-            }
-            // 网格下方空白区也属 ScrollView 区域，下拉手势可达；
-            // 下拉返回只挂网格区：顶栏/底栏按钮不再被祖先
-            // DragGesture 抢单点（旧版挂根视图+整屏 contentShape）
-            .background(Color.black)
-            .contentShape(Rectangle())
-            .simultaneousGesture(albumPullDownGesture)
-        }
-    }
-
-    /// 长按滑动拖选（系统相册式）：长按进多选并定锚点，
-    /// 滑动划过范围整段选/取消，近边缘自动滚动，震动反馈。
+    /// 滑动拖选（系统相册式，续批三十八重写）：普通模式
+    /// 长按 0.35s 定锚点再滑动整段选/取消；已在多选模式
+    /// 直接滑动连选（移动超 12pt 即开始）。旧版
+    /// LongPress sequenced Drag 挂 ScrollView .gesture，
+    /// 被滚动手势吞掉从不生效；现 simultaneous 挂网格、
+    /// 手工状态机判定长按/滚动/拖选，拖选中锁滚动，
+    /// 近边缘自动滚动，松手抑制同触摸 tap。
     private func dragSelectGesture(proxy: ScrollViewProxy) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.35)
-            .sequenced(before: DragGesture(minimumDistance: 0,
-                                          coordinateSpace: .named("albumGrid")))
+        DragGesture(minimumDistance: 0,
+                    coordinateSpace: .named("albumGrid"))
             .onChanged { value in
                 guard !isExportingBatch else { return }
-                switch value {
-                case .second(true, let drag?):
-                    if !dragSelecting {
-                        guard let index = indexAt(drag.startLocation)
-                        else { return }
-                        dragSelecting = true
-                        isSelecting = true
-                        dragAnchorIndex = index
-                        dragSelectMode = !selectedPaths.contains(items[index].path)
-                        dragBaseSelection = selectedPaths
-                        applyDragSelection(to: index)
-                        Haptics.impact(.medium)
-                    } else if let index = indexAt(drag.location) {
-                        applyDragSelection(to: index)
-                    }
-                    autoScrollIfNeeded(location: drag.location, proxy: proxy)
-                default:
-                    break
+                if dragTouchStartTime == nil {
+                    dragTouchStartTime = Date()
+                    dragTouchStartLocation = value.startLocation
+                    dragTouchCancelled = false
                 }
+                let start = dragTouchStartLocation ?? value.startLocation
+                let moved = hypot(value.location.x - start.x,
+                                  value.location.y - start.y)
+                if !dragSelecting {
+                    guard !dragTouchCancelled else { return }
+                    if isSelecting {
+                        // 多选模式：滑动即拖选，不必再长按
+                        if moved > 12 {
+                            beginDragSelection(at: start)
+                        }
+                    } else if moved > 24 {
+                        // 还没长按够就大动 = 滚动，本次触摸放弃
+                        dragTouchCancelled = true
+                        return
+                    } else if let t = dragTouchStartTime,
+                              Date().timeIntervalSince(t) >= 0.35 {
+                        beginDragSelection(at: start)
+                    } else {
+                        return
+                    }
+                    guard dragSelecting else { return }
+                }
+                if let index = indexAt(value.location) {
+                    applyDragSelection(to: index)
+                }
+                autoScrollIfNeeded(location: value.location, proxy: proxy)
             }
             .onEnded { _ in
+                if dragSelecting {
+                    suppressTapUntil = Date().addingTimeInterval(0.35)
+                }
                 dragSelecting = false
                 dragAnchorIndex = nil
+                dragTouchStartTime = nil
+                dragTouchStartLocation = nil
+                dragTouchCancelled = false
             }
+    }
+
+    private func beginDragSelection(at point: CGPoint) {
+        guard let index = indexAt(point) else {
+            dragTouchCancelled = true
+            return
+        }
+        dragSelecting = true
+        isSelecting = true
+        dragAnchorIndex = index
+        dragSelectMode = !selectedPaths.contains(items[index].path)
+        dragBaseSelection = selectedPaths
+        applyDragSelection(to: index)
+        Haptics.impact(.medium)
     }
 
     private func indexAt(_ point: CGPoint) -> Int? {
@@ -1542,7 +1203,7 @@ struct AlbumView: View {
     private var albumPullDownGesture: some Gesture {
         DragGesture(minimumDistance: 18)
             .onChanged { value in
-                guard !isSelecting, !isExportingBatch else { return }
+                guard !isSelecting, !isExportingBatch, !dragSelecting else { return }
                 if albumPullStartOffsetY == nil {
                     albumPullStartOffsetY = scrollBox.offsetY
                 }
@@ -1561,7 +1222,7 @@ struct AlbumView: View {
                 withAnimation(.spring(response: 0.38, dampingFraction: 0.85)) {
                     albumPullOffset = 0
                 }
-                guard !isSelecting, !isExportingBatch,
+                guard !isSelecting, !isExportingBatch, !dragSelecting,
                       let start, start >= -6,
                       abs(value.translation.height)
                         > abs(value.translation.width),

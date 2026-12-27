@@ -928,15 +928,15 @@ final class FilmProcessor {
             var out = input
             // 采集恒 .quality 后系统已做 Deep Fusion 锐化：
             // 原生不再叠 unsharp（叠了出光晕假锐、画质更差）；
-            // 油润靠后处理轻去锐化——小半径模糊低比例混合，
-            // 只压边缘锐化峰、不糊细节。预览原片直通不处理。
-            if !adj.sharpeningEnabled && !preview {
-                let maxSide = max(extent.width, extent.height)
-                let blurred = out.clampedToExtent()
-                    .applyingFilter("CIGaussianBlur", parameters: [
-                        kCIInputRadiusKey: max(0.8, maxSide * 0.0009)])
-                    .cropped(to: extent)
-                out = blend(blurred, over: out, alpha: 0.24, extent: extent)
+            // 油润走「数毛不锐化」干净向（续批三十五）：不靠
+            // 糊出油感——无光晕、无抬黑、饱和微收、黑位扎实、
+            // 高光肩部平缓滚降，再以大半径低量微反差立住
+            // 纹理（局部中高频对比，非边缘锐化、无白边），
+            // 最后极轻去锐化混合只压系统锐化峰。预览同步
+            // 影调/色彩步（所见接近成片），重活只在成片。
+            if !adj.sharpeningEnabled {
+                out = applyOilyClean(out, extent: extent,
+                                     preview: preview)
             }
             out = applyApertureBlur(
                 out, adj: adj, extent: extent,
@@ -1090,6 +1090,28 @@ final class FilmProcessor {
                                        parameters: [kCIInputBackgroundImageKey: input])
                 .cropped(to: extent)
         }
+        // 9.2) 色彩守护（与 LUT 解耦，续批三十六）：强度混合
+        // 之后独立一层——高光肩部滚降（默认强度 1→0.988，
+        // 压霓虹/逆光炸色死白）+ 肤色/美食暖色过饱和钳制
+        // （防偏绿发灰、红黄串色发腻）+ 暗部轻去饱和（防
+        // 暗部彩噪发脏）。量随实际强度缩放，强度 0 恒等；
+        // 预览与成片共用此步，所见与成片一致，不改性格。
+        img = applyFilterGuard(img, amount: effectiveStrength,
+                               extent: extent)
+
+        // 9.3) 中间调微反差：大半径（长边 0.6%）低量局部
+        // 对比，纹理立得住、无边缘白边（非锐化）；半径按
+        // extent 比例，预览降采样与成片观感对齐。量随强度
+        // 缩放，默认约 0.05，克制不抢性格。
+        if effectiveStrength > 0.01 {
+            let maxSide = max(extent.width, extent.height)
+            img = img.clampedToExtent()
+                .applyingFilter("CIUnsharpMask", parameters: [
+                    kCIInputRadiusKey: max(3, maxSide * 0.006),
+                    kCIInputIntensityKey: 0.08 * effectiveStrength])
+                .cropped(to: extent)
+        }
+
         // 9.4) 最自然状态：不锐化、也不刻意柔和，默认不做任何清晰度处理。
         // 只有用户主动选质感「柔肤/胶片」档时才降锐（见 applyTexture）。
 
@@ -1124,15 +1146,27 @@ final class FilmProcessor {
                 .translatedBy(x: seed.truncatingRemainder(dividingBy: 997) * 137.0,
                               y: seed.truncatingRemainder(dividingBy: 991) * 89.0))
                 .cropped(to: extent)
-            noise = noise.applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": CIVector(x: 0.33, y: 0.33, z: 0.33, w: 0),
-                "inputGVector": CIVector(x: 0.33, y: 0.33, z: 0.33, w: 0),
-                "inputBVector": CIVector(x: 0.33, y: 0.33, z: 0.33, w: 0),
-                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
-                "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: grainAmount * 0.10)])
-            img = noise.applyingFilter("CIOverlayBlendMode",
-                                       parameters: [kCIInputBackgroundImageKey: img])
-                .cropped(to: extent)
+            // 亮度加权颗粒（续批三十六）：中间调最明显，暗部
+            // 克制防糊成团、高光更细防脏；旧版恒定 alpha
+            // overlay 全图一刀切，注释写了加权实际没做。
+            if let kernel = Self.grainKernel,
+               let grained = kernel.apply(
+                   extent: extent,
+                   roiCallback: { _, rect in rect },
+                   arguments: [img, noise,
+                               NSNumber(value: grainAmount * 0.22)]) {
+                img = grained.cropped(to: extent)
+            } else {
+                noise = noise.applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x: 0.33, y: 0.33, z: 0.33, w: 0),
+                    "inputGVector": CIVector(x: 0.33, y: 0.33, z: 0.33, w: 0),
+                    "inputBVector": CIVector(x: 0.33, y: 0.33, z: 0.33, w: 0),
+                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                    "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: grainAmount * 0.10)])
+                img = noise.applyingFilter("CIOverlayBlendMode",
+                                           parameters: [kCIInputBackgroundImageKey: img])
+                    .cropped(to: extent)
+            }
         }
 
         if zebra { img = applyZebra(img, extent: extent) }
@@ -1282,6 +1316,115 @@ final class FilmProcessor {
                 kCIInputIntensityKey: amount]).cropped(to: extent)
         }
         return out
+    }
+
+    /// 色彩守护核（续批三十六）：高光肩部 + 暖色过饱和
+    /// 钳制 + 暗部去饱和，一次完成。amount=实际强度
+    /// （默认约 0.60），0 时恒等。工作空间 sRGB，阈值按
+    /// 显示值标定；只收极端，不移色相、不改各款性格。
+    private static let filterGuardKernel = CIColorKernel(source: """
+        kernel vec4 lumenFilterGuard(__sample s, float amount) {
+            vec3 c = clamp(s.rgb, 0.0, 1.0);
+            float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            float mx = max(c.r, max(c.g, c.b));
+            float mn = min(c.r, min(c.g, c.b));
+            float chroma = mx - mn;
+            float sat = chroma / max(mx, 0.001);
+            // 暗部去饱和：越暗收得越多，防暗部彩噪/串色发脏
+            float shadowW = 1.0 - smoothstep(0.04, 0.30, lum);
+            c = mix(c, vec3(lum), 0.16 * amount * shadowW);
+            // 肤色/美食暖色守护：r>g>b 的暖区且过饱和时
+            // 轻收饱和，防肤色偏绿发灰、红黄串色发腻；
+            // 中高亮度才生效，高光与暗部不碰
+            float warm = smoothstep(0.01, 0.07, c.r - c.g)
+                * smoothstep(0.0, 0.04, c.g - c.b)
+                * (1.0 - smoothstep(0.50, 0.75, chroma));
+            float lumW = smoothstep(0.10, 0.24, lum)
+                * (1.0 - smoothstep(0.78, 0.95, lum));
+            float over = smoothstep(0.42, 0.72, sat);
+            c = mix(c, vec3(lum),
+                    0.14 * amount * warm * lumW * over);
+            // 高光肩部：0.80 以上平缓压缩，默认强度
+            // 1->0.988，霓虹/逆光不炸色死白
+            vec3 hi = max(c - 0.80, vec3(0.0));
+            c = c - hi * (0.10 * amount);
+            return vec4(c, s.a);
+        }
+        """)
+
+    /// 亮度加权颗粒核：权重中间调峰值、暗部/高光收至
+    /// 约 1/4，模拟卤化银统计；单色噪声只动亮度不动色相。
+    private static let grainKernel = CIColorKernel(source: """
+        kernel vec4 lumenGrain(__sample img, __sample noise,
+                               float amount) {
+            float lum = dot(img.rgb,
+                            vec3(0.2126, 0.7152, 0.0722));
+            float bell = smoothstep(0.03, 0.35, lum)
+                * (1.0 - smoothstep(0.65, 0.97, lum));
+            float weight = 0.25 + 0.75 * bell;
+            float delta = (noise.r - 0.5) * amount * weight;
+            return vec4(img.rgb + vec3(delta), img.a);
+        }
+        """)
+
+    /// 色彩守护入口：核不可用时回退纯肩部曲线（只保
+    /// 高光滚降，宁可少两项守护也不整步失效）。
+    private func applyFilterGuard(_ img: CIImage, amount: Double,
+                                  extent: CGRect) -> CIImage {
+        guard amount > 0.01 else { return img }
+        if let kernel = Self.filterGuardKernel,
+           let out = kernel.apply(
+               extent: extent,
+               roiCallback: { _, rect in rect },
+               arguments: [img, NSNumber(value: amount)]) {
+            return out.cropped(to: extent)
+        }
+        let shoulder = 1.0 - 0.02 * amount
+        return img.applyingFilter("CIToneCurve", parameters: [
+            "inputPoint0": CIVector(x: 0, y: 0),
+            "inputPoint1": CIVector(x: 0.25, y: 0.25),
+            "inputPoint2": CIVector(x: 0.5, y: 0.5),
+            "inputPoint3": CIVector(x: 0.8, y: 0.8),
+            "inputPoint4": CIVector(x: 1, y: shoulder)])
+            .cropped(to: extent)
+    }
+
+    /// 油润干净向（中画幅式「数毛不锐化」）：先影调/色彩，
+    /// 再克制微反差。参数刻意保守——油润仍是无滤镜直出，
+    /// 只卸油感来源，不引入风格色偏；锐化恒关。
+    private func applyOilyClean(_ img: CIImage, extent: CGRect,
+                                preview: Bool) -> CIImage {
+        var out = img
+        // 影调：黑位锚定 0 不抬灰，暗部微压实，中间调不动，
+        // 高光肩部平缓压缩（0.75→0.73、1→0.97）滚降不过曝死白
+        out = out.applyingFilter("CIToneCurve", parameters: [
+            "inputPoint0": CIVector(x: 0, y: 0),
+            "inputPoint1": CIVector(x: 0.25, y: 0.245),
+            "inputPoint2": CIVector(x: 0.5, y: 0.5),
+            "inputPoint3": CIVector(x: 0.75, y: 0.73),
+            "inputPoint4": CIVector(x: 1, y: 0.97)])
+        // 色彩：饱和微收去蜡感，对比极轻提；不移色相
+        out = out.applyingFilter("CIColorControls", parameters: [
+            kCIInputSaturationKey: 0.96,
+            kCIInputContrastKey: 1.02,
+            kCIInputBrightnessKey: 0])
+        guard !preview else { return out.cropped(to: extent) }
+        let maxSide = max(extent.width, extent.height)
+        // 微反差：大半径（约长边 0.8%）低量 unsharp = 局部
+        // 对比，纹理/毛发立得住；半径大故无边缘白边，
+        // 量 0.10 封顶，暗部噪点不被放大成结块
+        out = out.clampedToExtent()
+            .applyingFilter("CIUnsharpMask", parameters: [
+                kCIInputRadiusKey: max(6, maxSide * 0.008),
+                kCIInputIntensityKey: 0.10])
+            .cropped(to: extent)
+        // 极轻去锐化：小半径模糊 0.14 混合（旧 0.24），
+        // 只压 Deep Fusion 边缘峰，不糊细节、不出油
+        let blurred = out.clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [
+                kCIInputRadiusKey: max(0.8, maxSide * 0.0007)])
+            .cropped(to: extent)
+        return blend(blurred, over: out, alpha: 0.14, extent: extent)
     }
 
     private func blend(_ top: CIImage, over base: CIImage,
