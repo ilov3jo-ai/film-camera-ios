@@ -102,8 +102,12 @@ struct EditView: View {
             // 图片再下移约 2mm（+6pt），图框上下各收 6pt：
             // 顶部下移、底部上收，省出高度给底部间距，导航不被挤
             let imageTopOffset: CGFloat = 18
+            // GeometryReader 已 ignoresSafeArea，safeAreaInsets
+            // 可能为 0，取消/保存会压到状态栏时间/电量上
+            // （Fu 真机截图）；顶部至少留灵动岛高度。
+            let topInset = max(geo.safeAreaInsets.top, 59)
             let contentHeight = max(0, geo.size.height
-                                        - geo.safeAreaInsets.top
+                                        - topInset
                                         - geo.safeAreaInsets.bottom)
             // 面板固定高度（风格/质感/调整/调色盘共用，内部滚动），
             // 滤镜框收缩后图片区吃掉其余全部高度，不留空档
@@ -132,7 +136,7 @@ struct EditView: View {
                     NativeEditTabBar(selection: $panelTab)
                         .frame(height: tabHeight)
                 }
-                .padding(.top, geo.safeAreaInsets.top)
+                .padding(.top, topInset)
                 .padding(.leading, max(14, geo.safeAreaInsets.leading))
                 .padding(.trailing, max(14, geo.safeAreaInsets.trailing))
                 .padding(.bottom, geo.safeAreaInsets.bottom + bottomGap)
@@ -1453,7 +1457,7 @@ private struct PhotoViewerView: View {
                         if isExporting {
                             ProgressView().tint(Color.appPrimaryText)
                         } else {
-                            Label("保存到系统相册", systemImage: "square.and.arrow.down")
+                            Label("保存", systemImage: "square.and.arrow.down")
                                 .font(.headline).foregroundStyle(Color.appPrimaryText)
                                 .lineLimit(1).minimumScaleFactor(0.8).fixedSize(horizontal: true, vertical: false)
                         }
@@ -1462,7 +1466,7 @@ private struct PhotoViewerView: View {
                     .liquidGlass(cornerRadius: 999, interactive: true)
                 }
                 .disabled(isExporting || currentURL == nil)
-                .accessibilityLabel("保存到系统相册")
+                .accessibilityLabel("保存")
                 Button(role: .destructive) {
                     showDeleteConfirm = true
                 } label: {

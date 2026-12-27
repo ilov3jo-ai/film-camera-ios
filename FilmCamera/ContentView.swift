@@ -1000,10 +1000,8 @@ struct CameraSampleSheet: View {
         }
     }
 
-    var oily2 = false
     init(stock: Binding<FilmStock>, adj: FilmAdjustments,
-         cubeCache: [String: CubeLUT], oily2: Bool = false) {
-        self.oily2 = oily2
+         cubeCache: [String: CubeLUT]) {
         _stock = stock
         self.adj = adj
         self.cubeCache = cubeCache
@@ -1030,9 +1028,7 @@ struct CameraSampleSheet: View {
     private var headerSubtitle: String {
         switch sampleMode {
         case .native: return "上原始 · 下原生效果（原片 + 锐化，HDR 直出）"
-        case .oily: return oily2
-            ? "上油润 · 下油润 2.0 多帧合成效果（示意）"
-            : "上原始 · 下油润效果（无锐化，油润自然）"
+        case .oily: return "上原始 · 下油润效果（无锐化，油润自然）"
         case .film: return "上原始 · 下\(stock.cameraName) · \(stock.name)，强度跟随当前模拟强度"
         }
     }
@@ -1040,7 +1036,7 @@ struct CameraSampleSheet: View {
     private var effectTitle: String {
         switch sampleMode {
         case .native: return "原生效果"
-        case .oily: return oily2 ? "油润 2.0 效果（多帧合成）" : "油润效果（无锐化）"
+        case .oily: return "油润效果（无锐化）"
         case .film: return "\(stock.cameraName) · \(stock.name)"
         }
     }
@@ -1305,12 +1301,10 @@ struct CameraSampleSheet: View {
         sampleAdj.texture = .standard
         sampleAdj.markStyle = .off
         isRendering = true
-        let oily2Sample = oily2 && sampleMode == .oily
         let rendered: [String: UIImage] = await Task.detached(
             priority: .userInitiated) {
             Self.render(baseImage: base, stocks: stocks,
-                        adj: sampleAdj, cubeCache: cache,
-                        oily2: oily2Sample)
+                        adj: sampleAdj, cubeCache: cache)
         }.value
         guard !Task.isCancelled else { return }
         if let image = rendered[stocks[0].id] {
@@ -1322,8 +1316,7 @@ struct CameraSampleSheet: View {
     /// 底图中心裁 4:3、降采样到 720px 宽后逐风格过管线
     private static func render(baseImage: CIImage?, stocks: [FilmStock],
                                adj: FilmAdjustments,
-                               cubeCache: [String: CubeLUT],
-                               oily2: Bool = false) -> [String: UIImage] {
+                               cubeCache: [String: CubeLUT]) -> [String: UIImage] {
         var image = baseImage ?? syntheticTestImage()
         let extent = image.extent
         guard extent.width > 0, extent.height > 0,
@@ -1343,24 +1336,6 @@ struct CameraSampleSheet: View {
             let lut = item.cubeName.flatMap { cubeCache[$0] }
             var processed = FilmProcessor.shared.process(
                 image, stock: item, adj: adj, cubeLUT: lut, seed: 7)
-            if oily2 {
-                // 样片示意多帧降噪：轻模糊低比例混合+微 vibrance
-                let e = processed.extent
-                let soft = processed.clampedToExtent()
-                    .applyingFilter("CIGaussianBlur",
-                                    parameters: [kCIInputRadiusKey: 1.2])
-                    .cropped(to: e)
-                processed = soft.applyingFilter("CIColorMatrix", parameters: [
-                    "inputRVector": CIVector(x: 0.35, y: 0, z: 0, w: 0),
-                    "inputGVector": CIVector(x: 0, y: 0.35, z: 0, w: 0),
-                    "inputBVector": CIVector(x: 0, y: 0, z: 0.35, w: 0),
-                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0.35)])
-                    .applyingFilter("CISourceOverCompositing",
-                        parameters: [kCIInputBackgroundImageKey: processed])
-                    .cropped(to: e)
-                    .applyingFilter("CIVibrance",
-                                    parameters: ["inputAmount": 0.08])
-            }
             if let cg = FilmProcessor.shared.context.createCGImage(
                 processed, from: processed.extent) {
                 result[item.id] = UIImage(cgImage: cg)
@@ -1803,10 +1778,6 @@ struct ContentView: View {
     @AppStorage("setLive") private var preferLive = true
     @AppStorage("setStab") private var preferStab = 2
     @AppStorage("setHDR") private var preferHDR = true   // HDR 默认开（Fu 定版）
-    @AppStorage("oily2Enabled") private var oily2Enabled = false
-    @State private var oily2ExclusionsApplied = false
-    @State private var oily2Prior: (live: Bool, flash: AVCaptureDevice.FlashMode,
-        raw: Bool, resolution: Int, stab: Int, aperture: Double)?
     @AppStorage("hdrDefaultOn101") private var hdrDefaultOn101 = false
     @AppStorage("setMarkStyle") private var preferMarkStyle = 0   // 水印/时间戳默认关闭
     @AppStorage("markDefaultOff103") private var markDefaultOff103 = false
@@ -1855,46 +1826,6 @@ struct ContentView: View {
         return a
     }
 
-    /// 油润 2.0 实际生效：仅油润预设+照片模式+后置
-    private var oily2Active: Bool {
-        oily2Enabled && adj.originalMode && !adj.sharpeningEnabled
-            && captureMode == .photo && camera.position == .back
-    }
-
-    /// 互斥管理：生效时自动关 Live/闪光/RAW/高像素(封顶24MP)/
-    /// 光圈/防抖并提示；失效（关开关/切预设/视频/前置）恢复原设置
-    private func syncOily2() {
-        camera.setOily2Enabled(oily2Active)
-        if oily2Active, !oily2ExclusionsApplied {
-            oily2Prior = (preferLive, camera.flashMode, preferRaw,
-                          preferResolution, preferStab, adj.aperture)
-            oily2ExclusionsApplied = true
-            preferLive = false
-            camera.flashMode = .off
-            preferRaw = false
-            if preferResolution > 24 { preferResolution = 24 }
-            preferStab = 0
-            adj.aperture = 8
-            showAperturePanel = false
-            showToast("油润 2.0 开：Live/闪光/RAW/高像素/光圈/防抖已自动关闭")
-        } else if !oily2Active, oily2ExclusionsApplied,
-                  let prior = oily2Prior {
-            oily2ExclusionsApplied = false
-            oily2Prior = nil
-            preferLive = prior.live
-            camera.flashMode = prior.flash
-            preferRaw = prior.raw
-            preferResolution = prior.resolution
-            preferStab = prior.stab
-            adj.aperture = prior.aperture
-            if oily2Enabled {
-                showToast(camera.position == .front
-                    ? "油润 2.0 前置不可用，已暂停"
-                    : "油润 2.0 已暂停，互斥项已恢复")
-            }
-        }
-    }
-
     private var cubeLUT: CubeLUT? {
         guard let name = stock.cubeName else { return nil }
         return cubeCache[name]
@@ -1936,7 +1867,6 @@ struct ContentView: View {
             .onChange(of: mirrorFront) { _, v in camera.setMirrorFront(v) }
             .onChange(of: shutterSound) { _, v in camera.shutterSound = v }
             .onChange(of: preferLive) { _, v in
-                if oily2Active, v { preferLive = false; return }
                 camera.setLivePhotoEnabled(v)
             }
             .onChange(of: preferHDR) { _, v in camera.hdrEnabled = v }
@@ -1947,25 +1877,14 @@ struct ContentView: View {
                 camera.setOriginalMode(adj.originalMode, sharpeningEnabled: v)
             }
             .onChange(of: adj.aperture) { _, v in
-                if oily2Active, v < 7.9 { adj.aperture = 8; return }
                 camera.setAperture(v)
             }
-            .onChange(of: oily2Enabled) { _, _ in syncOily2() }
-            .onChange(of: adj.originalMode) { _, _ in syncOily2() }
-            .onChange(of: adj.sharpeningEnabled) { _, _ in syncOily2() }
-            .onChange(of: captureMode) { _, _ in syncOily2() }
-            .onChange(of: camera.position) { _, _ in syncOily2() }
-            .onChange(of: camera.flashMode) { _, v in
-                if oily2Active, v != .off { camera.flashMode = .off }
-            }
             .onChange(of: preferRaw) { _, v in
-                if oily2Active, v { preferRaw = false; return }
                 if v && camera.state == .running && !camera.rawSupported {
                     preferRaw = false   // 不支持时开关回弹，不假装已开
                 } else if v != camera.rawEnabled { camera.setRawEnabled(v) }
             }
             .onChange(of: preferResolution) { _, v in
-                if oily2Active, v > 24 { preferResolution = 24; return }
                 if let target = PhotoResolution(rawValue: v) { camera.setResolution(target) }
             }
     }
@@ -1974,7 +1893,6 @@ struct ContentView: View {
     private var outputPrefsSyncView: some View {
         capturePrefsSyncView
             .onChange(of: preferStab) { _, v in
-                if oily2Active, v != 0 { preferStab = 0; return }
                 if let level = LiveStabilizationLevel(rawValue: v) {
                     camera.setStabilization(level)
                 }
@@ -2024,7 +1942,7 @@ struct ContentView: View {
         .sheet(isPresented: $showSampleSheet) {
             // 传 stock 绑定：浮层内切相机/风格样片跟随，选风格回写拍摄页；
             // 打开即对应当前预设（原生/油润/胶片），页内可切预览
-            CameraSampleSheet(stock: $stock, adj: adj, cubeCache: cubeCache, oily2: oily2Enabled)
+            CameraSampleSheet(stock: $stock, adj: adj, cubeCache: cubeCache)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
         }
@@ -2102,21 +2020,7 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var toastOverlay: some View {
-        if let progress = camera.multiFrameProgress {
-            VStack {
-                HStack(spacing: 8) {
-                    ProgressView().tint(Color.sunset)
-                    Text(progress).font(.footnote.bold())
-                        .foregroundStyle(Color.appPrimaryText)
-                        .lineLimit(1).minimumScaleFactor(0.8)
-                }
-                .padding(.horizontal, 16).padding(.vertical, 10)
-                .liquidGlass(cornerRadius: 999)
-                .padding(.horizontal, 24).padding(.top, 64)
-                Spacer()
-            }
-            .allowsHitTesting(false)
-        } else if let toast {
+        if let toast {
             VStack {
                 Text(toast)
                     .font(.footnote).foregroundStyle(Color.appPrimaryText)
@@ -2165,7 +2069,6 @@ struct ContentView: View {
             camera.hdrEnabled = true
         }
         applyPersistedSettings()
-        syncOily2()
         camera.captureAspect = aspect.value
         loadLatestAlbumThumbnail()
         camera.onCapture = { capture in
@@ -2541,8 +2444,7 @@ struct ContentView: View {
                     location: capture.location
                         ?? LocationTracker.shared.latestLocation,
                     // 滤镜名写 EXIF，相册上滑信息卡快速对比
-                    filterName: capture.captureLabel
-                        ?? (currentAdj.originalMode
+                    filterName: (currentAdj.originalMode
                         ? "原片"
                         : "\(currentStock.cameraName) · \(currentStock.name)"
                             + " · 强度 \(Int((currentAdj.strength * 100).rounded()))%"),
@@ -3573,11 +3475,7 @@ struct ContentView: View {
                     .frame(width: 58, height: 58, alignment: .center)
                     .liquidGlass(cornerRadius: 999, interactive: true)
             }
-            .disabled(oily2Active)
-            .opacity(oily2Active ? 0.35 : 1)
-            .accessibilityLabel(oily2Active
-                ? "光圈（油润 2.0 开启时不可调）"
-                : "光圈 \(String(format: "ƒ/%.1f", adj.aperture))")
+            .accessibilityLabel("光圈 \(String(format: "ƒ/%.1f", adj.aperture))")
 
             Spacer()
             // 大快门：照片=白圆，视频=红圆录制键（录制中变方块）
@@ -3590,8 +3488,6 @@ struct ContentView: View {
                     showToast("定时已取消")
                 } else if timerSeconds > 0 {
                     startCountdown()
-                } else if oily2Active, !hasStorageForMultiFrame {
-                    showToast("存储空间不足，先清理再拍油润 2.0")
                 } else {
                     camera.capturePhoto()
                 }
@@ -3726,13 +3622,6 @@ struct ContentView: View {
             .accessibilityLabel("翻转摄像头")
         }
         .padding(.horizontal, 22)
-    }
-
-    private var hasStorageForMultiFrame: Bool {
-        let values = try? URL(fileURLWithPath: NSHomeDirectory())
-            .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        return (values?.volumeAvailableCapacityForImportantUsage ?? .max)
-            > 500_000_000
     }
 
     private func switchMode(_ mode: CaptureMode) {
@@ -4259,19 +4148,6 @@ struct ContentView: View {
                 .font(.caption).foregroundStyle(Color.appPrimaryText.opacity(0.6))
                 .fixedSize(horizontal: false, vertical: true)
             SharpeningToggle(isOn: $adj.sharpeningEnabled)
-            if !adj.sharpeningEnabled {
-                Toggle(isOn: $oily2Enabled) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("油润 2.0").font(.subheadline.bold())
-                        Text("多帧合成，干净油润；开时 Live/闪光/RAW/高像素/光圈/防抖自动关，关后恢复")
-                            .font(.caption2)
-                            .foregroundStyle(Color.appPrimaryText.opacity(0.6))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .tint(Color.sunset)
-                .accessibilityLabel("油润 2.0 多帧合成开关")
-            }
         }
     }
 
@@ -5142,8 +5018,7 @@ struct VersionNotesView: View {
             "编辑页图片再下移约 2mm、图框上下收紧，取消/保存与图片错开，底部导航两边完整不裁切",
             "对焦后曝光条整体缩小，双击恢复默认与自动收起不变",
         ]),
-        ("油润 2.0 与相册", [
-            "油润里新增「油润 2.0」开关：多帧合成（帧数按光线/温度/焦段自适应），干净油润；开时 Live/闪光/RAW/高像素/光圈/防抖自动关闭，关后恢复原设置；转视频/切预设/前置自动暂停，合成失败退回单帧不丢照片，相册信息标注多帧合成",
+        ("相册与光圈", [
             "APP 相册可删除（大图单删、多选/全选批量删，均含 Live/RAW 配对并确认），可导入系统照片加滤镜（原数据保 EXIF/HDR）",
             "新手引导卡垂直居中；编辑页图片按宽高比拟合居中下移、取消/保存独立行不压图；编辑参数页整页可上下滑（滑杆改原生方向判定）",
             "光圈虚化重做：深度+对焦点焦平面为主、抠图为辅，宽容差同平面物体全清，引导滤波细化边缘保发丝，深度不可靠时减弱不乱虚主体（人物/物体同一套）",
