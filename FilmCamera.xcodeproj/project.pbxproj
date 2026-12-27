@@ -15,6 +15,8 @@
 		BB0000000000000000000006 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000006 /* Assets.xcassets */; };
 		BB0000000000000000000007 /* EditView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000007 /* EditView.swift */; };
 		BB0000000000000000000008 /* LUTs in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000008 /* LUTs */; };
+		BB0000000000000000000009 /* GlassComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000009 /* GlassComponents.swift */; };
+		BB0000000000000000000010 /* CameraTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000010 /* CameraTypes.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -29,6 +31,8 @@
 		AA0000000000000000000008 /* LUTs */ = {isa = PBXFileReference; lastKnownFileType = folder; path = LUTs; sourceTree = "<group>"; };
 		CC0000000000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		CC0000000000000000000002 /* FilmCamera.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FilmCamera.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA0000000000000000000009 /* GlassComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassComponents.swift; sourceTree = "<group>"; };
+		AA0000000000000000000010 /* CameraTypes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraTypes.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -60,6 +64,8 @@
 				AA0000000000000000000004 /* FilmProcessor.swift */,
 				AA0000000000000000000005 /* PhotoSaver.swift */,
 				AA0000000000000000000007 /* EditView.swift */,
+				AA0000000000000000000010 /* CameraTypes.swift */,
+				AA0000000000000000000009 /* GlassComponents.swift */,
 				CC0000000000000000000001 /* Info.plist */,
 				AA0000000000000000000006 /* Assets.xcassets */,
 				AA0000000000000000000008 /* LUTs */,
@@ -152,6 +158,8 @@
 				BB0000000000000000000004 /* FilmProcessor.swift in Sources */,
 				BB0000000000000000000005 /* PhotoSaver.swift in Sources */,
 				BB0000000000000000000007 /* EditView.swift in Sources */,
+				BB0000000000000000000010 /* CameraTypes.swift in Sources */,
+				BB0000000000000000000009 /* GlassComponents.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
