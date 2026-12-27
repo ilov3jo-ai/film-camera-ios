@@ -147,9 +147,12 @@ struct LiquidGlassModifier: ViewModifier {
     /// 染色玻璃（选中/主操作）：落日橙 tint 的真玻璃，
     /// 不再实色填充盖住折射（续批二十四大玻璃）
     var tint: Color? = nil
+    /// 透明玻璃（拖动放大气泡）：clear 折射最强、几乎不
+    /// 染色不雾化，底下内容被透镜放大（续批二十七）
+    var clearGlass: Bool = false
     @available(iOS 26.0, *)
     private func makeGlass() -> Glass {
-        var glass: Glass = .regular
+        var glass: Glass = clearGlass ? .clear : .regular
         if let tint { glass = glass.tint(tint) }
         if interactive { glass = glass.interactive() }
         return glass
@@ -260,15 +263,57 @@ struct GlassIfModifier: ViewModifier {
 
 extension View {
     func liquidGlass(cornerRadius: CGFloat = 24, interactive: Bool = false,
-                     tint: Color? = nil) -> some View {
+                     tint: Color? = nil, clearGlass: Bool = false) -> some View {
         modifier(LiquidGlassModifier(cornerRadius: cornerRadius,
-                                     interactive: interactive, tint: tint))
+                                     interactive: interactive, tint: tint,
+                                     clearGlass: clearGlass))
     }
     func glassMorphID(_ id: String?, in namespace: Namespace.ID) -> some View {
         modifier(GlassMorphModifier(id: id, namespace: namespace))
     }
     func liquidGlassIf(_ enabled: Bool, cornerRadius: CGFloat = 999) -> some View {
         modifier(GlassIfModifier(enabled: enabled, cornerRadius: cornerRadius))
+    }
+}
+
+/// 拖动放大液态气泡（续批二十七，Fu 截图式）：按下选择器
+/// thumb 展开成大号透明玻璃圆泡，clear 玻璃折射底下胶囊、
+/// 泡内当前档标签放大显示（透镜感），边缘一圈色散高光；
+/// 拖动跟手、松手收缩消失。旧系统降级磨玻璃+描边，
+/// 放大标签仍在。纯视觉层不吃手势。
+struct LiquidDragBubble: View {
+    var diameter: CGFloat
+    var label: String
+    var fontSize: CGFloat
+    var body: some View {
+        ZStack {
+            Color.clear
+                .frame(width: diameter, height: diameter)
+                .liquidGlass(cornerRadius: diameter / 2,
+                             interactive: true, clearGlass: true)
+            // 色散边缘：青/品红/黄低透明角向渐变描边，
+            // 模拟透镜边缘的彩色折射光（截图气泡特征）
+            Circle()
+                .strokeBorder(
+                    AngularGradient(
+                        colors: [Color.cyan.opacity(0.55),
+                                 Color.magenta.opacity(0.35),
+                                 Color.yellow.opacity(0.45),
+                                 Color.cyan.opacity(0.55)],
+                        center: .center),
+                    lineWidth: 1.6)
+                .frame(width: diameter, height: diameter)
+            Circle()
+                .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.8)
+                .frame(width: diameter - 3, height: diameter - 3)
+            Text(label)
+                .font(.system(size: fontSize, weight: .bold))
+                .foregroundStyle(Color.sunset)
+                .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+        }
+        .frame(width: diameter, height: diameter)
+        .shadow(color: .black.opacity(0.3), radius: 12, y: 5)
+        .allowsHitTesting(false)
     }
 }
 
@@ -4039,21 +4084,37 @@ struct ContentView: View {
         return ZStack(alignment: .leading) {
             Color.clear.frame(width: width, height: item + 8)
                 .liquidGlassSurface(cornerRadius: 999, interactive: true)
-            // 液态 thumb：落日橙染色玻璃，拖动跟手、松手吸附
+            // 液态 thumb：落日橙染色玻璃，拖动跟手、松手吸附；
+            // 按下展开放大气泡时 thumb 退淡，气泡唱主角
             Color.clear.frame(width: item, height: item)
                 .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
                 .glassMorphID("selectedZoom", in: glassNamespace)
                 .scaleEffect(zoomDragX == nil ? 1.08 : 1.18)
+                .opacity(zoomDragX == nil ? 1 : 0.35)
                 .offset(x: (zoomDragX ?? restX) - item / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(stops.enumerated()), id: \.offset) { i, stop in
                     Text(stop == 0.5 ? ".5" : stop == 1 ? "1×" : "\(Int(stop))")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(i == activeIndex ? .black : Color.appPrimaryText)
+                        .opacity(zoomDragX != nil && i == activeIndex ? 0.2 : 1)
                         .frame(width: item, height: item)
                 }
             }
             .padding(.horizontal, pad)
+            // 放大液态气泡：按下展开大号透明玻璃泡折射胶囊，
+            // 泡内倍率放大，拖动跟手（续批二十七）
+            if let dragX = zoomDragX {
+                LiquidDragBubble(
+                    diameter: 86,
+                    label: stops[activeIndex] == 0.5 ? ".5"
+                        : stops[activeIndex] == 1 ? "1×"
+                        : "\(Int(stops[activeIndex]))",
+                    fontSize: 24)
+                    .offset(x: dragX - 43,
+                            y: -(86 - (item + 8)) / 2)
+                    .transition(.scale(scale: 0.5).combined(with: .opacity))
+            }
         }
         .frame(width: width, height: item + 8)
         .contentShape(Capsule())
@@ -4061,7 +4122,14 @@ struct ContentView: View {
             .onChanged { v in
                 guard camera.state == .running else { return }
                 let x = min(max(v.location.x, centers.first ?? 0), centers.last ?? width)
-                zoomDragX = x
+                // 首次按下弹簧展开气泡，拖动中直接跟手不带动画
+                if zoomDragX == nil {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.72)) {
+                        zoomDragX = x
+                    }
+                } else {
+                    zoomDragX = x
+                }
                 let idx = centers.indices.min(by: { abs(centers[$0] - x) < abs(centers[$1] - x) }) ?? 0
                 if idx != zoomDragIndex {
                     zoomDragIndex = idx
@@ -4340,6 +4408,7 @@ struct ContentView: View {
                 .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
                 .glassMorphID("selectedMode", in: glassNamespace)
                 .scaleEffect(modeDragX == nil ? 1.04 : 1.1)
+                .opacity(modeDragX == nil ? 1 : 0.35)
                 .offset(x: (modeDragX ?? centers[current]) - item / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(modes.enumerated()), id: \.offset) { i, mode in
@@ -4347,17 +4416,35 @@ struct ContentView: View {
                         .font(.subheadline.bold())
                         .foregroundStyle(i == activeIndex
                                          ? .black : Color.appPrimaryText.opacity(0.85))
+                        .opacity(modeDragX != nil && i == activeIndex ? 0.2 : 1)
                         .frame(width: item, height: height)
                 }
             }
             .padding(pad)
+            // 放大液态气泡：按下展开、拖动跟手、松手收缩
+            // 吸附切模式；泡心略上抬不压屏幕底（续批二十七）
+            if let dragX = modeDragX {
+                LiquidDragBubble(diameter: 94,
+                                 label: modes[activeIndex].rawValue,
+                                 fontSize: 22)
+                    .offset(x: dragX - 47,
+                            y: -(94 - (height + pad * 2)) / 2 - 8)
+                    .transition(.scale(scale: 0.5).combined(with: .opacity))
+            }
         }
         .frame(width: width, height: height + pad * 2)
         .contentShape(Capsule())
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { v in
                 let x = min(max(v.location.x, centers.first ?? 0), centers.last ?? width)
-                modeDragX = x
+                // 首次按下弹簧展开气泡，拖动中直接跟手不带动画
+                if modeDragX == nil {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.72)) {
+                        modeDragX = x
+                    }
+                } else {
+                    modeDragX = x
+                }
                 let idx = centers.indices.min(by: { abs(centers[$0] - x) < abs(centers[$1] - x) }) ?? current
                 if idx != modeDragIndex {
                     modeDragIndex = idx
@@ -5992,6 +6079,10 @@ struct VersionNotesView: View {
 
     /// 1.0.2：续批十一至二十合并（光圈景深、视频修复、稳定性、液态玻璃）
     private let sections102: [(String, [String])] = [
+        ("续批二十七", [
+            "变焦/模式拖动放大液态气泡：按下展开透明玻璃泡折射胶囊，档位标签放大",
+            "气泡跟手拖动、跨档轻震，松手收缩吸附；边缘色散彩边",
+        ]),
         ("续批二十六", [
             "变焦与模式胶囊可拖：液态 thumb 跟手横移，跨档轻震",
             "松手吸附最近档，点按照常；捏合变焦 thumb 同步跟随",
