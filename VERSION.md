@@ -1,5 +1,63 @@
 # Lumen Film 版本介绍
 
+## 1.0.2（2026-12-28，续批十一至二十合并，本批 36 项）
+
+续批十一（GPT 源码审查 P0/P1，待冒烟+真机）：
+1. Live 后 1.5 秒帧不再被阻断：按下时不关环形门控，+1.55 秒冻结快照后才关门控合成；静图按下瞬间物化拷贝；环形间隔 0.04→1/30 真 30fps；writer/pool/timing/copy 错误全记 BootLog。
+2. still-image-time 改独立定时元数据轨道（AVAssetWriterInputMetadataAdaptor，mdta 标识、值 -1、PTS=按下偏移），顶层同名项删除，导出透传保留定时轨道。
+3. 4K120 帧率硬筛选：区间不包含目标 fps 的 format 直接出局，无合格者 supported=false 明示且录制拦截，不静默降级冒充。
+4. HDR 模式拆分 SDR/HLG/Dolby Vision 8.4：声明 HLG 须 format 真支持 HLG_BT2020，DV 还须 10-bit，isVideoHDRSupported 单独为真不声明；HDR 元数据插入只给 DV。
+5. Live 震动 sensoryFeedback 与 generator 双路触发（设置开关控制），按下即震。
+
+续批十二（Fu 2026-12-28 光圈改回，待冒烟+真机）：
+6. 曝光按钮改回光圈按钮：照片档快门左侧 ƒ 钮（开虚化显示 ƒ 值变橙），点按呼出光圈横滑杆 ƒ/1.4/1.8/2/2.8/4/5.6/8/11/关（对数刻度档位吸附+触感），双击面板关闭虚化；EV/ISO/快门三杆曝光面板整删，点按对焦只对焦不再呼出曝光条。
+7. 光圈景深虚化管线恢复（best effort）：ƒ<16 时 photoOutput/settings 层按支持性开深度/人像抠图/语义 person 交付（关时恒关不占资源），回调提取视差深度与 matte 同方向/镜像变换随 CapturedPhoto 传递、裁切同步；FilmProcessor 成片掩膜虚化（抠图优先保主体、无抠图视差远景虚，半径/强度随 ƒ 对数缩放，掩膜羽化防硬边，颗粒前虚），预览不虚化保原生取景；原片直通仅光圈关时。设备不支持深度/抠图时成片不虚化（BootLog aperture aux 记录）。
+
+续批十三（Fu 光圈完整规格，待冒烟+真机）：
+8. 光圈档位 ƒ/1.4/1.8/2/2.8/4/5.6/8/关（删 ƒ/11），ƒ/8 轻微虚化；实时预览虚化：Vision 前景实例分割（人物/静物/宠物主体）约 8fps 后台跑 512 宽小图缓存掩膜，预览低清双层散景虚化，不加 DepthDataOutput 不碰采集管线（4K120/Live/RAW 不受影响），掩膜过期自动不虚防错位。
+9. 点按焦平面：成片用系统视差深度采样焦点邻域视差，同深度清晰、前后景按深度差渐虚，容差随 ƒ 增大景深变深；无焦点抠图优先、无抠图远景虚；双层散景+掩膜羽化防硬边/白边。静物靠真实深度不只人物分割。
+10. 拍后重调：深度/抠图降采样 PNG+拍摄 ƒ/焦点存 APP 相册同基名 .depth.json sidecar（删除一并清、不导出系统相册）；编辑页读回可重调光圈（参数面板 ƒ 滑杆），无 sidecar 明示「无深度数据，光圈不可调」不假装；编辑保存再存 sidecar。
+11. 对焦曝光小太阳恢复：点按对焦焦点框右侧竖滑杆调曝光补偿（原生式），双击归零，3.5 秒自动藏，拖动续时。
+
+续批十四（专业景深引擎深化，待冒烟+真机）：
+12. 连续深度场多层散景：视差经光学模型 CoC∝f²/N·|d-df|（等效焦距 EXIF 读回、焦平面视差点按采样或 matte 主体区估计、景深容差随 ƒ 增大）生成连续弥散圆场，4 层分带合成（半径随带 CoC、最大层圆盘散景高光成圆斑），不同距离虚化连续变化，不再主体/背景二值掩膜整图模糊；ƒ/8 轻虚、主体越远背景虚化越弱合光学。
+13. 边缘引导+前景遮挡：CoC 场经 CIGuidedFilter 以原图引导精修贴合发丝/肩部边缘，再叠 matte 主体保护压 CoC 防穿透光晕；合成先背景层后前景层，前景权重腐蚀收缩，前景散景不漫过主体。
+14. 非破坏 sidecar v2：存拍摄原文件（光圈开时）+深度（视差按最大值归一化存、读回乘回真实值，旧版 ×2.2 兼容）+抠图（不再缩放饱和）+光学参数（ƒ/焦点/等效焦距）；编辑保存原图深度原样带回。预览 matte 伪 CoC 走同一分层合成，ƒ 强弱与成片相对一致。
+
+续批十五（景深定点修复，待冒烟+真机）：
+15. 语义 matte 正确配置：MatteType 无 .person，改启用设备 available 的 hair/skin/teeth/glasses（sky 不启用、光圈关恒空、不支持自动降级），settings 恒为 output 已启用∩available 子集；portrait/语义 matte embeds 恒关（深度 embeds 关时 portrait 嵌入默认开可能被系统校验连带关交付）。回调语义 matte 取最大值并入 portrait 主体保护补发丝/皮肤/眼镜边缘，无 portrait 时仅深度路径作保护、不单独成掩膜误虚身体。
+16. 深度/matte 方向对齐：辅助图与照片同为存储方向，回调统一 applyingExifOrientation 转正（旧版 EXIF=6/8 时 matte 横置拉伸错位），EXIF=1/缺失走原兜底/镜像不双转；掩膜对齐成片宽高比不一致时居中裁切再缩放，不非等比拉伸。BootLog 记录 semanticMerged 与深度/matte/照片尺寸。
+17. 预览分割与锁：前景实例分割/人物分割错误与无实例分开处理（抛错记一次日志后降级、无实例正常降级），defer 嵌套锁保证 unlock 必执行不重复解锁。VideoHDRMode 为项目自定义枚举已注明，timing API 官方签名复核无误。
+
+续批十六（景深阶段二/三，待冒烟+真机）：
+18. 成片 Vision 主体兜底：无真实深度且无 Portrait Matte 时，成片此前直接返回原图（预览有虚化、成片没有）；现对成片原图跑 Vision 前景实例分割（人物/静物/宠物通用），失败/无实例降级人物分割 accurate，两套 API 不混用。真实深度/系统抠图优先，有则不重复分割。
+19. 遮罩不冒充深度：Vision 结果只作主体遮罩，虚化强度封顶 0.62、散景半径封顶真实深度路径的 65%，保护区微膨胀约长边 0.08% 防吃边，CoC 仍经 guided filter 边缘精修+4 层分带合成；覆盖率 <2% 或 >92% 拒绝，分割失败/无主体返回原图照常保存，不阻塞拍摄。
+20. 性能隔离：兜底只经 visionDepthFallback 显式开启（拍摄成片+编辑渲染/保存），Live 合成/视频逐帧/样片/缩略图默认关不逐帧跑 Vision；1280 长边小图分割、串行队列单飞、内容指纹单条缓存（编辑反复渲染不重复分割，失败也缓存）。BootLog 记录 final subject mask source/coverage。
+
+续批十七（Fu 2026-12-28 视频打开闪退，待冒烟+真机）：
+21. 视频打开闪退防御（头号嫌疑）：纯视频原生管线已卸下 videoOutput，但 applyVideoFormat 仍给卸下输出硬设 HDR 10-bit 预览像素格式（videoSettings），卸下/不支持的像素格式硬设抛 NSInvalidArgumentException；SDR 时恒 BGRA 无变化不下发所以此前不崩，HDR 选中后才触发。现预览像素格式统一走安全下发：输出不在会话内或格式不在 availableVideoPixelFormatTypes 内跳过记 BootLog，纯视频预览走预览层不消费帧无损，回照片/Live 重新挂上补设。同类隐患一并守：卸下 videoOutput 不再设 deliversPreviewSized、卸下 photoOutput 不再设 isLivePhotoCaptureEnabled/不读 maxPhotoDimensions 与 Live/RAW 能力、视频档换镜头跳过拍照 format 探针（不再写卸下输出 maxPhotoDimensions）。
+22. 格式不支持不再留非法会话：帧率硬筛选无合格者仍 supported=false 明示且录制拦截，但选安全预览 format（420、尺寸最接近、sRGB 优先）把会话置于合法状态，不再把 48MP 拍照 format 与 movieOutput 一起 commit；无安全 format 时 HDR 状态清零明示。BootLog 记录 safePreviewFallback 与 supported。
+23. 切视频其余异常面收紧：变焦钳进新 format 的 videoMaxZoomFactor（大变焦切 4K120 等上限更低 format 不残留越界 zoom，UI 倍数同步回落）；HDR 自动调整开关只在 format 真支持 HDR 时触碰；色彩空间只在变化时下发；sessionPreset 只在变化时改；movieOutput canAdd=false 记日志不硬加；原生预览层方向连接缺失/未启用/不支持时跳过不硬设。
+24. 录制设置键收紧：连接未启用或 movieOutput 不在会话时不下发编码设置；HEVC Main10 profile 只给杜比 8.4（纯 HLG 8-bit 硬下发 Main10 会抛异常），纯 HLG 只下发 HLG 色彩属性不冒充杜比；其余键仍逐键查 supportedOutputSettingsKeys。setPipelineMode 全程 BootLog（进入/提交前/提交后 outputs 与 supported），真机若仍崩可按日志定位卡在哪一步。
+
+续批十八（GPT 审查 P0 崩溃/竞态/闭环，待冒烟+真机）：
+25. Live 环形音频加锁：liveRingAudio 的 append/removeAll（音频回调）、filter 快照（captureLivePhoto 合成前）、removeAll（clearLiveRing）统一 stateLock 保护，并发读写不再竞态崩溃。
+26. 跨线程共享状态快照化：帧/音频回调不再逐字段直读会话队列写的 queueVideoHDRActive/currentPosition/queueMirrorFront/previewMirroredByConnection/queueFrontLandscapeSim/queueVideoMode/queueLiveMode/queueVideoFormat，改读不可变 FrameState 快照（会话队列在模式/格式/HDR/镜像/镜头/横图变更处整包发布）；apertureValue/captureAspect 改锁保护 backing（主线程写、会话/Live 队列读）；toggleRecording 停录派发会话队列，不再主线程直调 movieOutput.stopRecording。
+27. live-edit- 临时文件清理：编辑保存成功、取消/退出（保存进行中不删）、相册读图失败三处显式删除临时配对视频，clearCache 清理范围显式含 live-edit- 前缀，反复编辑不再累积占空间。
+28. 保存闭环三修：AppAlbum.saveAsync 与 PhotoSaver.AppAlbum.saveAsync 补 depthSidecar 参数透传（异步保存不再丢光圈深度 sidecar）；exportToSystem 与 delete/save 互斥——锁内先把主图+配对 MOV/DNG 快照复制到临时目录，释放锁后用快照导出（async 不整段持锁跨 await），并发删除/批量导出不踩文件，快照导出结束清理；embeddingMetadata 短路条件补全（相机/镜头/ISO/光圈/快门/MakerApple 全齐才跳过重编码，缺任一项只补缺失不覆盖）。
+
+续批十九（GPT 视频崩溃四步，待冒烟+真机）：
+29. 视频懒加载+守卫校验：新增 videoPipelineReady 就绪标志与管线代次，点击视频先占位（UI 显示「视频准备中…」、不绑定原生预览层、录制明示准备中），会话队列完成输出挂载/format/commit 后校验 device/输入/movieOutput/视频连接齐全才发布就绪；冷启动直点视频（未 configure）触发异步 start，configure 完成时按 queueVideoMode 一并挂 movie 输出并发布就绪；快速连切模式/格式凭代次丢弃旧完成回调，就绪态不串档。切视频格式同样先占位后校验。
+30. 切档重配收敛：退出视频 reconcile 不再 forceSearch；reconcile 在 wantLive=false（照片档 Live 已取消定版）时走快速定版直接 commit 发布，绝不跑最高 54 次探针搜索占会话队列拖黑预览；卸下 photoOutput/视频档/未配置时 reconcile 直接跳过不读卸下输出状态。
+31. 播放器与预览层销毁顺序：相册 Live 播放停止改为 pause→解绑 currentItem→撤播放层→置空 player；原生视频预览 dismantle 时先解绑 previewLayer.session 再回收视图；录制临时文件保存/失败/无权限各路径均清理（saveVideo defer 删除复核），clearCache 前缀含 video-/live-edit- 复核。
+32. 观察性日志：setPipelineMode deferred、videoPipeline ready 校验明细（inputs/movieInSession/连接 enabled/代次）、videoFormat committed、record blocked/aborted 原因、movie didFinish 文件大小与 error 全记 BootLog，复现时可定位卡在建输入、挂输出、连接还是写文件。
+
+续批二十（GPT 清单 P1/P2+液态玻璃，待冒烟+真机）：
+33. FilmProcessor 单槽位缓存升级小 LRU（容量 4）：HDR gain map 登记按基底尺寸分键、成片输入/输出配对按输出对象身份分键、成片 Vision 主体掩膜按内容指纹分键；并发渲染/后台保存/多图交替编辑不再后一次覆盖前一次串图，登记 nil 只清同尺寸防无 HDR 图串用上一张 gain map。
+34. 相册信息卡按需读元数据：PhotoInfo 改 CGImageSourceCreateWithURL 只读 EXIF/gain map 存在性，不再 Data(contentsOf:) 整张 24/48MP 原图进内存，左右滑内存不抖；参数/设备/时间/位置/滤镜统一走 PhotoSaver.ShootingInfo 解析（新增 URL/source 两入口），与编辑/水印/导出同一口径。批量导出 exportSelectedToSystem 标 @MainActor，toast/进度/选中集全主线程更新，await 挂起不阻塞 UI。
+35. 死代码清理+直通放宽：照片档 Live 探针整删（最高 54 次 format 搜索、probeFinalConfiguration、麦克风挂载/权限请求、防抖重申、applyFormat 逐候选试 Live），reconcile 只做仍需要的定版（像素档 format 应用/回退、ProRAW 同步、质量优先、Live 恒关、连接方向）；深度/抠图交付配置从旧探针抽出 configureDepthDelivery 保留，拍照前每次 reconcile 按当前光圈刷新，光圈景深不受清理影响。编辑原片直通不再要求 sharpeningEnabled，关过锐化切回原片不无谓重编码。
+36. 液态玻璃按钮组：新增 LiquidGlassContainer（iOS 26 GlassEffectContainer、旧系统透传），只包顶栏/底栏/变焦浮层/相册顶底栏/看图 chrome/编辑顶栏按钮组（spacing 小控融合距离），顶栏按钮补 interactive glassEffect；不包主界面/取景/快门（原生环不变形）/相册网格角标（性能红线），旧系统 ultraThinMaterial 兜底不变。
+
 ## 1.0.1（2026-12-27 打磨批，本批 18 项）
 
 1. 点选按钮过渡动画补齐：统一弹簧过渡 + 按压轻缩回弹，选中态/菜单/预设/风格/相机/页签平滑切换，不碰滑杆与下滑横滑手势。
@@ -112,13 +170,6 @@
 79. Live 震动改策略（Fu 定版）：touch down 即震（ButtonStyle isPressed 上报，不依赖 DragGesture 与 Button 手势竞争），长按触发合成后定时双震收尾。
 80. AI 构图仅研究记录（docs/ai-composition-research.md），未加功能。
 
-续批十一（同 1.0.1，GPT 源码审查 P0/P1，待冒烟+真机）：
-81. Live 后 1.5 秒帧不再被阻断：按下时不关环形门控，+1.55 秒冻结快照后才关门控合成；静图按下瞬间物化拷贝；环形间隔 0.04→1/30 真 30fps；writer/pool/timing/copy 错误全记 BootLog。
-82. still-image-time 改独立定时元数据轨道（AVAssetWriterInputMetadataAdaptor，mdta 标识、值 -1、PTS=按下偏移），顶层同名项删除，导出透传保留定时轨道。
-83. 4K120 帧率硬筛选：区间不包含目标 fps 的 format 直接出局，无合格者 supported=false 明示且录制拦截，不静默降级冒充。
-84. HDR 模式拆分 SDR/HLG/Dolby Vision 8.4：声明 HLG 须 format 真支持 HLG_BT2020，DV 还须 10-bit，isVideoHDRSupported 单独为真不声明；HDR 元数据插入只给 DV。
-85. Live 震动 sensoryFeedback 与 generator 双路触发（设置开关控制），按下即震。
-
 ## 1.0.0（初版，此前全部修改合并去重）
 
 原 1.0.1 大批次、1.0.2 全批优化、1.0.3 界面收尾及各续批的修改内容重复合并如下，只记最终形态。
@@ -158,28 +209,3 @@
 - 大图左右滑动看图（原生横向分页）、放大拖动平移、空白处下拉返回拍摄；上滑信息卡：滤镜名置顶 + 文件/尺寸/时间/ISO焦距EV光圈快门/设备/位置，保存时滤镜名写 EXIF 随文件走，开着卡左右滑跟随刷新快速对比，顶栏 ⓘ 也可开。
 - 批量多选导出系统相册（含 Live/RAW 配对）；原片照片进编辑选滤镜/调强度即套用；缩略图/大图内存缓存，滚动不卡。
 - 权限开关与系统授权同步：设置「权限」卡相册/地理位置，未授权打开弹系统授权、已拒绝提示去系统设置，从系统设置回来自动刷新状态。
-
-续批十二（同 1.0.1，Fu 2026-12-28 光圈改回，待冒烟+真机）：
-86. 曝光按钮改回光圈按钮：照片档快门左侧 ƒ 钮（开虚化显示 ƒ 值变橙），点按呼出光圈横滑杆 ƒ/1.4/1.8/2/2.8/4/5.6/8/11/关（对数刻度档位吸附+触感），双击面板关闭虚化；EV/ISO/快门三杆曝光面板整删，点按对焦只对焦不再呼出曝光条。
-87. 光圈景深虚化管线恢复（best effort）：ƒ<16 时 photoOutput/settings 层按支持性开深度/人像抠图/语义 person 交付（关时恒关不占资源），回调提取视差深度与 matte 同方向/镜像变换随 CapturedPhoto 传递、裁切同步；FilmProcessor 成片掩膜虚化（抠图优先保主体、无抠图视差远景虚，半径/强度随 ƒ 对数缩放，掩膜羽化防硬边，颗粒前虚），预览不虚化保原生取景；原片直通仅光圈关时。设备不支持深度/抠图时成片不虚化（BootLog aperture aux 记录）。
-
-续批十三（同 1.0.1，Fu 光圈完整规格，待冒烟+真机）：
-88. 光圈档位 ƒ/1.4/1.8/2/2.8/4/5.6/8/关（删 ƒ/11），ƒ/8 轻微虚化；实时预览虚化：Vision 前景实例分割（人物/静物/宠物主体）约 8fps 后台跑 512 宽小图缓存掩膜，预览低清双层散景虚化，不加 DepthDataOutput 不碰采集管线（4K120/Live/RAW 不受影响），掩膜过期自动不虚防错位。
-89. 点按焦平面：成片用系统视差深度采样焦点邻域视差，同深度清晰、前后景按深度差渐虚，容差随 ƒ 增大景深变深；无焦点抠图优先、无抠图远景虚；双层散景+掩膜羽化防硬边/白边。静物靠真实深度不只人物分割。
-90. 拍后重调：深度/抠图降采样 PNG+拍摄 ƒ/焦点存 APP 相册同基名 .depth.json sidecar（删除一并清、不导出系统相册）；编辑页读回可重调光圈（参数面板 ƒ 滑杆），无 sidecar 明示「无深度数据，光圈不可调」不假装；编辑保存再存 sidecar。
-91. 对焦曝光小太阳恢复：点按对焦焦点框右侧竖滑杆调曝光补偿（原生式），双击归零，3.5 秒自动藏，拖动续时。
-
-续批十四（同 1.0.1，专业景深引擎深化，待冒烟+真机）：
-92. 连续深度场多层散景：视差经光学模型 CoC∝f²/N·|d-df|（等效焦距 EXIF 读回、焦平面视差点按采样或 matte 主体区估计、景深容差随 ƒ 增大）生成连续弥散圆场，4 层分带合成（半径随带 CoC、最大层圆盘散景高光成圆斑），不同距离虚化连续变化，不再主体/背景二值掩膜整图模糊；ƒ/8 轻虚、主体越远背景虚化越弱合光学。
-93. 边缘引导+前景遮挡：CoC 场经 CIGuidedFilter 以原图引导精修贴合发丝/肩部边缘，再叠 matte 主体保护压 CoC 防穿透光晕；合成先背景层后前景层，前景权重腐蚀收缩，前景散景不漫过主体。
-94. 非破坏 sidecar v2：存拍摄原文件（光圈开时）+深度（视差按最大值归一化存、读回乘回真实值，旧版 ×2.2 兼容）+抠图（不再缩放饱和）+光学参数（ƒ/焦点/等效焦距）；编辑保存原图深度原样带回。预览 matte 伪 CoC 走同一分层合成，ƒ 强弱与成片相对一致。
-
-续批十五（同 1.0.1，景深定点修复，待冒烟+真机）：
-95. 语义 matte 正确配置：MatteType 无 .person，改启用设备 available 的 hair/skin/teeth/glasses（sky 不启用、光圈关恒空、不支持自动降级），settings 恒为 output 已启用∩available 子集；portrait/语义 matte embeds 恒关（深度 embeds 关时 portrait 嵌入默认开可能被系统校验连带关交付）。回调语义 matte 取最大值并入 portrait 主体保护补发丝/皮肤/眼镜边缘，无 portrait 时仅深度路径作保护、不单独成掩膜误虚身体。
-96. 深度/matte 方向对齐：辅助图与照片同为存储方向，回调统一 applyingExifOrientation 转正（旧版 EXIF=6/8 时 matte 横置拉伸错位），EXIF=1/缺失走原兜底/镜像不双转；掩膜对齐成片宽高比不一致时居中裁切再缩放，不非等比拉伸。BootLog 记录 semanticMerged 与深度/matte/照片尺寸。
-97. 预览分割与锁：前景实例分割/人物分割错误与无实例分开处理（抛错记一次日志后降级、无实例正常降级），defer 嵌套锁保证 unlock 必执行不重复解锁。VideoHDRMode 为项目自定义枚举已注明，timing API 官方签名复核无误。
-
-续批十六（同 1.0.1，景深阶段二/三，待冒烟+真机）：
-98. 成片 Vision 主体兜底：无真实深度且无 Portrait Matte 时，成片此前直接返回原图（预览有虚化、成片没有）；现对成片原图跑 Vision 前景实例分割（人物/静物/宠物通用），失败/无实例降级人物分割 accurate，两套 API 不混用。真实深度/系统抠图优先，有则不重复分割。
-99. 遮罩不冒充深度：Vision 结果只作主体遮罩，虚化强度封顶 0.62、散景半径封顶真实深度路径的 65%，保护区微膨胀约长边 0.08% 防吃边，CoC 仍经 guided filter 边缘精修+4 层分带合成；覆盖率 <2% 或 >92% 拒绝，分割失败/无主体返回原图照常保存，不阻塞拍摄。
-100. 性能隔离：兜底只经 visionDepthFallback 显式开启（拍摄成片+编辑渲染/保存），Live 合成/视频逐帧/样片/缩略图默认关不逐帧跑 Vision；1280 长边小图分割、串行队列单飞、内容指纹单条缓存（编辑反复渲染不重复分割，失败也缓存）。BootLog 记录 final subject mask source/coverage。
