@@ -1157,10 +1157,13 @@ final class CameraManager: NSObject, ObservableObject {
             wantDepth && photoOutput.isDepthDataDeliverySupported
         photoOutput.isPortraitEffectsMatteDeliveryEnabled =
             wantDepth && photoOutput.isPortraitEffectsMatteDeliverySupported
-        photoOutput.enabledSemanticSegmentationMatteTypes = wantDepth
-            ? photoOutput.availableSemanticSegmentationMatteTypes
-                .filter { $0 == .person }
-            : []
+        if wantDepth,
+           photoOutput.availableSemanticSegmentationMatteTypes
+            .contains(.person) {
+            photoOutput.enabledSemanticSegmentationMatteTypes = [.person]
+        } else {
+            photoOutput.enabledSemanticSegmentationMatteTypes = []
+        }
         applyConnectionSettings()
         applyStabilization(probeLevel, notify: false, quiet: true)
         // 关键：supported 反映已提交的管线。旧版在 begin/commit
@@ -2223,9 +2226,10 @@ final class CameraManager: NSObject, ObservableObject {
             settings.isPortraitEffectsMatteDeliveryEnabled =
                 wantDepth
                 && self.photoOutput.isPortraitEffectsMatteDeliveryEnabled
-            settings.enabledSemanticSegmentationMatteTypes = wantDepth
+            settings.enabledSemanticSegmentationMatteTypes =
+                wantDepth
                 ? self.photoOutput.enabledSemanticSegmentationMatteTypes
-                : []
+                : [AVSemanticSegmentationMatte.MatteType]()
             BootLog.write("capture aperture=\(self.apertureValue) depth=\(settings.isDepthDataDeliveryEnabled) matte=\(settings.isPortraitEffectsMatteDeliveryEnabled) semantic=\(settings.enabledSemanticSegmentationMatteTypes.count)")
             if self.expectingLive {
                 let url = FileManager.default.temporaryDirectory
@@ -2542,7 +2546,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         if let matte = photo.portraitEffectsMatte {
             pendingMatteImage = orientAux(
                 CIImage(cvPixelBuffer: matte.mattingImage))
-        } else if let matte = photo.semanticSegmentationMattes[.person] {
+        } else if let matte = photo.semanticSegmentationMatte(for: .person) {
             pendingMatteImage = orientAux(
                 CIImage(cvPixelBuffer: matte.mattingImage))
         }
@@ -2808,7 +2812,7 @@ extension CameraManager {
         // 优先级：帧率区间真包含 > 尺寸精确 > HDR > 色彩。
         func bestCandidate()
             -> (format: AVCaptureDevice.Format, hdr: Bool,
-                score: Double)? {
+                mode: VideoHDRMode, score: Double)? {
             var best: (format: AVCaptureDevice.Format, hdr: Bool,
                        mode: VideoHDRMode, score: Double)?
             for format in device.formats {
@@ -3782,10 +3786,12 @@ extension CameraManager {
                 guard entryCount > 0 else { continue }
                 var timings = [CMSampleTimingInfo](
                     repeating: CMSampleTimingInfo(), count: entryCount)
-                let timingStatus =
+                let timingStatus = timings.withUnsafeMutableBufferPointer {
                     CMSampleBufferGetSampleTimingInfoArray(
                         item.buffer, entryCount: entryCount,
-                        timingArrayOut: &timings, entriesNeededOut: nil)
+                        timingArrayOut: $0.baseAddress,
+                        entriesNeededOut: nil)
+                }
                 guard timingStatus == noErr else {
                     BootLog.write("live audio timing failed status=\(timingStatus)")
                     continue
