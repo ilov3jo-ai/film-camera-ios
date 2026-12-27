@@ -2854,11 +2854,13 @@ extension CameraManager {
             // 避免 min>max 的中间态越界抛异常
             var duration = CMTime(seconds: 1 / option.fps,
                                   preferredTimescale: 600)
-            if CMTimeCompare(duration, range.minFrameDuration) < 0 {
-                duration = range.minFrameDuration
-            }
-            if CMTimeCompare(duration, range.maxFrameDuration) > 0 {
-                duration = range.maxFrameDuration
+            if let range {
+                if CMTimeCompare(duration, range.minFrameDuration) < 0 {
+                    duration = range.minFrameDuration
+                }
+                if CMTimeCompare(duration, range.maxFrameDuration) > 0 {
+                    duration = range.maxFrameDuration
+                }
             }
             device.activeVideoMinFrameDuration = .invalid
             device.activeVideoMaxFrameDuration = .invalid
