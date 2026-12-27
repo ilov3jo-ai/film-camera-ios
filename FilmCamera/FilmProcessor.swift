@@ -443,20 +443,16 @@ final class FilmProcessor {
             if let acc = accumulator {
                 // 增量平均：acc + (frame-acc)/n，逐帧渲染防图爆炸
                 let n = CGFloat(accepted)
-                let scaledFrame = aligned.applyingFilter("CIColorMatrix",
+                // 增量平均用 SourceOver：前景 alpha=1/n，
+                // 结果 = frame/n + acc*(1-1/n)，alpha 恒 1。
+                // 旧版双缩放 RGB+alpha 再 AdditionCompositing，
+                // 预乘 alpha 把亮度逐帧乘小，成片黑成一团
+                // （Fu 2026-12-27 真机样张）。
+                let frameAlpha = aligned.applyingFilter("CIColorMatrix",
                     parameters: [
-                        "inputRVector": CIVector(x: 1 / n, y: 0, z: 0, w: 0),
-                        "inputGVector": CIVector(x: 0, y: 1 / n, z: 0, w: 0),
-                        "inputBVector": CIVector(x: 0, y: 0, z: 1 / n, w: 0),
                         "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1 / n)])
-                let scaledAcc = acc.applyingFilter("CIColorMatrix",
-                    parameters: [
-                        "inputRVector": CIVector(x: (n - 1) / n, y: 0, z: 0, w: 0),
-                        "inputGVector": CIVector(x: 0, y: (n - 1) / n, z: 0, w: 0),
-                        "inputBVector": CIVector(x: 0, y: 0, z: (n - 1) / n, w: 0),
-                        "inputAVector": CIVector(x: 0, y: 0, z: 0, w: (n - 1) / n)])
-                let sum = scaledFrame.applyingFilter("CIAdditionCompositing",
-                    parameters: [kCIInputBackgroundImageKey: scaledAcc])
+                let sum = frameAlpha.applyingFilter("CISourceOverCompositing",
+                    parameters: [kCIInputBackgroundImageKey: acc])
                     .cropped(to: extent)
                 guard let cg = context.createCGImage(sum, from: extent)
                 else { continue }

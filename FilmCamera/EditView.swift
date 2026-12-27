@@ -1455,6 +1455,7 @@ private struct PhotoViewerView: View {
                         } else {
                             Label("保存到系统相册", systemImage: "square.and.arrow.down")
                                 .font(.headline).foregroundStyle(Color.appPrimaryText)
+                                .lineLimit(1).minimumScaleFactor(0.8).fixedSize(horizontal: true, vertical: false)
                         }
                     }
                     .padding(.horizontal, 22).padding(.vertical, 13)
