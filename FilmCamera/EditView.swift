@@ -97,8 +97,10 @@ struct EditView: View {
             // 省出的高度回给图片，图片仍占大头
             let spacing: CGFloat = 6
             let tabHeight: CGFloat = 48
-            let bottomGap: CGFloat = 4
-            let imageTopOffset: CGFloat = 12
+            let bottomGap: CGFloat = 10
+            // 图片再下移约 2mm（+6pt），图框上下各收 6pt：
+            // 顶部下移、底部上收，省出高度给底部间距，导航不被挤
+            let imageTopOffset: CGFloat = 18
             let contentHeight = max(0, geo.size.height
                                         - geo.safeAreaInsets.top
                                         - geo.safeAreaInsets.bottom)
@@ -107,10 +109,10 @@ struct EditView: View {
             let panelHeight = max(112, min(176, contentHeight * 0.218))
             let previewHeight = max(160, contentHeight - panelHeight
                                         - tabHeight - spacing * 2 - bottomGap
-                                        - imageTopOffset)
+                                        - imageTopOffset - 6)
             ZStack {
-                LinearGradient(colors: [Color(red: 0.05, green: 0.05, blue: 0.09),
-                                        Color(red: 0.02, green: 0.02, blue: 0.04)],
+                LinearGradient(colors: [Color.appBackground,
+                                        Color.appPanel],
                                startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea()
                 VStack(spacing: spacing) {
@@ -120,10 +122,12 @@ struct EditView: View {
                             // 顶栏固定锚在预览顶部并整体下移：取消/
                             // 保存/风格标题都不压状态栏，切换面板/
                             // 调色盘/滚动不参与布局、永不移动
+                            // 图片下移后取消/保存相对图框上错 6pt，
+                            // 与图片错开不压图、位置仍协调好点
                             topBar
                                 .frame(height: 46)
-                                .padding(.horizontal, 12)
-                                .padding(.top, 40)
+                                .padding(.horizontal, 4)
+                                .padding(.top, 34)
                         }
                         .zIndex(10)
                     panel(height: panelHeight)
@@ -160,7 +164,7 @@ struct EditView: View {
     private var topBar: some View {
         ZStack {
             Text(showsPalette && panelTab == .style ? "自定义" : panelTab.label)
-                .font(.footnote.bold()).foregroundStyle(.white.opacity(0.85))
+                .font(.footnote.bold()).foregroundStyle(Color.appPrimaryText.opacity(0.85))
                 .lineLimit(1).minimumScaleFactor(0.8)
                 .frame(maxWidth: 140)
                 .id(showsPalette && panelTab == .style ? "自定义" : panelTab.label)
@@ -173,7 +177,7 @@ struct EditView: View {
                         dismiss()
                     }
                 } label: {
-                    Text("取消").font(.footnote.bold()).foregroundStyle(.white)
+                    Text("取消").font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
                         .lineLimit(1)
                         .frame(width: 68, height: 38)
                         .contentShape(Capsule())
@@ -258,7 +262,7 @@ struct EditView: View {
                     bigTitleUsesCameraName: true)
                 // 模拟强度只留这一处入口（调整页的重复行已删）
                 HStack(spacing: 8) {
-                    Text("模拟强度").font(.footnote).foregroundStyle(.white)
+                    Text("模拟强度").font(.footnote).foregroundStyle(Color.appPrimaryText)
                         .lineLimit(1).minimumScaleFactor(0.8)
                         .frame(width: 68, alignment: .leading)
                     GuardedSlider(value: Binding(
@@ -270,7 +274,7 @@ struct EditView: View {
                     Text("\(Int((min(max(adj.strength, 0), 1) * 100).rounded()))")
                         .font(.caption2.monospacedDigit())
                         .lineLimit(1)
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(Color.appPrimaryText.opacity(0.75))
                         .frame(width: 32, alignment: .trailing)
                 }
                 .frame(height: 28)
@@ -285,7 +289,7 @@ struct EditView: View {
                     Label("将保存两张：胶片成片 + RAW 原片（无效果，可后期重调）",
                           systemImage: "doc.on.doc")
                         .font(.footnote)
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.appPrimaryText)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 12).padding(.vertical, 9)
@@ -307,7 +311,7 @@ struct EditView: View {
                     .resizable().scaledToFit()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ProgressView().tint(.white)
+                ProgressView().tint(Color.appPrimaryText)
             }
         }
         .overlay {
@@ -331,12 +335,12 @@ struct EditView: View {
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(.white.opacity(0.18), lineWidth: 1))
+                .strokeBorder(Color.appPrimaryText.opacity(0.18), lineWidth: 1))
         .overlay(alignment: .bottomLeading) {
             Text(adj.originalMode
                  ? (adj.sharpeningEnabled ? "原生 · 无模拟" : "油润 · 无模拟")
                  : "\(stock.cameraName) · \(stock.name)")
-                .font(.caption2.bold()).foregroundStyle(.white)
+                .font(.caption2.bold()).foregroundStyle(Color.appPrimaryText)
                 .lineLimit(1).minimumScaleFactor(0.7)
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .liquidGlass(cornerRadius: 999)
@@ -345,7 +349,7 @@ struct EditView: View {
         .overlay(alignment: .top) {
             if let toast {
                 Text(toast)
-                    .font(.caption).foregroundStyle(.white)
+                    .font(.caption).foregroundStyle(Color.appPrimaryText)
                     .lineLimit(2).multilineTextAlignment(.center)
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .liquidGlass(cornerRadius: 999)
@@ -361,7 +365,7 @@ struct EditView: View {
         // 玻璃底与内边距由固定高度面板容器统一提供，这里只排内容
         VStack(alignment: .leading, spacing: 8) {
             Label("质感", systemImage: "camera.aperture")
-                .font(.footnote.bold()).foregroundStyle(.white)
+                .font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
                 .lineLimit(1)
             TextureControlsView(adj: $adj)
         }
@@ -387,11 +391,11 @@ struct EditView: View {
             paramRow("光圈", value: $adj.aperture, range: 1.4...16,
                      format: { String(format: "ƒ/%.1f", $0) },
                      resetValue: FilmAdjustments().aperture)
-            Divider().overlay(.white.opacity(0.15)).padding(.vertical, 3)
+            Divider().overlay(Color.appFill.opacity(0.15)).padding(.vertical, 3)
             paramRow("Halation", value: $adj.halation, range: 0...1, format: percent)
             paramRow("暗角", value: $adj.vignette, range: 0...1, format: percent)
             paramRow("漏光", value: $adj.lightLeak, range: 0...1, format: percent)
-            Divider().overlay(.white.opacity(0.15)).padding(.vertical, 3)
+            Divider().overlay(Color.appFill.opacity(0.15)).padding(.vertical, 3)
             Button {
                 adj = FilmAdjustments()
                 Haptics.impact(.medium)
@@ -404,7 +408,7 @@ struct EditView: View {
             .frame(height: 30)
             .padding(.top, 2)
         }
-        .foregroundStyle(.white)
+        .foregroundStyle(Color.appPrimaryText)
     }
 
     private func percent(_ v: Double) -> String {
@@ -426,7 +430,7 @@ struct EditView: View {
             Text(format(value.wrappedValue))
                 .font(.caption2.monospacedDigit())
                 .lineLimit(1).minimumScaleFactor(0.8)
-                .foregroundStyle(.white.opacity(0.75))
+                .foregroundStyle(Color.appPrimaryText.opacity(0.75))
                 .frame(width: 46, alignment: .trailing)
             if let resetValue {
                 Button {
@@ -436,7 +440,7 @@ struct EditView: View {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(abs(value.wrappedValue - resetValue) < 0.01
-                                         ? .white.opacity(0.35) : Color.sunset)
+                                         ? Color.appPrimaryText.opacity(0.35) : Color.sunset)
                         .frame(width: 28, height: 28)
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
@@ -465,7 +469,7 @@ struct EditView: View {
             }
             let processed = FilmProcessor.shared.process(
                 image, stock: currentStock, adj: currentAdj, cubeLUT: lut, seed: 42,
-                depth: capture.depthImage, portraitMatte: capture.portraitMatteImage, hairMatte: capture.hairMatteImage, glassesMatte: capture.glassesMatteImage)
+                depth: capture.depthImage, portraitMatte: capture.portraitMatteImage, hairMatte: capture.hairMatteImage, glassesMatte: capture.glassesMatteImage, focusPoint: capture.focusPoint)
             guard !Task.isCancelled,
                   let cg = FilmProcessor.shared.context.createCGImage(
                     processed, from: processed.extent) else { return }
@@ -488,9 +492,40 @@ struct EditView: View {
         // RAW 模式必存原片：编辑只生成新成片，RAW 数据原样保存、永不被覆盖
         let rawData = capture.rawData
         Task.detached(priority: .userInitiated) {
+            // 编辑页原生无修改（未选滤镜/水印/光圈、未裁切、
+            // 无 RAW 底图差异）直通原文件，不重编码掉画质
+            if currentAdj.originalMode, currentAdj.sharpeningEnabled,
+               currentAdj.markStyle == .off, currentAdj.aperture >= 7.9,
+               capture.rawData == nil,
+               capture.originalDataIsDisplayReady,
+               let originalData = capture.originalData,
+               base.extent.size == capture.orientedImage.extent.size {
+                do {
+                    let needsGPS = PhotoSaver.gpsLocation(
+                        from: originalData) == nil
+                    _ = try PhotoSaver.AppAlbum.save(
+                        jpeg: originalData, rawData: nil,
+                        liveMovieURL: liveURL,
+                        location: needsGPS ? capture.location : nil,
+                        filterName: nil, metadata: nil)
+                    await MainActor.run {
+                        isSaving = false
+                        Haptics.success()
+                        toast = "已保存到 APP 内相册，可在相册页导出"
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 0.9) { dismiss() }
+                    }
+                } catch {
+                    await MainActor.run {
+                        isSaving = false
+                        toast = "保存失败：\(error.localizedDescription)"
+                    }
+                }
+                return
+            }
             let processed = FilmProcessor.shared.process(
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
-                seed: CGFloat.random(in: 0...100), depth: capture.depthImage, portraitMatte: capture.portraitMatteImage, hairMatte: capture.hairMatteImage, glassesMatte: capture.glassesMatteImage)
+                seed: CGFloat.random(in: 0...100), depth: capture.depthImage, portraitMatte: capture.portraitMatteImage, hairMatte: capture.hairMatteImage, glassesMatte: capture.glassesMatteImage, focusPoint: capture.focusPoint)
             guard let jpeg = MarkExportRenderer.jpeg(processed: processed,
                                                      adj: currentAdj) else {
                 await MainActor.run {
@@ -606,7 +641,7 @@ struct AlbumView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            Color.appBackground.ignoresSafeArea()
             VStack(spacing: 12) {
                 header
                 content
@@ -614,7 +649,7 @@ struct AlbumView: View {
                     selectionBar
                 }
                 if let toast {
-                    Text(toast).font(.footnote).foregroundStyle(.white.opacity(0.85))
+                    Text(toast).font(.footnote).foregroundStyle(Color.appPrimaryText.opacity(0.85))
                         .lineLimit(2).multilineTextAlignment(.center)
                         .padding(.horizontal, 20)
                 }
@@ -660,7 +695,7 @@ struct AlbumView: View {
                 Button {
                     exitSelection()
                 } label: {
-                    Text("取消").font(.footnote.bold()).foregroundStyle(.white)
+                    Text("取消").font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
                         .lineLimit(1)
                         .frame(width: 64, height: 38)
                         .liquidGlass(cornerRadius: 999, interactive: true)
@@ -670,10 +705,10 @@ struct AlbumView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(selectedPaths.isEmpty
                          ? "选择照片" : "已选 \(selectedPaths.count) 张")
-                        .font(.headline).foregroundStyle(.white)
+                        .font(.headline).foregroundStyle(Color.appPrimaryText)
                         .lineLimit(1)
                     Text("含 Live/RAW 配对文件一并导出")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.55))
+                        .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.55))
                         .lineLimit(1).minimumScaleFactor(0.8)
                 }
                 Spacer()
@@ -681,7 +716,7 @@ struct AlbumView: View {
                     toggleSelectAll()
                 } label: {
                     Text(allSelected ? "取消全选" : "全选")
-                        .font(.footnote.bold()).foregroundStyle(.white)
+                        .font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
                         .lineLimit(1)
                         .frame(width: 76, height: 38)
                         .liquidGlass(cornerRadius: 999, interactive: true)
@@ -693,15 +728,15 @@ struct AlbumView: View {
                     dismiss()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 15, weight: .bold)).foregroundStyle(.white)
+                        .font(.system(size: 15, weight: .bold)).foregroundStyle(Color.appPrimaryText)
                         .frame(width: 38, height: 38)
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
                 .accessibilityLabel("关闭相册")
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("APP 相册").font(.headline).foregroundStyle(.white)
+                    Text("APP 相册").font(.headline).foregroundStyle(Color.appPrimaryText)
                     Text("照片先存这里，点大图可保存到系统相册或编辑")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.55))
+                        .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.55))
                         .lineLimit(1).minimumScaleFactor(0.8)
                 }
                 Spacer()
@@ -709,7 +744,7 @@ struct AlbumView: View {
                     isSelecting = true
                     toast = nil
                 } label: {
-                    Text("选择").font(.footnote.bold()).foregroundStyle(.white)
+                    Text("选择").font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
                         .lineLimit(1)
                         .frame(width: 64, height: 38)
                         .liquidGlass(cornerRadius: 999, interactive: true)
@@ -826,16 +861,16 @@ struct AlbumView: View {
     @ViewBuilder private var content: some View {
         if isLoading {
             Spacer()
-            ProgressView().tint(.white)
+            ProgressView().tint(Color.appPrimaryText)
             Spacer()
         } else if items.isEmpty {
             Spacer()
             VStack(spacing: 14) {
                 Image(systemName: "photo.on.rectangle.angled")
                     .font(.system(size: 44, weight: .light))
-                    .foregroundStyle(.white.opacity(0.8))
+                    .foregroundStyle(Color.appPrimaryText.opacity(0.8))
                 Text("APP 相册还没有照片，拍一张会先存到这里")
-                    .font(.subheadline).foregroundStyle(.white.opacity(0.85))
+                    .font(.subheadline).foregroundStyle(Color.appPrimaryText.opacity(0.85))
                     .multilineTextAlignment(.center)
             }
             .padding(28)
@@ -984,7 +1019,9 @@ struct AlbumView: View {
                     // 原图 EXIF GPS 读回，编辑保存时写回新成片
                     location: PhotoSaver.gpsLocation(from: data),
                     // 原图相机/镜头参数读回，编辑保存不丢
-                    metadata: PhotoSaver.imageProperties(from: data) ?? [:])
+                    metadata: PhotoSaver.imageProperties(from: data) ?? [:],
+                    originalData: data,
+                    originalDataIsDisplayReady: true)
             }
         }
     }
@@ -1003,7 +1040,7 @@ private struct AlbumThumbnailView: View {
     @State private var hasLive = false
 
     var body: some View {
-        Color.white.opacity(0.08)
+        Color.appFill.opacity(0.08)
             .aspectRatio(1, contentMode: .fit)
             .overlay {
                 if let image {
@@ -1011,14 +1048,14 @@ private struct AlbumThumbnailView: View {
                         .resizable().scaledToFill()
                 } else {
                     Image(systemName: "photo")
-                        .foregroundStyle(.white.opacity(0.35))
+                        .foregroundStyle(Color.appPrimaryText.opacity(0.35))
                 }
             }
             .overlay(alignment: .bottomLeading) {
                 if hasRaw || hasLive {
                     Text(hasRaw && hasLive ? "RAW · LIVE" : hasRaw ? "RAW" : "LIVE")
                         .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.appPrimaryText)
                         .padding(.horizontal, 6).padding(.vertical, 3)
                         .liquidGlass(cornerRadius: 999)
                         .padding(5)
@@ -1033,7 +1070,7 @@ private struct AlbumThumbnailView: View {
                                 .font(.system(size: 12, weight: .bold))
                                 .foregroundStyle(.black)
                         } else {
-                            Circle().strokeBorder(.white.opacity(0.9),
+                            Circle().strokeBorder(Color.appPrimaryText.opacity(0.9),
                                                   lineWidth: 1.5)
                                 .background(Circle().fill(.black.opacity(0.25)))
                         }
@@ -1052,7 +1089,7 @@ private struct AlbumThumbnailView: View {
                 if isOpening {
                     ZStack {
                         Color.black.opacity(0.45)
-                        ProgressView().tint(.white)
+                        ProgressView().tint(Color.appPrimaryText)
                     }
                 }
             }
@@ -1220,7 +1257,7 @@ private struct PhotoViewerView: View {
                 HStack {
                     Label(info?.filterName ?? "滤镜未记录（旧照片）",
                           systemImage: "camera.filters")
-                        .font(.headline).foregroundStyle(.white)
+                        .font(.headline).foregroundStyle(Color.appPrimaryText)
                         .lineLimit(2)
                     Spacer()
                     Button {
@@ -1228,7 +1265,7 @@ private struct PhotoViewerView: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Color.appPrimaryText)
                             .frame(width: 32, height: 32)
                             .liquidGlass(cornerRadius: 999, interactive: true)
                     }
@@ -1252,7 +1289,7 @@ private struct PhotoViewerView: View {
                         infoRow("位置", gps)
                     }
                 } else {
-                    ProgressView().tint(.white)
+                    ProgressView().tint(Color.appPrimaryText)
                         .frame(maxWidth: .infinity)
                 }
             }
@@ -1270,10 +1307,10 @@ private struct PhotoViewerView: View {
     private func infoRow(_ title: String, _ value: String) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Text(title)
-                .font(.footnote).foregroundStyle(.white.opacity(0.55))
+                .font(.footnote).foregroundStyle(Color.appPrimaryText.opacity(0.55))
                 .frame(width: 36, alignment: .leading)
             Text(value)
-                .font(.footnote).foregroundStyle(.white.opacity(0.92))
+                .font(.footnote).foregroundStyle(Color.appPrimaryText.opacity(0.92))
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
@@ -1285,7 +1322,7 @@ private struct PhotoViewerView: View {
                 Button { dismiss() } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.appPrimaryText)
                         .frame(width: 40, height: 40)
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
@@ -1296,7 +1333,7 @@ private struct PhotoViewerView: View {
                 } label: {
                     Image(systemName: "info.circle")
                         .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.appPrimaryText)
                         .frame(width: 40, height: 40)
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
@@ -1304,7 +1341,7 @@ private struct PhotoViewerView: View {
                 if urls.count > 1 {
                     Text("\(currentIndex + 1) / \(urls.count)")
                         .font(.caption.bold().monospacedDigit())
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.appPrimaryText)
                         .padding(.horizontal, 10).padding(.vertical, 5)
                         .liquidGlass(cornerRadius: 999)
                         .accessibilityLabel("第 \(currentIndex + 1) 张，共 \(urls.count) 张")
@@ -1313,7 +1350,7 @@ private struct PhotoViewerView: View {
             Spacer()
             if let toast {
                 Text(toast)
-                    .font(.footnote).foregroundStyle(.white)
+                    .font(.footnote).foregroundStyle(Color.appPrimaryText)
                     .lineLimit(2).multilineTextAlignment(.center)
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .liquidGlass(cornerRadius: 999)
@@ -1325,10 +1362,10 @@ private struct PhotoViewerView: View {
                 } label: {
                     Group {
                         if isExporting {
-                            ProgressView().tint(.white)
+                            ProgressView().tint(Color.appPrimaryText)
                         } else {
                             Label("保存到系统相册", systemImage: "square.and.arrow.down")
-                                .font(.headline).foregroundStyle(.white)
+                                .font(.headline).foregroundStyle(Color.appPrimaryText)
                         }
                     }
                     .padding(.horizontal, 22).padding(.vertical, 13)
@@ -1412,9 +1449,9 @@ private struct PhotoViewerPage: View {
                         .onTapGesture(count: 2) { toggleZoom() }
                 } else if loadFailed {
                     Text("这张照片无法读取")
-                        .font(.footnote).foregroundStyle(.white.opacity(0.85))
+                        .font(.footnote).foregroundStyle(Color.appPrimaryText.opacity(0.85))
                 } else {
-                    ProgressView().tint(.white)
+                    ProgressView().tint(Color.appPrimaryText)
                 }
                 if scale > 1.01 {
                     VStack {
@@ -1422,7 +1459,7 @@ private struct PhotoViewerPage: View {
                             Spacer()
                             Text(String(format: "%.1f×", scale))
                                 .font(.caption.bold().monospacedDigit())
-                                .foregroundStyle(.white)
+                                .foregroundStyle(Color.appPrimaryText)
                                 .padding(.horizontal, 10).padding(.vertical, 5)
                                 .liquidGlass(cornerRadius: 999)
                         }

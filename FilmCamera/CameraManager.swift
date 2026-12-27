@@ -131,6 +131,16 @@ struct CapturedPhoto: Identifiable {
     /// 0 = 未知/无 HDR）。诊断与注册表用，编码时 headroom
     /// 由 gain map 原始 properties 携带。
     var hdrHeadroom: Float = 0
+    /// 系统原文件数据（fileDataRepresentation 原样）：原生无修改
+    /// 时直通保存，不解码重编码，P3/HDR gain map/EXIF/Live
+    /// 配对标识全部原样保留。相册图进编辑时为原文件数据。
+    var originalData: Data? = nil
+    /// 原文件是否可直接当成片用：手动镜像/方向兜底旋转过的
+    /// 成片与原文件像素不一致，此时不可直通。
+    var originalDataIsDisplayReady: Bool = false
+    /// 点按对焦点（成片归一化坐标，x 右 y 下，0...1）：
+    /// 光圈虚化焦点平面/焦点框据此，不再默认画面中心。
+    var focusPoint: CGPoint? = nil
 }
 
 /// 定位跟踪：开关读 UserDefaults "setLocation"（默认开，设置页写该 key）。
@@ -264,6 +274,12 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var aperture: Double = 8.0
     /// 防抖等级（默认一级），切换不中断预览；预览/照片/视频三条连接都生效
     @Published var stabilization: LiveStabilizationLevel = .level2
+    /// 实际生效防抖（封顶/连接不支持时低于偏好档）：顶栏图标
+    /// 显示这个，不拿偏好档冒充实际档。
+    @Published var actualStabilization: LiveStabilizationLevel = .off
+    /// 预览帧宽高比（竖屏 <1）：点按对焦把取景框坐标换算到
+    /// 成片坐标时扣除 aspect-fill 裁切，点哪对哪。
+    @Published var previewAspect: CGFloat = 0.75
     /// 当前像素档位（默认 24MP，不默认满血 48MP 以免卡顿/占空间）
     @Published var resolution: PhotoResolution = .mp24
     @Published var isSwitchingResolution = false
@@ -376,6 +392,10 @@ final class CameraManager: NSObject, ObservableObject {
     /// 拍摄瞬间新鲜读到的设备方向角（平放/未知为 nil）：方向兜底只认它，
     /// 不认 queueCaptureRotationAngle 的旧值，防平放/换握后误转 90°。
     private var pendingFreshCaptureAngle: CGFloat?
+    private var pendingOriginalDisplayReady = false
+    /// 最近点按对焦点（成片归一化坐标）与恢复连续对焦的计时令牌
+    private var lastFocusPoint: CGPoint?
+    private var focusRestoreToken = 0
     private var lastZoomApplied: CGFloat = 0
     /// 显示倍率会话队列副本（深度虚拟 device 切换时修正变焦用）
     private var queueDisplayZoom: CGFloat = 1.0
@@ -391,6 +411,7 @@ final class CameraManager: NSObject, ObservableObject {
     /// 最近一帧（供风格抽屉生成实时缩略图），帧回调线程写、主线程读，加锁
     private let frameLock = NSLock()
     private var lastFrame: CIImage?
+    private var lastPreviewAspect: CGFloat = 0
     private var loggedFirstFrameAttachments = false
 
     /// 取景帧快照：渲染成小图拷贝，避免长期占着像素缓冲池。
@@ -424,6 +445,12 @@ final class CameraManager: NSObject, ObservableObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(sessionInterrupted(_:)),
             name: AVCaptureSession.wasInterruptedNotification, object: session)
+        // 场景大变（主体距离/构图变了）系统通知：恢复连续对焦/
+        // 测光回中心，不让一次点按把对焦锁死在旧主体上没反应
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(subjectAreaDidChange(_:)),
+            name: AVCaptureDevice.subjectAreaDidChangeNotification,
+            object: nil)
         NotificationCenter.default.addObserver(
             self, selector: #selector(sessionInterruptionEnded(_:)),
             name: AVCaptureSession.interruptionEndedNotification, object: session)
@@ -503,7 +530,7 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     /// 原片/锐化同步入口（ContentView 在 adj 变化时调用）：
-    /// 决定拍照 qualityPrioritization（原片无锐化=.speed 绕开 Deep Fusion）。
+    /// 拍照恒最高质量采集，油润靠后处理去锐化（见 capturePhoto）。
     func setOriginalMode(_ original: Bool, sharpeningEnabled sharpen: Bool) {
         originalMode = original
         sharpeningEnabled = sharpen
@@ -776,6 +803,9 @@ final class CameraManager: NSObject, ObservableObject {
         photoOutput.maxPhotoQualityPrioritization = .quality
 
         applyConnectionSettings()
+        // 默认连续对焦/测光 + 场景变化监控：点按对焦后靠它
+        // 恢复灵敏，旧版从未开启，点一次就锁死
+        configureContinuousFocus(device)
         // 若进入视频模式时相机还没就绪，configure 时一并挂 movie 输出
         if queueVideoMode {
             if session.canAddOutput(movieOutput) { session.addOutput(movieOutput) }
@@ -1447,7 +1477,8 @@ final class CameraManager: NSObject, ObservableObject {
     /// 不重配会话、不中断预览。相机未就绪时也必须写会话队列副本
     /// （旧逻辑未就绪直接 return 不写副本，configure 用旧档位=切换无效）。
     func setStabilization(_ level: LiveStabilizationLevel) {
-        guard level != stabilization else { return }
+        // 同档点选也重新应用：实际档可能被封顶/换镜头冲掉，
+        // 图标要如实刷新，不能因偏好没变就跳过
         stabilization = level
         BootLog.write("setStabilization \(level.label)")
         if state != .running {
@@ -1509,6 +1540,25 @@ final class CameraManager: NSObject, ObservableObject {
             item.conn.preferredVideoStabilizationMode =
                 useVideoMapping ? connLevel.videoMode : connLevel.mode
         }
+        // 实际档发布给顶栏图标：照片模式看 photoLive 连接
+        // 封顶后档位，视频看 movie/预览；连接不支持=关闭
+        let actualLevel: LiveStabilizationLevel = {
+            let relevant = existing.filter {
+                queueVideoMode ? $0.name != "photoLive"
+                               : $0.name == "photoLive"
+            }
+            var best = LiveStabilizationLevel.off
+            for item in relevant where item.conn.isVideoStabilizationSupported {
+                var connLevel = level
+                if item.name != "movie", let cap = photoStabilizationCap,
+                   cap.rawValue < connLevel.rawValue {
+                    connLevel = cap
+                }
+                if connLevel.rawValue > best.rawValue { best = connLevel }
+            }
+            return best
+        }()
+        DispatchQueue.main.async { self.actualStabilization = actualLevel }
         for item in existing {
             BootLog.write("stabilization conn=\(item.name) supported=\(item.conn.isVideoStabilizationSupported) preferred=\(item.conn.preferredVideoStabilizationMode.rawValue) active=\(item.conn.activeVideoStabilizationMode.rawValue) selected=\(queueStabilization.label) effective=\(level.label) videoMode=\(queueVideoMode)")
         }
@@ -1775,24 +1825,107 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 点击对焦/测光（point 为预览视图内 0...1 归一化坐标，竖屏）
+    /// 设备默认连续对焦/测光（会话队列调用）：支持才设，
+    /// 不支持的模式硬设会抛 ObjC 异常（Swift do/catch 抓不住）。
+    private func configureContinuousFocus(_ device: AVCaptureDevice) {
+        do {
+            try device.lockForConfiguration()
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
+            if device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
+            }
+            device.isSubjectAreaChangeMonitoringEnabled = true
+            device.unlockForConfiguration()
+        } catch {}
+    }
+
+    /// 场景大变：恢复中心连续对焦/测光（Apple AVCam 同款），
+    /// 否则点按锁定的旧焦点在新构图上一直没反应。
+    @objc private func subjectAreaDidChange(_ note: Notification) {
+        sessionQueue.async {
+            guard let device = self.device,
+                  (note.object as? AVCaptureDevice) == nil
+                    || (note.object as? AVCaptureDevice) === device
+            else { return }
+            self.focusRestoreToken += 1
+            self.lastFocusPoint = nil
+            do {
+                try device.lockForConfiguration()
+                let center = CGPoint(x: 0.5, y: 0.5)
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = center
+                }
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                }
+                if device.isExposurePointOfInterestSupported {
+                    device.exposurePointOfInterest = center
+                }
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+                device.unlockForConfiguration()
+            } catch {}
+            BootLog.write("subjectAreaDidChange -> continuous AF/AE center")
+        }
+    }
+
+    /// 点击对焦/测光（point 为成片归一化坐标，x 右 y 下，
+    /// 调用方已扣除取景 aspect-fill 裁切）。
+    /// 立即单次对焦/测光到点按处，4 秒后在同一点恢复连续
+    /// 对焦/测光跟随主体——旧版只设一次 .autoFocus 就锁死，
+    /// 主体一动就「没反应、不灵敏」。模式/点位都先查支持再设，
+    /// 前置固定焦距机型硬设会抛异常。
     func focus(at point: CGPoint) {
-        // 设备坐标系为横屏传感器方向，竖屏需旋转映射
-        let devicePoint = CGPoint(x: point.y, y: 1 - point.x)
+        let clamped = CGPoint(x: min(max(point.x, 0), 1),
+                              y: min(max(point.y, 0), 1))
+        // 设备坐标为横屏传感器方向（原点左上）：竖屏预览
+        // (x 右, y 下) -> 设备 (y, 1-x)；前置镜像预览先翻 x，
+        // 否则点左边对焦到右边。
+        var px = clamped.x
+        if position == .front && mirrorFront { px = 1 - px }
+        let devicePoint = CGPoint(x: clamped.y, y: 1 - px)
         sessionQueue.async {
             guard let device = self.device else { return }
+            self.lastFocusPoint = clamped
+            self.focusRestoreToken += 1
+            let token = self.focusRestoreToken
             do {
                 try device.lockForConfiguration()
                 if device.isFocusPointOfInterestSupported {
                     device.focusPointOfInterest = devicePoint
+                }
+                if device.isFocusModeSupported(.autoFocus) {
                     device.focusMode = .autoFocus
                 }
                 if device.isExposurePointOfInterestSupported {
                     device.exposurePointOfInterest = devicePoint
+                }
+                if device.isExposureModeSupported(.autoExpose) {
                     device.exposureMode = .autoExpose
                 }
+                device.isSubjectAreaChangeMonitoringEnabled = true
                 device.unlockForConfiguration()
             } catch {}
+            BootLog.write("focus tap=\(clamped) device=\(devicePoint) front=\(self.currentPosition == .front)")
+            // 4 秒后同点恢复连续：主体微动/距离变了能跟上，
+            // 期间再点按则令牌失效不抢新焦点
+            self.sessionQueue.asyncAfter(deadline: .now() + 4) {
+                guard self.focusRestoreToken == token,
+                      let device = self.device else { return }
+                do {
+                    try device.lockForConfiguration()
+                    if device.isFocusModeSupported(.continuousAutoFocus) {
+                        device.focusMode = .continuousAutoFocus
+                    }
+                    if device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
+                    device.unlockForConfiguration()
+                } catch {}
+            }
         }
     }
 
@@ -1861,24 +1994,17 @@ final class CameraManager: NSObject, ObservableObject {
                 settings = AVCapturePhotoSettings()
             }
             settings.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions
-            // HDR/锐化协调（Fu 定版，默认 HDR 开）：
-            // - 锐化开+HDR开 = .quality（原生亮堂：Smart HDR 多帧层次+锐利）；
-            // - 无锐化+HDR开 = .balanced（保留 HDR 亮暗层次，但降低多帧融合
-            //   锐化权重，油润不抢戏，不过头）；
-            // - 锐化开+HDR关 = .balanced（成片后处理锐化，HDR 层次弱）；
-            // - 无锐化+HDR关 = .speed（单帧油润，绕开 Deep Fusion）。
-            // 原片/模拟同一矩阵。注意 .speed 在部分档位可能限制实际像素/
-            // 无 Live 高质量融合，真机验证。
-            let desiredQuality: AVCapturePhotoOutput.QualityPrioritization =
-                (sharpen && hdr) ? .quality
-                : (!sharpen && !hdr) ? .speed : .balanced
+            // 画质优先（Fu 2026-12-27：画质真的不行）：采集恒
+            // .quality 最高多帧融合（Smart HDR/Deep Fusion），
+            // 不再因无锐化/HDR 关降 balanced/speed 绕开融合——
+            // 那正是油润/胶片画质差一截的根源。油润靠后处理
+            // 轻去锐化（FilmProcessor），不降采集质量。HDR 开关
+            // 只决定是否保留 gain map 写回，不降融合档位。
             // settings 质量不得超过 output 上限（reconcile 为保
-            // Live 可能已降上限），超过会抛异常，按上限钳制
-            let maxQuality = self.photoOutput.maxPhotoQualityPrioritization
+            // Live/深度降档搜索时可能已降上限），按上限钳制。
             settings.photoQualityPrioritization =
-                desiredQuality.rawValue <= maxQuality.rawValue
-                ? desiredQuality : maxQuality
-            BootLog.write("photoQualityPrioritization=\(settings.photoQualityPrioritization.rawValue) max=\(maxQuality.rawValue)")
+                self.photoOutput.maxPhotoQualityPrioritization
+            BootLog.write("photoQualityPrioritization=\(settings.photoQualityPrioritization.rawValue) (always max)")
             if let device = self.device, device.hasFlash,
                self.photoOutput.supportedFlashModes.contains(flash) {
                 settings.flashMode = flash
@@ -1986,7 +2112,10 @@ final class CameraManager: NSObject, ObservableObject {
                                     glassesMatteImage: pendingGlassesMatteImage,
                                     metadata: still.metadata,
                                     hdrGainMapImage: pendingGainMapImage,
-                                    hdrHeadroom: pendingHDRHeadroom)
+                                    hdrHeadroom: pendingHDRHeadroom,
+                                    originalData: still.data,
+                                    originalDataIsDisplayReady: pendingOriginalDisplayReady,
+                                    focusPoint: lastFocusPoint)
         pendingStill = nil; pendingDepthImage = nil; pendingPortraitMatteImage = nil
         pendingHairMatteImage = nil; pendingGlassesMatteImage = nil
         pendingGainMapImage = nil; pendingHDRHeadroom = 0
@@ -2040,6 +2169,13 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         frameLock.lock()
         lastFrame = image
         frameLock.unlock()
+        if image.extent.height > 0 {
+            let aspect = image.extent.width / image.extent.height
+            if abs(aspect - lastPreviewAspect) > 0.01 {
+                lastPreviewAspect = aspect
+                DispatchQueue.main.async { self.previewAspect = aspect }
+            }
+        }
         onFrame?(image)
     }
 }
@@ -2126,6 +2262,12 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         BootLog.write("photo oriented exif=\(String(describing: exifOrientation)) size=\(Int(oriented.extent.width))x\(Int(oriented.extent.height)) freshAngle=\(String(describing: pendingFreshCaptureAngle)) front=\(currentPosition == .front) mirroredByConnection=\(photoMirroredByConnection)")
         let manualMirror = currentPosition == .front && queueMirrorFront
             && !photoMirroredByConnection
+        // 原文件可否直通：手动镜像/方向兜底改过像素时不可
+        pendingOriginalDisplayReady = !manualMirror
+            && !((exifOrientation == nil || exifOrientation == 1)
+                 && ci.extent.width > ci.extent.height
+                 && (pendingFreshCaptureAngle == 90
+                     || pendingFreshCaptureAngle == 270))
         if manualMirror {
             // 连接不支持镜像时的回退：手动翻成与预览一致的镜像自拍
             oriented = oriented.transformed(by: CGAffineTransform(scaleX: -1, y: 1)

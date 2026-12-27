@@ -88,6 +88,39 @@ extension View {
     }
 }
 
+/// 全 App 动态色：preferredColorScheme 只改系统控件/材质，
+/// 写死的 Color.black 背景 + .white 文字不会跟随——这正是
+/// 「浅色只有设置页生效」的根源。界面 chrome（背景/面板/
+/// 文字/填充）统一走下面按 trait 解析的动态色，浅色真变浅、
+/// 深色保持原样；取景/照片面本身仍可保持深色（看图需要）。
+extension Color {
+    private static func dynamic(light: UIColor, dark: UIColor) -> Color {
+        Color(uiColor: UIColor { trait in
+            trait.userInterfaceStyle == .dark ? dark : light
+        })
+    }
+    /// 页面底色：浅色系统灰白 / 深色纯黑
+    static var appBackground: Color {
+        dynamic(light: UIColor(red: 0.95, green: 0.95, blue: 0.97, alpha: 1),
+                dark: .black)
+    }
+    /// 面板/菜单底（原 Color.black.opacity(0.72)）：浅色白雾 / 深色黑雾
+    static var appPanel: Color {
+        dynamic(light: UIColor(white: 1, alpha: 0.88),
+                dark: UIColor(white: 0, alpha: 0.72))
+    }
+    /// 主文字（原 .white）：浅色近黑 / 深色白
+    static var appPrimaryText: Color {
+        dynamic(light: UIColor(white: 0.08, alpha: 1), dark: .white)
+    }
+    /// 弱填充（原 Color.white.opacity(x) 的底衬）：浅色黑雾 / 深色白雾，
+    /// alpha 由调用方 .opacity 再乘
+    static var appFill: Color {
+        dynamic(light: UIColor(white: 0, alpha: 1),
+                dark: UIColor(white: 1, alpha: 1))
+    }
+}
+
 @main
 struct FilmCameraApp: App {
     init() {

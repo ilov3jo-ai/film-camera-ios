@@ -1,4 +1,5 @@
 import CoreImage
+import CoreVideo
 import ImageIO
 import UIKit
 import Vision
@@ -21,6 +22,10 @@ final class FilmProcessor {
     /// 预览 drawable、成片 JPEG/HEIF 导出全部声明这一个 sRGB；
     /// 输入端（成片解码）不覆盖内嵌 ICC，由系统把 Display P3
     /// 正确转换进 sRGB 工作空间，而不是把 P3 数值当 sRGB 重读。
+    /// 画质批评估结论：胶片管线不切 P3 工作/输出——.cube 按
+    /// sRGB 烘焙，P3 采样会整体移色洗掉相机性格；原生无修改
+    /// 走原文件直通（不经本管线），P3/HDR 原样保留。胶片成片
+    /// 靠 0.98 编码 + 最高质量采集补画质，不动色彩空间。
     static let sRGBSpace: CGColorSpace =
         CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     let context: CIContext
@@ -145,14 +150,16 @@ final class FilmProcessor {
                  depth: CIImage? = nil,
                  portraitMatte: CIImage? = nil,
                  hairMatte: CIImage? = nil,
-                 glassesMatte: CIImage? = nil) -> CIImage {
+                 glassesMatte: CIImage? = nil,
+                 focusPoint: CGPoint? = nil) -> CIImage {
         let output = processImpl(input, stock: stock, adj: adj,
                                  cubeLUT: cubeLUT, seed: seed,
                                  zebra: zebra, preview: preview,
                                  depth: depth,
                                  portraitMatte: portraitMatte,
                                  hairMatte: hairMatte,
-                                 glassesMatte: glassesMatte)
+                                 glassesMatte: glassesMatte,
+                                 focusPoint: focusPoint)
         if !preview, input.extent.width >= 1000,
            input.extent.width.isFinite {
             hdrLock.lock()
@@ -177,7 +184,8 @@ final class FilmProcessor {
                  depth: CIImage? = nil,
                  portraitMatte: CIImage? = nil,
                  hairMatte: CIImage? = nil,
-                 glassesMatte: CIImage? = nil) -> CIImage {
+                 glassesMatte: CIImage? = nil,
+                 focusPoint: CGPoint? = nil) -> CIImage {
         var img = input
         let extent = img.extent
         guard extent.width > 0, extent.height > 0,
@@ -189,12 +197,19 @@ final class FilmProcessor {
         // （默认 f/8 = 全清晰，不拨不动原片）。
         if adj.originalMode {
             var out = input
-            if adj.sharpeningEnabled && !preview {
-                out = out.applyingFilter("CIUnsharpMask", parameters: [
-                    kCIInputRadiusKey: max(1.5, extent.width / 900.0),
-                    kCIInputIntensityKey: 0.65])
+            // 采集恒 .quality 后系统已做 Deep Fusion 锐化：
+            // 原生不再叠 unsharp（叠了出光晕假锐、画质更差）；
+            // 油润靠后处理轻去锐化——小半径模糊低比例混合，
+            // 只压边缘锐化峰、不糊细节。预览原片直通不处理。
+            if !adj.sharpeningEnabled && !preview {
+                let maxSide = max(extent.width, extent.height)
+                let blurred = out.clampedToExtent()
+                    .applyingFilter("CIGaussianBlur", parameters: [
+                        kCIInputRadiusKey: max(0.8, maxSide * 0.0009)])
+                    .cropped(to: extent)
+                out = blend(blurred, over: out, alpha: 0.38, extent: extent)
             }
-            out = applyAperture(out, adj: adj, extent: extent, preview: preview, depth: depth, portraitMatte: portraitMatte, hairMatte: hairMatte, glassesMatte: glassesMatte)
+            out = applyAperture(out, adj: adj, extent: extent, preview: preview, depth: depth, portraitMatte: portraitMatte, hairMatte: hairMatte, glassesMatte: glassesMatte, focusPoint: focusPoint)
             if zebra { out = applyZebra(out, extent: extent) }
             return checkedSize(out, extent: extent, stage: "original")
         }
@@ -344,7 +359,7 @@ final class FilmProcessor {
 
         // 9.6) 模拟光圈（ƒ 按钮，仿原生景深控制）：f 值越小边缘虚化越强，
         // 中心保持清晰；f/8 及以上不处理（最自然全清晰）
-        img = applyAperture(img, adj: adj, extent: extent, preview: preview, depth: depth, portraitMatte: portraitMatte, hairMatte: hairMatte, glassesMatte: glassesMatte)
+        img = applyAperture(img, adj: adj, extent: extent, preview: preview, depth: depth, portraitMatte: portraitMatte, hairMatte: hairMatte, glassesMatte: glassesMatte, focusPoint: focusPoint)
 
         // 10) 颗粒（独立开关，可叠加任意质感；强度沿用参数面板数值）：随机噪声 → 单色 → 按亮度加权（中间调最明显，模拟卤化银统计）
         let grainAmount = (!preview && adj.grainEnabled && adj.texture == .grain)
@@ -510,7 +525,9 @@ final class FilmProcessor {
             out = blend(blurred, over: out, alpha: CGFloat(soft * 0.4), extent: extent)
         }
         if adj.sharpeningEnabled {
-            let amount = 0.65
+            // 采集已是 .quality 多帧锐化，后处理只轻补，
+            // 0.65 叠加出边缘光晕（画质差来源之一）
+            let amount = 0.32
             out = out.applyingFilter("CIUnsharpMask", parameters: [
                 kCIInputRadiusKey: max(1.5, extent.width / 900.0),
                 kCIInputIntensityKey: amount]).cropped(to: extent)
@@ -528,7 +545,8 @@ final class FilmProcessor {
                                depth: CIImage? = nil,
                                portraitMatte: CIImage? = nil,
                                hairMatte: CIImage? = nil,
-                               glassesMatte: CIImage? = nil) -> CIImage {
+                               glassesMatte: CIImage? = nil,
+                               focusPoint: CGPoint? = nil) -> CIImage {
         let f = min(max(adj.aperture, 1.4), 16)
         guard f < 7.9 else { return img }
         let amount = CGFloat((log2(8.0) - log2(f)) / (log2(8.0) - log2(1.4)))
@@ -540,15 +558,17 @@ final class FilmProcessor {
                                               extent: extent,
                                               portraitMatte: portraitMatte,
                                               hairMatte: hairMatte,
-                                              glassesMatte: glassesMatte) {
+                                              glassesMatte: glassesMatte,
+                                              focusPoint: focusPoint) {
             // 抠图已喂给 CIDepthBlurEffect 内部做边缘分离。
             // 旧版把 matte 大羽化（minSide*0.004，12MP 约 12px）
             // 后把主体贴回，头发丝被羽化抹平、轮廓外一圈
             // 半透明原图形成光晕——正是「一坨」的来源，不再贴回。
             return blurred
         }
-        // 回退半径收敛：旧 0.004+0.020*amount^1.2 边缘虚化过假
-        let radius = maxSide * (0.002 + 0.010 * pow(amount, 1.2))
+        // 回退半径：档位渐进（ƒ/5.6 轻、ƒ/2.8 明显、ƒ/1.4 强），
+        // 峰值半径封顶防光晕一坨（旧半径过大边缘糊成光圈）
+        let radius = maxSide * (0.0012 + 0.0075 * pow(amount, 1.35))
         // 背景虚化 mask：白=虚化最强。有人像用分割反相 mask，
         // 大羽化防抠图感、峰值封顶 0.85；无人像径向渐变
         // （中心清、四角虚，清晰区放大、峰值收敛）
@@ -566,7 +586,7 @@ final class FilmProcessor {
                 .applyingFilter("CIGaussianBlur",
                                 parameters: [kCIInputRadiusKey: feather])
                 .cropped(to: extent)
-            let peak = amount * 0.92
+            let peak = 0.28 + 0.62 * amount
             blurMask = soft.applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: -peak, y: 0, z: 0, w: 0),
                 "inputGVector": CIVector(x: 0, y: -peak, z: 0, w: 0),
@@ -643,36 +663,68 @@ final class FilmProcessor {
                            extent: CGRect,
                            portraitMatte: CIImage? = nil,
                            hairMatte: CIImage? = nil,
-                           glassesMatte: CIImage? = nil) -> CIImage? {
+                           glassesMatte: CIImage? = nil,
+                           focusPoint: CGPoint? = nil) -> CIImage? {
         guard let aligned = alignedDepth(depth, extent: extent) else {
             return nil
         }
-        // CIDepthBlurEffect 喂原生分辨率 disparity（仅按画幅
-        // 中心裁，不放大到成片尺寸，系统人像管线即如此）；
-        // 放大到 12MP 只会拖慢且可能超出滤镜预期。
-        let nativeDepth = aspectCroppedDepth(depth, extent: extent) ?? aligned
-        // portrait/hair/glasses matte 必须喂给工厂（Apple AVCam
-        // 同款）：系统靠它们在发丝/眼镜边缘做前景分离，
-        // 传 nil 只剩低分辨率 disparity，边缘必糊。
-        // matte 同样只按画幅中心裁、保持原生分辨率。
+        // 原点归一：成片裁切后 extent.origin 非零，深度/matte
+        // 中心裁后 origin 也不为零，CIDepthBlurEffect 按原点
+        // 对齐三者——不对齐虚化平面整体错位、边缘出光晕，
+        // 正是「虚化不像正经玩意」的具体缺陷之一。全部归零
+        // 后再喂滤镜，输出平移回 extent。
+        func zeroOrigin(_ image: CIImage) -> CIImage {
+            image.cropped(to: image.extent).transformed(by:
+                CGAffineTransform(translationX: -image.extent.origin.x,
+                                  y: -image.extent.origin.y))
+        }
+        let nativeDepth = zeroOrigin(
+            aspectCroppedDepth(depth, extent: extent) ?? aligned)
         let nativeMatte = portraitMatte.flatMap {
-            aspectCroppedDepth($0, extent: extent) }
+            aspectCroppedDepth($0, extent: extent) }.map(zeroOrigin)
         let nativeHair = hairMatte.flatMap {
-            aspectCroppedDepth($0, extent: extent) }
+            aspectCroppedDepth($0, extent: extent) }.map(zeroOrigin)
         let nativeGlasses = glassesMatte.flatMap {
-            aspectCroppedDepth($0, extent: extent) }
+            aspectCroppedDepth($0, extent: extent) }.map(zeroOrigin)
+        // HDR gain map 一并喂滤镜：不喂时基底虚了、高亮增益
+        // 还锐着，高光边缘一圈亮晕。登记表里与成片同尺寸的
+        // gain map 才用，尺寸不符宁可不喂不错位。
+        var gainMap: CIImage?
+        hdrLock.lock()
+        if let reg = hdrRegistration,
+           abs(reg.baseExtent.width - extent.width) <= 2,
+           abs(reg.baseExtent.height - extent.height) <= 2 {
+            gainMap = zeroOrigin(reg.gainMap)
+        }
+        hdrLock.unlock()
         if let filter = context.depthBlurEffectFilter(
-            for: img, disparityImage: nativeDepth,
+            for: zeroOrigin(img), disparityImage: nativeDepth,
             portraitEffectsMatte: nativeMatte,
             hairSemanticSegmentation: nativeHair,
-            glassesMatte: nativeGlasses, gainMap: nil,
+            glassesMatte: nativeGlasses, gainMap: gainMap,
             orientation: .up, options: nil) {
             if filter.inputKeys.contains("inputAperture") {
                 filter.setValue(CGFloat(f), forKey: "inputAperture")
             }
+            // 焦点框跟点按对焦点走（归一化矩形，CI 原点左下
+            // 故 y 翻转）；旧版留默认中心，点边上主体仍按
+            // 中心定焦，主体反而被虚。无点按保持系统默认。
+            if let focusPoint,
+               filter.inputKeys.contains("inputFocusRect") {
+                let side: CGFloat = 0.3
+                let fx = min(max(focusPoint.x, 0), 1)
+                let fy = min(max(focusPoint.y, 0), 1)
+                filter.setValue(CGRect(
+                    x: min(max(fx - side / 2, 0), 1 - side),
+                    y: min(max(1 - fy - side / 2, 0), 1 - side),
+                    width: side, height: side),
+                    forKey: "inputFocusRect")
+            }
             if let output = filter.outputImage,
                output.extent.width > 0, output.extent.height > 0 {
-                return output.cropped(to: extent)
+                return output.transformed(by: CGAffineTransform(
+                    translationX: extent.origin.x,
+                    y: extent.origin.y)).cropped(to: extent)
             }
             NSLog("[LumenFilm] CIDepthBlurEffect no output, fallback to disparity mask")
         }
@@ -683,6 +735,16 @@ final class FilmProcessor {
         // 近景前景锐利穿帮）。焦点 disparity 0.55（约 1.8m），
         // 焦点附近留清晰平台，tone curve 做 smoothstep 过渡，
         // 避免线性 mask 在主体边缘硬切出深度台阶。
+        // 焦点 disparity 实测：主体 matte 内（无 matte 取对焦点
+        // 周围）深度中位数。旧版写死 0.55（约1.8m），近拍/远拍
+        // 焦点平面全错、主体被虚背景反清。
+        let focusDisparity = estimateFocusDisparity(
+            depthImage: aligned, matte: portraitMatte,
+            extent: extent, focusPoint: focusPoint)
+        // 焦点平台半宽随光圈收窄：ƒ/5.6 平台宽、ƒ/1.4 平台窄，
+        // 档位差异渐进可见；mask 峰值同理渐进封顶防光晕
+        let plateau = CGFloat(0.30 - 0.18 * amount) * focusDisparity
+        let peak = 0.30 + 0.65 * amount
         func sideMask(slope: CGFloat, bias: CGFloat) -> CIImage {
             aligned.applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: slope, y: 0, z: 0, w: 0),
@@ -697,8 +759,14 @@ final class FilmProcessor {
                 "inputPoint3": CIVector(x: 0.75, y: 0.94),
                 "inputPoint4": CIVector(x: 1, y: 1)])
         }
-        let farMask = sideMask(slope: -amount / 0.45, bias: amount * 0.55 / 0.45)
-        let nearMask = sideMask(slope: amount / 0.9, bias: -amount * 0.85 / 0.9)
+        let farEdge = max(focusDisparity - plateau, 0.02)
+        let farSpan = max(farEdge, 0.08)
+        let farMask = sideMask(slope: -peak / farSpan,
+                               bias: peak * farEdge / farSpan)
+        let nearEdge = focusDisparity + plateau
+        let nearSpan = max(nearEdge * 0.9, 0.15)
+        let nearMask = sideMask(slope: peak / nearSpan,
+                                bias: -peak * nearEdge / nearSpan)
         var mask = farMask.applyingFilter("CIMaximumCompositing",
             parameters: [kCIInputBackgroundImageKey: nearMask])
             .cropped(to: extent)
@@ -708,12 +776,86 @@ final class FilmProcessor {
                             parameters: [kCIInputRadiusKey: feather])
             .cropped(to: extent)
         let maxSide = max(extent.width, extent.height)
-        let radius = maxSide * (0.004 + 0.018 * pow(amount, 1.2))
+        let radius = maxSide * (0.0018 + 0.010 * pow(amount, 1.35))
         let blurred = img.clampedToExtent().applyingFilter(
             "CIMaskedVariableBlur", parameters: [
                 kCIInputRadiusKey: radius,
                 "inputMask": mask])
         return blurred.cropped(to: extent)
+    }
+
+    /// 焦点 disparity 估计：深度降采样读回，主体 matte 内
+    /// （无 matte 时对焦点周围 30% 区域）取有效值中位数；
+    /// 无有效深度回退 0.55。disparity 单位 1/米。
+    private func estimateFocusDisparity(depthImage: CIImage,
+                                        matte: CIImage?,
+                                        extent: CGRect,
+                                        focusPoint: CGPoint?) -> CGFloat {
+        let targetW = 96
+        let scale = CGFloat(targetW) / max(extent.width, 1)
+        let targetH = max(1, Int(extent.height * scale))
+        func readFloats(_ image: CIImage) -> [Float]? {
+            var buffer: CVPixelBuffer?
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferCGImageCompatibilityKey: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey: true]
+            guard CVPixelBufferCreate(
+                    kCFAllocatorDefault, targetW, targetH,
+                    kCVPixelFormatType_OneComponent32Float,
+                    attrs as CFDictionary, &buffer) == kCVReturnSuccess,
+                  let buffer else { return nil }
+            var scaled = image.transformed(by: CGAffineTransform(
+                scaleX: scale, y: scale))
+            scaled = scaled.transformed(by: CGAffineTransform(
+                translationX: -scaled.extent.origin.x,
+                y: -scaled.extent.origin.y))
+            context.render(scaled, to: buffer,
+                           bounds: CGRect(x: 0, y: 0,
+                                          width: targetW, height: targetH),
+                           colorSpace: nil)
+            CVPixelBufferLockBaseAddress(buffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(buffer) else {
+                return nil
+            }
+            let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+            var values: [Float] = []
+            values.reserveCapacity(targetW * targetH)
+            for y in 0..<targetH {
+                let row = base.advanced(by: y * rowBytes)
+                    .assumingMemoryBound(to: Float.self)
+                for x in 0..<targetW { values.append(row[x]) }
+            }
+            return values
+        }
+        guard let depthValues = readFloats(depthImage) else { return 0.55 }
+        var matteValues: [Float]?
+        if let matte, let alignedMatte = alignedDepth(matte, extent: extent) {
+            matteValues = readFloats(alignedMatte)
+        }
+        let fx = focusPoint.map { min(max($0.x, 0), 1) } ?? 0.5
+        let fy = focusPoint.map { min(max($0.y, 0), 1) } ?? 0.5
+        var samples: [Float] = []
+        for y in 0..<targetH {
+            for x in 0..<targetW {
+                let i = y * targetW + x
+                let d = depthValues[i]
+                guard d.isFinite, d > 0.03, d < 4 else { continue }
+                if let matteValues, i < matteValues.count {
+                    if matteValues[i] > 0.5 { samples.append(d) }
+                } else {
+                    // CI 读回行序自下而上，焦点 y 需翻转比较
+                    let nx = CGFloat(x) / CGFloat(targetW)
+                    let ny = 1 - CGFloat(y) / CGFloat(targetH)
+                    if abs(nx - fx) < 0.15, abs(ny - fy) < 0.15 {
+                        samples.append(d)
+                    }
+                }
+            }
+        }
+        guard samples.count >= 20 else { return 0.55 }
+        samples.sort()
+        return CGFloat(samples[samples.count / 2])
     }
 
     /// Vision 人像分割 mask（白=人物），缩放对齐 extent；
@@ -785,7 +927,7 @@ final class FilmProcessor {
     /// 输出时（编辑保存链路只走这里、不传 gain map），改渲染
     /// 带 gain map 的 HEIF 数据返回——调用方按数据魔数识别
     /// HEIC 存 .HEIC，像素尺寸不变，HDR 不再在编辑保存时丢失。
-    func renderJPEG(_ image: CIImage, quality: CGFloat = 0.92,
+    func renderJPEG(_ image: CIImage, quality: CGFloat = 0.98,
                     adj: FilmAdjustments) -> Data? {
         if let gainMap = registeredGainMap(forProcessed: image),
            let data = renderHEIFData(image: image, gainMap: gainMap,
@@ -806,7 +948,7 @@ final class FilmProcessor {
     /// 水印开启也走这里：先把水印画进 SDR 基底再带 gain map
     /// 编码，不再因水印整张丢 HDR。
     func renderHEIF(_ image: CIImage, gainMap: CIImage?,
-                    quality: CGFloat = 0.92,
+                    quality: CGFloat = 0.98,
                     adj: FilmAdjustments) -> Data? {
         guard let gainMap else { return nil }
         return renderHEIFData(image: image, gainMap: gainMap,
@@ -973,7 +1115,7 @@ final class FilmProcessor {
 
     /// 渲染为 JPEG Data（旧签名兼容：日期右下、水印左下，位置与旧版
     /// 一致；新 UI 请改用 renderJPEG(_:quality:adj:)）。
-    func renderJPEG(_ image: CIImage, quality: CGFloat = 0.92,
+    func renderJPEG(_ image: CIImage, quality: CGFloat = 0.98,
                     dateStamp: Bool = false, watermark: Bool = false) -> Data? {
         guard dateStamp || watermark else {
             return renderJPEG(image, quality: quality, draw: nil)

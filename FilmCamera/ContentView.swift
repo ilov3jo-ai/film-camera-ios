@@ -95,8 +95,8 @@ struct LiquidGlassModifier: ViewModifier {
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .strokeBorder(
-                            LinearGradient(colors: [.white.opacity(0.45), .white.opacity(0.08),
-                                                    .white.opacity(0.25)],
+                            LinearGradient(colors: [Color.appFill.opacity(0.45), Color.appFill.opacity(0.08),
+                                                    Color.appFill.opacity(0.25)],
                                            startPoint: .topLeading, endPoint: .bottomTrailing),
                             lineWidth: 1))
                 .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
@@ -297,7 +297,7 @@ struct MarkPreviewOverlay: View {
                     if adj.markStyle.uiShowsWatermark {
                         Text("Lumen Film")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.88))
+                            .foregroundStyle(Color.appPrimaryText.opacity(0.88))
                             .shadow(color: .black.opacity(0.45), radius: 3)
                     }
                     if adj.markStyle.uiShowsDate {
@@ -360,7 +360,7 @@ enum ExportImageNormalizer {
         guard let thumb = CGImageSourceCreateThumbnailAtIndex(
             source, 0, options as CFDictionary) else { return data }
         if thumb.width == targetW && thumb.height == targetH {
-            return UIImage(cgImage: thumb).jpegData(compressionQuality: 0.92) ?? data
+            return UIImage(cgImage: thumb).jpegData(compressionQuality: 0.98) ?? data
         }
         // 宽高比取整差 1px 时按目标尺寸 scale=1 重绘对齐
         let format = UIGraphicsImageRendererFormat()
@@ -372,7 +372,7 @@ enum ExportImageNormalizer {
                 UIImage(cgImage: thumb).draw(
                     in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
             }
-        return image.jpegData(compressionQuality: 0.92) ?? data
+        return image.jpegData(compressionQuality: 0.98) ?? data
     }
 
     /// 文件缩略图/看图降采样（ImageIO，不全图进内存）
@@ -426,7 +426,7 @@ struct GuardedSlider: View {
             let width = max(geo.size.width, 1)
             let f = fraction
             ZStack(alignment: .leading) {
-                Capsule().fill(.white.opacity(0.22))
+                Capsule().fill(Color.appFill.opacity(0.22))
                     .frame(height: dragging ? 9 : 4)
                 Capsule().fill(tint)
                     .frame(width: max(width * f, dragging ? 9 : 4),
@@ -535,11 +535,11 @@ struct TextureControlsView: View {
                             .font(.caption.bold())
                             .lineLimit(1).minimumScaleFactor(0.75)
                     }
-                    .foregroundStyle(adj.texture == style ? .black : .white)
+                    .foregroundStyle(adj.texture == style ? .black : Color.appPrimaryText)
                     .frame(maxWidth: .infinity)
                     .frame(height: 44)
                     .background(adj.texture == style ? Color.white
-                                    : Color.white.opacity(0.10),
+                                    : Color.appFill.opacity(0.10),
                                 in: Capsule())
                     .contentShape(Capsule())
                 }
@@ -558,12 +558,12 @@ struct TextureControlsView: View {
         return VStack(spacing: 6) {
             HStack {
                 Text(adj.texture.intensityTitle)
-                    .font(.caption).foregroundStyle(.white.opacity(0.75))
+                    .font(.caption).foregroundStyle(Color.appPrimaryText.opacity(0.75))
                 Spacer()
                 if adj.texture != .standard {
                     Text("\(Int(((isGrain ? adj.grain : adj.textureIntensity / 0.65) * 100).rounded()))")
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(Color.appPrimaryText.opacity(0.75))
                 }
             }
             VStack(spacing: 2) {
@@ -572,14 +572,14 @@ struct TextureControlsView: View {
                     GuardedSlider(value: Binding(
                         get: { adj.grain },
                         set: { adj.grain = $0; adj.grainSize = 0.3 + 0.5 * $0 }),
-                                  range: 0...1, tint: .white)
+                                  range: 0...1, tint: Color.appPrimaryText)
                 } else {
-                    GuardedSlider(value: $adj.textureIntensity, range: 0...0.65, tint: .white)
+                    GuardedSlider(value: $adj.textureIntensity, range: 0...0.65, tint: Color.appPrimaryText)
                 }
                 HStack(spacing: 0) {
                     ForEach(0..<21, id: \.self) { i in
                         Capsule()
-                            .fill(.white.opacity(i % 5 == 0 ? 0.55 : 0.28))
+                            .fill(Color.appFill.opacity(i % 5 == 0 ? 0.55 : 0.28))
                             .frame(width: 1.5, height: i % 5 == 0 ? 9 : 5)
                         if i < 20 { Spacer() }
                     }
@@ -851,13 +851,13 @@ struct StyleThumbnailStrip: View {
             VStack(spacing: 2) {
                 Text(bigTitle)
                     .font(compact ? .subheadline.bold() : .headline)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Color.appPrimaryText)
                     .lineLimit(1).minimumScaleFactor(0.85)
                     .id(bigTitle)
                     .transition(.opacity)
                 Text(stock.noteWithoutCameraPrefix.isEmpty
                      ? " " : stock.noteWithoutCameraPrefix)
-                    .font(.caption2).foregroundStyle(.white.opacity(0.55))
+                    .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.55))
                     .lineLimit(1).minimumScaleFactor(0.8)
                     .id(stock.id)
                     .transition(.opacity)
@@ -886,7 +886,7 @@ struct StyleThumbnailStrip: View {
             HStack(spacing: 6) {
                 ForEach(orderedStocks) { item in
                     Circle()
-                        .fill(stock.id == item.id ? Color.white : Color.white.opacity(0.3))
+                        .fill(stock.id == item.id ? Color.appPrimaryText : Color.appFill.opacity(0.3))
                         .frame(width: stock.id == item.id ? 7 : 5,
                                height: stock.id == item.id ? 7 : 5)
                 }
@@ -901,7 +901,7 @@ struct StyleThumbnailStrip: View {
                 } label: {
                     Text("自定义")
                         .font(compact ? .footnote.bold() : .subheadline.bold())
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.appPrimaryText)
                         .padding(.horizontal, compact ? 18 : 22)
                         .padding(.vertical, compact ? 6 : 8)
                         .liquidGlass(cornerRadius: 999, interactive: true)
@@ -934,7 +934,7 @@ struct StyleThumbnailStrip: View {
                                 LinearGradient(
                                     colors: item.isMonochrome
                                         ? [.white, .gray]
-                                        : [Color.white.opacity(0.35), Color.white.opacity(0.12)],
+                                        : [Color.appFill.opacity(0.35), Color.appFill.opacity(0.12)],
                                     startPoint: .topLeading, endPoint: .bottomTrailing)
                             }
                         }
@@ -950,14 +950,14 @@ struct StyleThumbnailStrip: View {
                         if selected {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: compact ? 15 : 17, weight: .bold))
-                                .foregroundStyle(.black, Color.white)
+                                .foregroundStyle(.black, Color.appPrimaryText)
                                 .offset(x: 5, y: -5)
                                 .transition(.scale(scale: 0.5).combined(with: .opacity))
                         }
                     }
                     Text(item.name)
                         .font(.caption2.weight(selected ? .bold : .regular))
-                        .foregroundStyle(selected ? Color.white : .white.opacity(0.65))
+                        .foregroundStyle(selected ? Color.appPrimaryText : Color.appPrimaryText.opacity(0.65))
                         .lineLimit(1).minimumScaleFactor(0.75)
                         .frame(width: compact ? 58 : 68, height: 14)
                 }
@@ -1095,7 +1095,7 @@ struct CameraSampleSheet: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            Color.appBackground.ignoresSafeArea()
             VStack(spacing: 10) {
                 header
                 presetStrip
@@ -1126,13 +1126,13 @@ struct CameraSampleSheet: View {
     private func samplePane(title: String, image: UIImage?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title)
-                .font(.subheadline.bold()).foregroundStyle(.white)
+                .font(.subheadline.bold()).foregroundStyle(Color.appPrimaryText)
                 .lineLimit(1).minimumScaleFactor(0.8)
                 .frame(height: 20, alignment: .leading)
                 .id(title)
                 .transition(.opacity)
             ZStack {
-                Color.white.opacity(0.06)
+                Color.appFill.opacity(0.06)
                 if let image {
                     Image(uiImage: image)
                         .resizable()
@@ -1141,10 +1141,10 @@ struct CameraSampleSheet: View {
                                alignment: .center)
                         .transition(.opacity)
                 } else if isRendering {
-                    ProgressView().tint(.white)
+                    ProgressView().tint(Color.appPrimaryText)
                 } else {
                     Image(systemName: "photo")
-                        .foregroundStyle(.white.opacity(0.35))
+                        .foregroundStyle(Color.appPrimaryText.opacity(0.35))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1159,12 +1159,12 @@ struct CameraSampleSheet: View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(headerTitle)
-                    .font(.title2.bold()).foregroundStyle(.white)
+                    .font(.title2.bold()).foregroundStyle(Color.appPrimaryText)
                     .lineLimit(1).minimumScaleFactor(0.8)
                     .id(headerTitle)
                     .transition(.opacity)
                 Text(headerSubtitle)
-                    .font(.caption).foregroundStyle(.white.opacity(0.6))
+                    .font(.caption).foregroundStyle(Color.appPrimaryText.opacity(0.6))
                     .lineLimit(1).minimumScaleFactor(0.8)
                     .id(headerSubtitle)
                     .transition(.opacity)
@@ -1174,7 +1174,7 @@ struct CameraSampleSheet: View {
             Button { dismiss() } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Color.appPrimaryText)
                     .frame(width: 36, height: 36)
                     .liquidGlass(cornerRadius: 999, interactive: true)
             }
@@ -1197,13 +1197,13 @@ struct CameraSampleSheet: View {
                             .font(.system(size: 13, weight: .semibold))
                         Text(mode.rawValue).font(.subheadline.bold())
                     }
-                    .foregroundStyle(selected ? .black : .white)
+                    .foregroundStyle(selected ? .black : Color.appPrimaryText)
                     .frame(maxWidth: .infinity).padding(.vertical, 9)
                     .background(selected ? Color.white
-                                    : Color.white.opacity(0.10),
+                                    : Color.appFill.opacity(0.10),
                                 in: Capsule())
                     .overlay(Capsule().strokeBorder(
-                        selected ? Color.white : .white.opacity(0.2),
+                        selected ? Color.white : Color.appFill.opacity(0.2),
                         lineWidth: 1))
                     .contentShape(Capsule())
                 }
@@ -1241,10 +1241,10 @@ struct CameraSampleSheet: View {
                                     .font(.subheadline.bold())
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(selected ? .black : .white)
+                            .foregroundStyle(selected ? .black : Color.appPrimaryText)
                             .padding(.horizontal, 14).padding(.vertical, 9)
                             .background(selected ? Color.white
-                                            : Color.white.opacity(0.10),
+                                            : Color.appFill.opacity(0.10),
                                         in: Capsule())
                             .contentShape(Capsule())
                         }
@@ -1295,10 +1295,10 @@ struct CameraSampleSheet: View {
                                     .font(.subheadline.bold())
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(selected ? .black : .white)
+                            .foregroundStyle(selected ? .black : Color.appPrimaryText)
                             .padding(.horizontal, 14).padding(.vertical, 9)
                             .background(selected ? Color.sunset
-                                            : Color.white.opacity(0.10),
+                                            : Color.appFill.opacity(0.10),
                                         in: Capsule())
                             .contentShape(Capsule())
                         }
@@ -1517,7 +1517,7 @@ struct PalettePadView: View {
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.footnote.bold())
-                        .foregroundStyle(.white.opacity(0.7))
+                        .foregroundStyle(Color.appPrimaryText.opacity(0.7))
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
@@ -1537,7 +1537,7 @@ struct PalettePadView: View {
                     withAnimation(.tapSelect) { adj.paletteIntensity = max(0, adj.paletteIntensity - 5) }
                 } label: {
                     Image(systemName: "minus").font(.subheadline.bold())
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.appPrimaryText)
                         .frame(width: 28, height: 24).contentShape(Rectangle())
                 }
                 .accessibilityLabel("调色板强度减")
@@ -1546,7 +1546,7 @@ struct PalettePadView: View {
                         ForEach(0..<21, id: \.self) { i in
                             Capsule()
                                 .fill(Double(i) * 5 <= adj.paletteIntensity
-                                      ? Color.sunset : Color.white.opacity(0.3))
+                                      ? Color.sunset : Color.appFill.opacity(0.3))
                                 .frame(width: 2.5, height: i % 5 == 0 ? 14 : 9)
                             if i < 20 { Spacer() }
                         }
@@ -1563,7 +1563,7 @@ struct PalettePadView: View {
                     withAnimation(.tapSelect) { adj.paletteIntensity = min(100, adj.paletteIntensity + 5) }
                 } label: {
                     Image(systemName: "plus").font(.subheadline.bold())
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.appPrimaryText)
                         .frame(width: 28, height: 24).contentShape(Rectangle())
                 }
                 .accessibilityLabel("调色板强度加")
@@ -1574,9 +1574,9 @@ struct PalettePadView: View {
 
     private func valueLabel(_ title: String, _ value: Double) -> some View {
         HStack(spacing: 4) {
-            Text(title).foregroundStyle(.white.opacity(0.65))
+            Text(title).foregroundStyle(Color.appPrimaryText.opacity(0.65))
             Text("\(Int(value.rounded()))")
-                .fontWeight(.bold).monospacedDigit().foregroundStyle(.white)
+                .fontWeight(.bold).monospacedDigit().foregroundStyle(Color.appPrimaryText)
         }
     }
 
@@ -1626,7 +1626,7 @@ struct PalettePadView: View {
             .frame(width: width, height: height)
             .overlay(
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(.white.opacity(0.35), lineWidth: 1))
+                    .strokeBorder(Color.appPrimaryText.opacity(0.35), lineWidth: 1))
             .shadow(color: .black.opacity(0.4), radius: 10, y: 5)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onChanged { value in
@@ -1689,7 +1689,7 @@ struct NativeEditTabBar: View {
                             .lineLimit(1).minimumScaleFactor(0.8)
                             .frame(height: 12)
                     }
-                    .foregroundStyle(selection == tab ? .white : .white.opacity(0.55))
+                    .foregroundStyle(selection == tab ? Color.appPrimaryText : Color.appPrimaryText.opacity(0.55))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 3)
                     .contentShape(Rectangle())
@@ -1699,8 +1699,12 @@ struct NativeEditTabBar: View {
                 .accessibilityValue(selection == tab ? "当前" : "")
             }
         }
-        .padding(.horizontal, 10).padding(.vertical, 2)
-        .liquidGlass(cornerRadius: 999, interactive: true)
+        .padding(.horizontal, 18).padding(.vertical, 2)
+        .frame(maxWidth: .infinity)
+        // 圆角取栏高一半（24）：999 超高胶囊在液态玻璃下
+        // 两端被裁切（Fu 真机：导航两边不完整），24 才是真胶囊
+        .liquidGlass(cornerRadius: 24, interactive: true)
+        .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .animation(.tapSelect, value: selection)
     }
 }
@@ -1778,6 +1782,9 @@ struct ContentView: View {
     @State private var toast: String?
     @State private var cubeCache: [String: CubeLUT] = [:]
     @State private var focusPoint: CGPoint?
+    /// 对焦点成片归一化坐标（扣 aspect-fill 裁切后），
+    /// 光圈预览虚化焦点平面用
+    @State private var focusImagePoint: CGPoint?
     @State private var appeared = false
     /// 胶片风格抽屉（ƒ 按钮/取景上滑呼出，默认隐藏）
     @State private var showFilmDrawer = false
@@ -1999,7 +2006,7 @@ struct ContentView: View {
         // 不用 GlassEffectContainer 包主界面：相邻玻璃融合会把
         // 倍数/模式胶囊和圆钮拉变形、快门外圈缺一块（真机反馈）
         ZStack {
-                Color.black.ignoresSafeArea()
+                Color.appBackground.ignoresSafeArea()
                 // 极淡光晕给底部玻璃一点折射底色，不抢取景
                 Circle().fill(Color.sunset.opacity(0.10)).frame(width: 320, height: 320)
                     .blur(radius: 100).offset(x: -150, y: 380)
@@ -2064,7 +2071,7 @@ struct ContentView: View {
         if let toast {
             VStack {
                 Text(toast)
-                    .font(.footnote).foregroundStyle(.white)
+                    .font(.footnote).foregroundStyle(Color.appPrimaryText)
                     .lineLimit(1).minimumScaleFactor(0.8)
                     .padding(.horizontal, 16).padding(.vertical, 10)
                     .liquidGlass(cornerRadius: 999)
@@ -2083,7 +2090,7 @@ struct ContentView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(Color.sunset)
-                    Text(message).font(.footnote).foregroundStyle(.white)
+                    Text(message).font(.footnote).foregroundStyle(Color.appPrimaryText)
                     Button {
                         camera.errorMessage = nil
                     } label: {
@@ -2286,7 +2293,7 @@ struct ContentView: View {
                 let rect = CGRect(x: CGFloat(i) * barWidth,
                                   y: size.height - height,
                                   width: max(1, barWidth - 1), height: height)
-                context.fill(Path(rect), with: .color(.white.opacity(0.85)))
+                context.fill(Path(rect), with: .color(Color.appPrimaryText.opacity(0.85)))
             }
         }
         .frame(width: 118, height: 44)
@@ -2308,7 +2315,7 @@ struct ContentView: View {
                 HStack {
                     Spacer()
                     Button("跳过") { finishGuide() }
-                        .font(.subheadline.bold()).foregroundStyle(.white.opacity(0.8))
+                        .font(.subheadline.bold()).foregroundStyle(Color.appPrimaryText.opacity(0.8))
                 }
                 Text(pages[guidePage].0 == "ƒ" ? "ƒ" : "")
                     .font(.system(size: 44, weight: .medium, design: .serif)).italic()
@@ -2320,9 +2327,9 @@ struct ContentView: View {
                         .foregroundStyle(Color.sunset)
                         .frame(height: 54)
                 }
-                Text(pages[guidePage].1).font(.title3.bold()).foregroundStyle(.white)
+                Text(pages[guidePage].1).font(.title3.bold()).foregroundStyle(Color.appPrimaryText)
                 Text(pages[guidePage].2)
-                    .font(.subheadline).foregroundStyle(.white.opacity(0.8))
+                    .font(.subheadline).foregroundStyle(Color.appPrimaryText.opacity(0.8))
                     .multilineTextAlignment(.center)
                     .frame(minHeight: 66)
                 HStack(spacing: 6) {
@@ -2343,7 +2350,7 @@ struct ContentView: View {
                 }
             }
             .padding(24)
-            .background(Color.black.opacity(0.72),
+            .background(Color.appPanel,
                         in: RoundedRectangle(cornerRadius: 32, style: .continuous))
             .liquidGlass(cornerRadius: 32)
             .padding(.horizontal, 28)
@@ -2385,8 +2392,54 @@ struct ContentView: View {
     /// 「保存到系统相册」才导出。编辑改到相册里点图再进。
     private func saveCaptureDirectly(_ capture: CapturedPhoto) {
         let currentStock = stock, currentAdj = adj, lut = cubeLUT
+        let hdrOn = camera.hdrEnabled
         showToast("保存中…")
         Task.detached(priority: .userInitiated) {
+            // 原生无修改直通系统原文件：不解码、不重编码，
+            // P3/HDR gain map/EXIF/Live 配对标识原样保留，
+            // 这是与系统相机同画质的唯一路径。条件任一不满足
+            // （胶片/油润去锐化/水印/光圈虚化/画幅裁切/手动
+            // 镜像）走下方处理管线。
+            let cropNeeded: Bool = {
+                guard let aspect = capture.cropAspect, aspect > 0 else {
+                    return false
+                }
+                let e = capture.orientedImage.extent
+                return e.height > 0
+                    && abs(e.width / e.height - aspect) >= 0.01
+            }()
+            // HDR 关时原文件仍带 gain map，直通会违背开关，走管线剥离
+            if hdrOn, currentAdj.originalMode, currentAdj.sharpeningEnabled,
+               currentAdj.markStyle == .off, currentAdj.aperture >= 7.9,
+               !cropNeeded, capture.originalDataIsDisplayReady,
+               let originalData = capture.originalData {
+                do {
+                    // 原文件已有 GPS 就不写（写了要重编码一代）；
+                    // 无 GPS 才把拍摄位置嵌入（0.98 保 gain map）
+                    let needsGPS = PhotoSaver.gpsLocation(from: originalData) == nil
+                    _ = try PhotoSaver.AppAlbum.save(
+                        jpeg: originalData,
+                        rawData: capture.rawData,
+                        liveMovieURL: capture.liveURL,
+                        location: needsGPS
+                            ? (capture.location
+                               ?? LocationTracker.shared.latestLocation)
+                            : nil,
+                        filterName: nil,
+                        metadata: nil)
+                    await MainActor.run {
+                        Haptics.success()
+                        showToast(capture.rawData != nil
+                                  ? "已存 APP 相册（原文件 + RAW）"
+                                  : "已存 APP 相册，点相册可导出")
+                    }
+                } catch {
+                    await MainActor.run {
+                        showToast("保存失败，请重试")
+                    }
+                }
+                return
+            }
             var base = capture.orientedImage
             if let aspect = capture.cropAspect, aspect > 0 {
                 let e = base.extent
@@ -2402,7 +2455,8 @@ struct ContentView: View {
             }
             let processed = FilmProcessor.shared.process(
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
-                seed: CGFloat.random(in: 0...100), depth: capture.depthImage, portraitMatte: capture.portraitMatteImage, hairMatte: capture.hairMatteImage, glassesMatte: capture.glassesMatteImage)
+                seed: CGFloat.random(in: 0...100), depth: capture.depthImage, portraitMatte: capture.portraitMatteImage, hairMatte: capture.hairMatteImage, glassesMatte: capture.glassesMatteImage,
+                focusPoint: capture.focusPoint)
             // gain map 按基底裁切比例同步裁切，保持与成片对齐
             var gainMap = capture.hdrGainMapImage
             if let gain = gainMap, base.extent != capture.orientedImage.extent,
@@ -2524,16 +2578,16 @@ struct ContentView: View {
                                          @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(title).font(.caption.bold())
-                .foregroundStyle(.white.opacity(0.65))
+                .foregroundStyle(Color.appPrimaryText.opacity(0.65))
             content()
             if let note {
                 Text(note).font(.caption2)
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(Color.appPrimaryText.opacity(0.55))
             }
         }
         .padding(18)
         .frame(width: menu.cardWidth)
-        .background(Color.black.opacity(0.72),
+        .background(Color.appPanel,
                     in: RoundedRectangle(cornerRadius: 28, style: .continuous))
         .liquidGlass(cornerRadius: 28)
         .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
@@ -2640,15 +2694,15 @@ struct ContentView: View {
 
     private var hdrMenuCard: some View {
         menuCard(.hdr, title: "HDR",
-                 note: "开：亮堂保留明暗；关：速度优先") {
+                 note: "开：亮堂保留明暗；关：不写 HDR 高光层") {
             menuSegments {
                 segmentButton("关闭", selected: !camera.hdrEnabled) {
                     camera.hdrEnabled = false
-                    showToast("HDR 关（速度优先）"); closeTopMenu()
+                    showToast("HDR 关"); closeTopMenu()
                 }
                 segmentButton("开启", selected: camera.hdrEnabled) {
                     camera.hdrEnabled = true
-                    showToast("HDR 开（夜景质量优先）"); closeTopMenu()
+                    showToast("HDR 开"); closeTopMenu()
                 }
             }
         }
@@ -2692,7 +2746,7 @@ struct ContentView: View {
                 // 视频防抖收进视频格式菜单（顶栏不再单放防抖按钮）；
                 // 选防抖不关菜单，可顺手再选格式，点菜单外收起
                 Text("防抖").font(.caption.bold())
-                    .foregroundStyle(.white.opacity(0.65))
+                    .foregroundStyle(Color.appPrimaryText.opacity(0.65))
                 menuSegments {
                     ForEach(LiveStabilizationLevel.allCases) { level in
                         segmentButton(level.label,
@@ -2709,7 +2763,7 @@ struct ContentView: View {
     /// 顶栏按钮打开态底衬（对应二级菜单展开时高亮）
     private func topButtonBackground(_ menu: TopMenu) -> some View {
         RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .fill(topMenu == menu ? Color.white.opacity(0.16) : Color.clear)
+            .fill(topMenu == menu ? Color.appFill.opacity(0.16) : Color.clear)
     }
 
     // MARK: 顶栏（原生小图标一排：闪光 / HDR / Live / 防抖 / 画幅 / 格式像素）
@@ -2726,7 +2780,7 @@ struct ContentView: View {
                         Text(String(format: "%d:%02d", camera.recordingSeconds / 60,
                                     camera.recordingSeconds % 60))
                             .font(.subheadline.bold().monospacedDigit())
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Color.appPrimaryText)
                     }
                     .padding(.horizontal, 12).padding(.vertical, 6)
                 }
@@ -2741,8 +2795,7 @@ struct ContentView: View {
                 // 后边按钮自动补位（HStack 条件视图不占宽）
                 if camera.livePhotoEnabled {
                     stabilizationTopButton
-                        .transition(.opacity.combined(
-                            with: .scale(scale: 0.7)))
+                        .layoutPriority(1)
                 }
                 aspectTopButton
                 formatTopButton
@@ -2767,7 +2820,9 @@ struct ContentView: View {
     /// 照片模式 Live 开才生效（Live 关显示关闭，菜单内说明）；视频恒生效。
     private var stabilizationTopButton: some View {
         let liveGate = captureMode != .video && !camera.livePhotoEnabled
-        let level = liveGate ? LiveStabilizationLevel.off : camera.stabilization
+        // 图标显示实际生效档（封顶/降级后如实显示，不拿偏好档冒充）
+        let level = liveGate ? LiveStabilizationLevel.off
+            : camera.actualStabilization
         return Button {
             toggleTopMenu(.stabilization)
         } label: {
@@ -2785,7 +2840,7 @@ struct ContentView: View {
                     .lineLimit(1)
             }
             .foregroundStyle(level != .off ? Color.sunset : .gray)
-            .frame(width: 44, height: 48)
+            .frame(width: 42, height: 48)
             .background(topButtonBackground(.stabilization))
             .contentShape(Rectangle())
         }
@@ -2798,7 +2853,7 @@ struct ContentView: View {
         } label: {
             Image(systemName: camera.torchOn ? "bolt.fill" : "bolt.slash.fill")
                 .foregroundStyle(camera.torchOn ? Color.sunset : .gray)
-                .frame(width: 44, height: 48)
+                .frame(width: 42, height: 48)
                 .background(topButtonBackground(.torch))
                 .contentShape(Rectangle())
         }
@@ -2811,7 +2866,7 @@ struct ContentView: View {
         } label: {
             Text(camera.videoFormat.label)
                 .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(.white)
+                .foregroundStyle(Color.appPrimaryText)
                 .frame(width: 84, height: 48)
                 .background(topButtonBackground(.videoFormat))
                 .contentShape(Rectangle())
@@ -2826,7 +2881,7 @@ struct ContentView: View {
             Spacer()
             VStack(spacing: 10) {
                 HStack {
-                    Text("光圈").font(.subheadline.bold()).foregroundStyle(.white)
+                    Text("光圈").font(.subheadline.bold()).foregroundStyle(Color.appPrimaryText)
                     Spacer()
                     Text(String(format: "ƒ/%.1f", adj.aperture))
                         .font(.subheadline.bold().monospacedDigit())
@@ -2840,7 +2895,7 @@ struct ContentView: View {
                         Label("恢复默认", systemImage: "arrow.counterclockwise")
                             .font(.caption.bold())
                             .foregroundStyle(abs(adj.aperture - FilmAdjustments().aperture) < 0.01
-                                             ? .white.opacity(0.35) : Color.sunset)
+                                             ? Color.appPrimaryText.opacity(0.35) : Color.sunset)
                             .padding(.horizontal, 10)
                             .frame(height: 30)
                             .liquidGlass(cornerRadius: 999, interactive: true)
@@ -2852,28 +2907,28 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Color.appPrimaryText)
                             .frame(width: 30, height: 30)
                             .liquidGlass(cornerRadius: 999, interactive: true)
                     }
                     .accessibilityLabel("关闭光圈")
                 }
                 HStack(spacing: 12) {
-                    Text("ƒ/1.4").font(.caption2).foregroundStyle(.white.opacity(0.6))
+                    Text("ƒ/1.4").font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.6))
                     GuardedSlider(value: Binding(
                         get: { log2(adj.aperture) },
                         set: { adj.aperture = pow(2, $0) }),
                                   range: log2(1.4)...4)
-                    Text("ƒ/16").font(.caption2).foregroundStyle(.white.opacity(0.6))
+                    Text("ƒ/16").font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.6))
                 }
                 Text(captureMode == .video
                      ? "视频原始录制，光圈虚化只作用照片"
                      : "取景预览实时虚化（与成片同一管线），f 越小边缘越虚，ƒ/8 以上全清晰")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                    .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.5))
                     .multilineTextAlignment(.center)
             }
             .padding(.horizontal, 20).padding(.vertical, 16)
-            .background(Color.black.opacity(0.72),
+            .background(Color.appPanel,
                         in: RoundedRectangle(cornerRadius: 28, style: .continuous))
             .liquidGlass(cornerRadius: 28)
             .padding(.horizontal, 14)
@@ -2892,8 +2947,8 @@ struct ContentView: View {
             Haptics.impact(.light)
         } label: {
             Image(systemName: "gearshape.fill")
-                .foregroundStyle(.white.opacity(0.85))
-                .frame(width: 40, height: 48)
+                .foregroundStyle(Color.appPrimaryText.opacity(0.85))
+                .frame(width: 38, height: 48)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("设置")
@@ -2914,7 +2969,7 @@ struct ContentView: View {
                         .offset(x: 6, y: 4)
                 }
             }
-            .frame(width: 44, height: 48)
+            .frame(width: 42, height: 48)
             .background(topButtonBackground(.flash))
             .contentShape(Rectangle())
         }
@@ -2927,7 +2982,7 @@ struct ContentView: View {
         } label: {
             Image(systemName: camera.livePhotoEnabled ? "livephoto" : "livephoto.slash")
                 .foregroundStyle(camera.livePhotoEnabled ? Color.sunset : .gray)
-                .frame(width: 44, height: 48)
+                .frame(width: 42, height: 48)
                 .background(topButtonBackground(.live))
                 .contentShape(Rectangle())
         }
@@ -2970,7 +3025,7 @@ struct ContentView: View {
                 Text("\(countdownRemaining)")
                     .font(.system(size: 96, weight: .bold, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Color.appPrimaryText)
                     .shadow(color: .black.opacity(0.55), radius: 12, y: 4)
                 Button {
                     cancelCountdown()
@@ -2978,7 +3033,7 @@ struct ContentView: View {
                     showToast("定时已取消")
                 } label: {
                     Text("取消")
-                        .font(.subheadline.bold()).foregroundStyle(.white)
+                        .font(.subheadline.bold()).foregroundStyle(Color.appPrimaryText)
                         .padding(.horizontal, 22).padding(.vertical, 9)
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
@@ -3000,8 +3055,8 @@ struct ContentView: View {
                     .font(.system(size: 10, weight: .semibold))
                     .lineLimit(1).minimumScaleFactor(0.8)
             }
-            .foregroundStyle(frontLandscapeActive ? Color.sunset : .white)
-            .frame(width: 46, height: 48)
+            .foregroundStyle(frontLandscapeActive ? Color.sunset : Color.appPrimaryText)
+            .frame(width: 44, height: 48)
             .background(topButtonBackground(.aspect))
             .contentShape(Rectangle())
         }
@@ -3018,10 +3073,10 @@ struct ContentView: View {
                     .font(.system(size: 13, weight: .bold))
                 Text("\(camera.resolution.rawValue)")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.75))
+                    .foregroundStyle(Color.appPrimaryText.opacity(0.75))
             }
-            .foregroundStyle(camera.rawEnabled ? Color.sunset : .white)
-            .frame(width: 54, height: 48)
+            .foregroundStyle(camera.rawEnabled ? Color.sunset : Color.appPrimaryText)
+            .frame(width: 50, height: 48)
             .background(topButtonBackground(.format))
             .contentShape(Rectangle())
         }
@@ -3042,7 +3097,7 @@ struct ContentView: View {
                 }
             }
             .foregroundStyle(camera.hdrEnabled ? Color.sunset : .gray)
-            .frame(width: 44, height: 48)
+            .frame(width: 42, height: 48)
             .background(topButtonBackground(.hdr))
             .contentShape(Rectangle())
         }
@@ -3054,7 +3109,7 @@ struct ContentView: View {
     /// 格式弹窗卡片本体（与定位修饰符拆开，避免长链类型检查超时）
     private var formatPanelCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-        Text("格式").font(.caption.bold()).foregroundStyle(.white.opacity(0.65))
+        Text("格式").font(.caption.bold()).foregroundStyle(Color.appPrimaryText.opacity(0.65))
         // 普通 / RAW：每拍可自由切换，RAW 存胶片成片 + 原始 RAW 两张
         menuSegments {
             segmentButton("普通", selected: !camera.rawEnabled) {
@@ -3070,7 +3125,7 @@ struct ContentView: View {
             .opacity(camera.rawSupported ? 1 : 0.35)
         }
 
-        Text("像素").font(.caption.bold()).foregroundStyle(.white.opacity(0.65))
+        Text("像素").font(.caption.bold()).foregroundStyle(Color.appPrimaryText.opacity(0.65))
         menuSegments {
             ForEach(PhotoResolution.allCases) { option in
                 segmentButton(option.label, selected: camera.resolution == option) {
@@ -3081,7 +3136,7 @@ struct ContentView: View {
                 .opacity(Double(option.rawValue) > camera.availableMaxMP + 6 ? 0.35 : 1)
             }
             if camera.isSwitchingResolution {
-                ProgressView().tint(.white).scaleEffect(0.8)
+                ProgressView().tint(Color.appPrimaryText).scaleEffect(0.8)
                     .padding(.horizontal, 4)
             }
         }
@@ -3090,7 +3145,7 @@ struct ContentView: View {
         // 胶片显示当前相机 · 风格，不再残留上次风格名（如浓郁直出）
         Text("\(currentLookName) · 当前 \(camera.maxPhotoSizeText)"
              + (camera.lastCaptureInfo.isEmpty ? "" : " · \(camera.lastCaptureInfo)"))
-            .font(.caption2).foregroundStyle(.white.opacity(0.55))
+            .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.55))
             .lineLimit(1).minimumScaleFactor(0.8)
             .id(currentLookName)
             .transition(.opacity)
@@ -3098,7 +3153,7 @@ struct ContentView: View {
         }
         .padding(18)
         .frame(width: 292)
-        .background(Color.black.opacity(0.72),
+        .background(Color.appPanel,
                     in: RoundedRectangle(cornerRadius: 28, style: .continuous))
         .liquidGlass(cornerRadius: 28)
         .glassMorphID("formatPanel", in: glassNamespace)
@@ -3117,11 +3172,11 @@ struct ContentView: View {
         } label: {
             Text(title)
                 .font(.subheadline.bold())
-                .foregroundStyle(selected ? .black : .white.opacity(0.85))
+                .foregroundStyle(selected ? .black : Color.appPrimaryText.opacity(0.85))
                 .lineLimit(1).minimumScaleFactor(0.8)
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 8).padding(.vertical, 9)
-                .background(selected ? tint : Color.white.opacity(0.10),
+                .background(selected ? tint : Color.appFill.opacity(0.10),
                             in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .scaleEffect(selected ? 1 : 0.98)
@@ -3151,7 +3206,8 @@ struct ContentView: View {
                                 // 虚化开启时走管线，取景实时看出虚化变化；
                                 // 按住看原图时长按直通，松手恢复模拟
                                 rawPreview: captureMode == .video || holdOriginal
-                                    || (adj.originalMode && adj.aperture >= 7.9))
+                                    || (adj.originalMode && adj.aperture >= 7.9),
+                                focusPoint: focusImagePoint)
             } else {
                 placeholder
             }
@@ -3163,7 +3219,7 @@ struct ContentView: View {
             if holdOriginal && captureMode == .photo {
                 VStack {
                     Text("原图")
-                        .font(.caption.bold()).foregroundStyle(.white)
+                        .font(.caption.bold()).foregroundStyle(Color.appPrimaryText)
                         .padding(.horizontal, 12).padding(.vertical, 5)
                         .liquidGlass(cornerRadius: 999)
                         .padding(.top, 12)
@@ -3188,9 +3244,10 @@ struct ContentView: View {
             if let focusPoint {
                 RoundedRectangle(cornerRadius: 6)
                     .stroke(Color.sunset, lineWidth: 1.5)
-                    .frame(width: 72, height: 72)
+                    .frame(width: 64, height: 64)
                     .position(focusPoint)
                     .allowsHitTesting(false)
+                    .transition(.scale(scale: 1.25).combined(with: .opacity))
             }
             if showExposure && camera.state == .running {
                 exposureOverlay
@@ -3230,7 +3287,7 @@ struct ContentView: View {
                               ? "arrow.down.right.and.arrow.up.left"
                               : "arrow.up.left.and.arrow.down.right")
                             .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(camera.frontWide ? Color.sunset : .white)
+                            .foregroundStyle(camera.frontWide ? Color.sunset : Color.appPrimaryText)
                             .frame(width: 48, height: 48)
                             .background(.black.opacity(0.45), in: Circle())
                             .liquidGlass(cornerRadius: 999, interactive: true)
@@ -3263,9 +3320,24 @@ struct ContentView: View {
             guard camera.state == .running else { return }
             let topInset = (height - previewHeight) / 2
             guard location.y >= topInset, location.y <= topInset + previewHeight else { return }
-            focusPoint = location
-            camera.focus(at: CGPoint(x: location.x / max(width, 1),
-                                     y: (location.y - topInset) / max(previewHeight, 1)))
+            // 对焦框立即出现（不等设备回调），点哪框哪
+            withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                focusPoint = location
+            }
+            Haptics.impact(.light)
+            // 取景框坐标 -> 成片坐标：预览 aspect-fill 裁掉
+            // 一部分画面，不扣裁切点边缘会对到画面外侧主体
+            let frameAspect = width / max(previewHeight, 1)
+            let imageAspect = max(camera.previewAspect, 0.1)
+            let visibleW = min(1, frameAspect / imageAspect)
+            let visibleH = min(1, imageAspect / frameAspect)
+            let nx = location.x / max(width, 1)
+            let ny = (location.y - topInset) / max(previewHeight, 1)
+            let imagePoint = CGPoint(
+                x: 0.5 + (nx - 0.5) * visibleW,
+                y: 0.5 + (ny - 0.5) * visibleH)
+            focusImagePoint = imagePoint
+            camera.focus(at: imagePoint)
             // 点按对焦后短暂出现曝光滑杆（原生式），3.5 秒自动收起
             withAnimation(glassSpring) { showExposure = true }
             scheduleExposureHide()
@@ -3313,7 +3385,7 @@ struct ContentView: View {
                     path.addLine(to: CGPoint(x: geo.size.width, y: y))
                 }
             }
-            .stroke(.white.opacity(0.35), lineWidth: 0.7)
+            .stroke(Color.appPrimaryText.opacity(0.35), lineWidth: 0.7)
         }
     }
 
@@ -3354,25 +3426,25 @@ struct ContentView: View {
     private var exposureOverlay: some View {
         HStack {
             Spacer()
-            VStack(spacing: 10) {
+            VStack(spacing: 6) {
                 Image(systemName: "sun.max.fill")
-                    .font(.caption).foregroundStyle(Color.sunset)
+                    .font(.caption2).foregroundStyle(Color.sunset)
                 GuardedSlider(value: Binding(
                     get: { Double(camera.exposureBias) },
                     set: { camera.setExposureBias(Float($0)) }), range: -2...2)
-                    .frame(width: 150)
+                    .frame(width: 112)
                     .rotationEffect(.degrees(-90))
-                    .frame(width: 44, height: 150)
+                    .frame(width: 36, height: 112)
                 Text(String(format: "%+.1f", camera.exposureBias))
-                    .font(.caption2.monospacedDigit()).foregroundStyle(.white)
+                    .font(.caption2.monospacedDigit()).foregroundStyle(Color.appPrimaryText)
             }
-            .padding(.vertical, 14).padding(.horizontal, 6)
+            .padding(.vertical, 9).padding(.horizontal, 4)
             .liquidGlass(cornerRadius: 999, interactive: true)
             .contentShape(Capsule())
             // 双击整条恢复默认 0；与滑杆拖动共存（拖动不触发双击，
             // 双击不抢拖动），不影响点按对焦/捏合/上滑手势
             .gesture(TapGesture(count: 2).onEnded { resetExposureBias() })
-            .padding(.trailing, 14)
+            .padding(.trailing, 10)
             .accessibilityElement(children: .contain)
             .accessibilityHint("双击恢复默认曝光 0")
         }
@@ -3399,9 +3471,9 @@ struct ContentView: View {
                 } label: {
                     Text(stop == 0.5 ? ".5" : stop == 1 ? "1×" : "\(Int(stop))")
                         .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(selected ? Color.sunset : .white)
+                        .foregroundStyle(selected ? Color.sunset : Color.appPrimaryText)
                         .frame(width: 42, height: 42)
-                        .background(selected ? Color.white.opacity(0.18) : Color.clear,
+                        .background(selected ? Color.appFill.opacity(0.18) : Color.clear,
                                     in: Circle())
                         .contentShape(Circle())
                         .scaleEffect(selected ? 1.08 : 1)
@@ -3445,7 +3517,7 @@ struct ContentView: View {
                     .font(.system(size: 20, weight: .medium, design: .serif))
                     .italic()
                     .foregroundStyle(showAperturePanel || adj.aperture < 7.9
-                                     ? Color.sunset : .white)
+                                     ? Color.sunset : Color.appPrimaryText)
                     // 斜体 ƒ 顶部右倾、墨迹超出排版框，显式居中并光学左移 1pt 对齐圆心
                     .offset(x: -1)
                     .frame(width: 58, height: 58, alignment: .center)
@@ -3471,7 +3543,7 @@ struct ContentView: View {
             } label: {
                 // 原生式快门：完整外圈环 + 内圆，不用液态玻璃（会缺一块/变形）
                 ZStack {
-                    Circle().strokeBorder(.white, lineWidth: 4)
+                    Circle().strokeBorder(Color.appPrimaryText, lineWidth: 4)
                         .frame(width: 76, height: 76)
                     if captureMode == .video {
                         if camera.isRecording {
@@ -3523,7 +3595,7 @@ struct ContentView: View {
                         }
                     }
                     .foregroundStyle(showControlPanel || adj.texture != .standard
-                                     ? Color.sunset : .white)
+                                     ? Color.sunset : Color.appPrimaryText)
                     .frame(width: 58, height: 58)
                     .liquidGlass(cornerRadius: 999, interactive: true)
                 }
@@ -3547,14 +3619,14 @@ struct ContentView: View {
                     } else {
                         Image(systemName: "photo.on.rectangle")
                             .font(.system(size: 20, weight: .medium))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Color.appPrimaryText)
                             .frame(width: 52, height: 52)
                             .liquidGlass(cornerRadius: 999, interactive: true)
                     }
                 }
                 .frame(width: 52, height: 52)
                 .clipShape(Circle())
-                .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 1))
+                .overlay(Circle().strokeBorder(Color.appPrimaryText.opacity(0.35), lineWidth: 1))
             }
             .accessibilityLabel("相册")
 
@@ -3567,10 +3639,10 @@ struct ContentView: View {
                         Text(mode.rawValue)
                             .font(.subheadline.bold())
                             .foregroundStyle(captureMode == mode
-                                             ? Color.sunset : .white.opacity(0.85))
+                                             ? Color.sunset : Color.appPrimaryText.opacity(0.85))
                             .padding(.horizontal, 20).padding(.vertical, 10)
                             .background(captureMode == mode
-                                        ? Color.white.opacity(0.16) : Color.clear,
+                                        ? Color.appFill.opacity(0.16) : Color.clear,
                                         in: Capsule())
                             .scaleEffect(captureMode == mode ? 1.04 : 1)
                     }
@@ -3589,7 +3661,7 @@ struct ContentView: View {
             } label: {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .font(.system(size: 21, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Color.appPrimaryText)
                     .frame(width: 52, height: 52)
                     .liquidGlass(cornerRadius: 999, interactive: true)
             }
@@ -3628,9 +3700,9 @@ struct ContentView: View {
             VStack(spacing: 14) {
                 Image(systemName: "camera.aperture")
                     .font(.system(size: 52, weight: .light))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(Color.appPrimaryText.opacity(0.85))
                 Text(statusText)
-                    .font(.subheadline).foregroundStyle(.white.opacity(0.8))
+                    .font(.subheadline).foregroundStyle(Color.appPrimaryText.opacity(0.8))
                     .multilineTextAlignment(.center).padding(.horizontal, 30)
                 if camera.state == .denied {
                     Button("去系统设置开启相机") {
@@ -3638,7 +3710,7 @@ struct ContentView: View {
                             UIApplication.shared.open(url)
                         }
                     }
-                    .font(.subheadline.bold()).foregroundStyle(.white)
+                    .font(.subheadline.bold()).foregroundStyle(Color.appPrimaryText)
                     .padding(.horizontal, 20).padding(.vertical, 10)
                     .liquidGlass(cornerRadius: 999, interactive: true)
                 } else if case .failed = camera.state {
@@ -3646,11 +3718,11 @@ struct ContentView: View {
                         camera.errorMessage = nil
                         camera.start()
                     }
-                    .font(.subheadline.bold()).foregroundStyle(.white)
+                    .font(.subheadline.bold()).foregroundStyle(Color.appPrimaryText)
                     .padding(.horizontal, 24).padding(.vertical, 10)
                     .liquidGlass(cornerRadius: 999, interactive: true)
                 } else {
-                    ProgressView().tint(.white)
+                    ProgressView().tint(Color.appPrimaryText)
                 }
             }
             .padding(28)
@@ -3693,12 +3765,12 @@ struct ContentView: View {
         VStack {
             Spacer()
             VStack(spacing: 14) {
-                Capsule().fill(.white.opacity(0.35)).frame(width: 44, height: 5)
+                Capsule().fill(Color.appFill.opacity(0.35)).frame(width: 44, height: 5)
                 filmDrawerHeader
                 filmDrawerContent
             }
             .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 18)
-            .background(Color.black.opacity(0.78),
+            .background(Color.appPanel,
                         in: RoundedRectangle(cornerRadius: 34, style: .continuous))
             .liquidGlass(cornerRadius: 34)
             .glassMorphID("filmDrawer", in: glassNamespace)
@@ -3726,13 +3798,13 @@ struct ContentView: View {
                     closeFilmDrawer()
                 }
             } label: {
-                Text("取消").font(.subheadline.bold()).foregroundStyle(.white)
+                Text("取消").font(.subheadline.bold()).foregroundStyle(Color.appPrimaryText)
                     .padding(.horizontal, 18).padding(.vertical, 8)
                     .liquidGlass(cornerRadius: 999, interactive: true)
             }
             Spacer()
             Text(drawerShowsPalette ? "自定义" : "相机")
-                .font(.headline).foregroundStyle(.white.opacity(0.85))
+                .font(.headline).foregroundStyle(Color.appPrimaryText.opacity(0.85))
             Spacer()
             Button {
                 closeFilmDrawer()
@@ -3766,11 +3838,11 @@ struct ContentView: View {
                 precache: true)
             // 模拟强度：拖动时取景预览实时变化
             HStack(spacing: 12) {
-                Text("模拟强度").font(.subheadline).foregroundStyle(.white)
+                Text("模拟强度").font(.subheadline).foregroundStyle(Color.appPrimaryText)
                     .frame(width: 76, alignment: .leading)
-                GuardedSlider(value: $adj.strength, range: 0...1, tint: .white)
+                GuardedSlider(value: $adj.strength, range: 0...1, tint: Color.appPrimaryText)
                 Text("\(Int((adj.strength * 100).rounded()))")
-                    .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.75))
+                    .font(.caption.monospacedDigit()).foregroundStyle(Color.appPrimaryText.opacity(0.75))
                     .frame(width: 36, alignment: .trailing)
             }
         }
@@ -3790,7 +3862,7 @@ struct ContentView: View {
             Spacer()
             VStack(spacing: 10) {
                 // 拖拽把手：上拉展开三级，下拉收回二级/关闭
-                Capsule().fill(.white.opacity(0.35)).frame(width: 44, height: 5)
+                Capsule().fill(Color.appFill.opacity(0.35)).frame(width: 44, height: 5)
                     .frame(maxWidth: .infinity).frame(height: 18)
                     .contentShape(Rectangle())
                     .gesture(DragGesture(minimumDistance: 24).onEnded { value in
@@ -3835,11 +3907,11 @@ struct ContentView: View {
 
                 if !controlExpanded && !adj.originalMode {
                     Text("上拉查看相机详情")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.45))
+                        .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.45))
                 }
             }
             .padding(.horizontal, 18).padding(.top, 6).padding(.bottom, 12)
-            .background(Color.black.opacity(0.82),
+            .background(Color.appPanel,
                         in: RoundedRectangle(cornerRadius: 34, style: .continuous))
             .liquidGlass(cornerRadius: 34)
             .glassMorphID("controlPanel", in: glassNamespace)
@@ -3894,12 +3966,12 @@ struct ContentView: View {
                 Image(systemName: icon).font(.system(size: 13, weight: .semibold))
                 Text(title).font(.subheadline.bold())
             }
-            .foregroundStyle(selected ? .black : .white)
+            .foregroundStyle(selected ? .black : Color.appPrimaryText)
             .frame(maxWidth: .infinity).padding(.vertical, 10)
-            .background(selected ? Color.white : Color.white.opacity(0.10),
+            .background(selected ? Color.white : Color.appFill.opacity(0.10),
                         in: Capsule())
             .overlay(Capsule().strokeBorder(
-                selected ? Color.white : .white.opacity(0.2), lineWidth: 1))
+                selected ? Color.white : Color.appFill.opacity(0.2), lineWidth: 1))
             .contentShape(Capsule())
             .scaleEffect(selected ? 1.03 : 1)
         }
@@ -3945,7 +4017,7 @@ struct ContentView: View {
             Text(adj.originalMode
                  ? (adj.sharpeningEnabled ? "原生" : "油润")
                  : "胶片 · 质感")
-                .font(.headline).foregroundStyle(.white)
+                .font(.headline).foregroundStyle(Color.appPrimaryText)
                 .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 .id(currentLookName)
                 .transition(.opacity)
@@ -3965,7 +4037,7 @@ struct ContentView: View {
                     Text("样片").font(.subheadline.bold())
                         .lineLimit(1).minimumScaleFactor(0.8)
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(Color.appPrimaryText)
                 .padding(.horizontal, 12).padding(.vertical, 8)
                 .liquidGlass(cornerRadius: 999, interactive: true)
                 .contentShape(Capsule())
@@ -3975,7 +4047,7 @@ struct ContentView: View {
             Button { closeControlPanel() } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Color.appPrimaryText)
                     .frame(width: 36, height: 36)
                     .liquidGlass(cornerRadius: 999, interactive: true)
             }
@@ -4001,7 +4073,7 @@ struct ContentView: View {
     private var importedLUTSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("导入 LUT").font(.subheadline.bold()).foregroundStyle(.white)
+                Text("导入 LUT").font(.subheadline.bold()).foregroundStyle(Color.appPrimaryText)
                 Spacer()
                 Button {
                     showLUTImporter = true
@@ -4013,7 +4085,7 @@ struct ContentView: View {
             }
             if importedLUTNames.isEmpty {
                 Text("还没有导入的 LUT，点右上角从「文件」选 .cube")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                    .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.5))
             } else {
                 ForEach(importedLUTNames, id: \.self) { name in
                     HStack(spacing: 10) {
@@ -4028,7 +4100,7 @@ struct ContentView: View {
                                       && stock.cameraID == "custom"
                                       ? "checkmark.circle.fill" : "circle")
                                     .foregroundStyle(Color.sunset)
-                                Text(name).font(.subheadline).foregroundStyle(.white)
+                                Text(name).font(.subheadline).foregroundStyle(Color.appPrimaryText)
                                     .lineLimit(1)
                             }
                         }
@@ -4037,12 +4109,12 @@ struct ContentView: View {
                             deleteImportedLUT(name: name)
                         } label: {
                             Image(systemName: "trash")
-                                .font(.caption).foregroundStyle(.white.opacity(0.55))
+                                .font(.caption).foregroundStyle(Color.appPrimaryText.opacity(0.55))
                         }
                         .accessibilityLabel("删除 \(name)")
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(.white.opacity(0.07),
+                    .background(Color.appFill.opacity(0.07),
                                 in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
             }
@@ -4103,13 +4175,13 @@ struct ContentView: View {
 
     private var strengthRow: some View {
         HStack(spacing: 12) {
-            Text("模拟强度").font(.subheadline).foregroundStyle(.white)
+            Text("模拟强度").font(.subheadline).foregroundStyle(Color.appPrimaryText)
                 .lineLimit(1)
                 .frame(width: 76, alignment: .leading)
-            GuardedSlider(value: $adj.strength, range: 0...1, tint: .white)
+            GuardedSlider(value: $adj.strength, range: 0...1, tint: Color.appPrimaryText)
             Text("\(Int((adj.strength * 100).rounded()))")
                 .font(.caption.monospacedDigit())
-                .foregroundStyle(.white.opacity(0.75))
+                .foregroundStyle(Color.appPrimaryText.opacity(0.75))
                 .frame(width: 36, alignment: .trailing)
         }
     }
@@ -4119,7 +4191,7 @@ struct ContentView: View {
     private var originalPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("\(currentLookName)直拍：胶片与质感不生效，切胶片预设恢复模拟。防抖 / HDR / Live / 像素 / 画幅在主界面顶部调整")
-                .font(.caption).foregroundStyle(.white.opacity(0.6))
+                .font(.caption).foregroundStyle(Color.appPrimaryText.opacity(0.6))
                 .fixedSize(horizontal: false, vertical: true)
             SharpeningToggle(isOn: $adj.sharpeningEnabled)
         }
@@ -4149,27 +4221,27 @@ struct ContentView: View {
                     .liquidGlass(cornerRadius: 20)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(stock.cameraName)
-                        .font(.title2.bold()).foregroundStyle(.white)
+                        .font(.title2.bold()).foregroundStyle(Color.appPrimaryText)
                     HStack(spacing: 6) {
                         ForEach(stock.cameraTags, id: \.self) { tag in
                             Text(tag).font(.caption.bold())
-                                .foregroundStyle(.white.opacity(0.85))
+                                .foregroundStyle(Color.appPrimaryText.opacity(0.85))
                                 .padding(.horizontal, 10).padding(.vertical, 4)
-                                .background(.white.opacity(0.14), in: Capsule())
+                                .background(Color.appFill.opacity(0.14), in: Capsule())
                         }
                     }
                 }
                 Spacer()
             }
             Text(stock.strippingCameraPrefix(from: stock.cameraIntro))
-                .font(.subheadline).foregroundStyle(.white.opacity(0.75))
+                .font(.subheadline).foregroundStyle(Color.appPrimaryText.opacity(0.75))
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private var colorConfigSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("色彩配置").font(.headline).foregroundStyle(.white)
+            Text("色彩配置").font(.headline).foregroundStyle(Color.appPrimaryText)
             HStack(spacing: 12) {
                 ForEach(favorites.ordered(
                     FilmStock.stocks(forCamera: stock.cameraID))) { item in
@@ -4187,7 +4259,7 @@ struct ContentView: View {
                                         startPoint: .topLeading, endPoint: .bottomTrailing))
                                     .frame(height: 64)
                                 Text(item.name)
-                                    .font(.subheadline.bold()).foregroundStyle(.white)
+                                    .font(.subheadline.bold()).foregroundStyle(Color.appPrimaryText)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(10)
                                 if selected {
@@ -4200,10 +4272,10 @@ struct ContentView: View {
                             }
                             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
                                 .strokeBorder(selected ? Color.sunset
-                                              : .white.opacity(0.2),
+                                              : Color.appFill.opacity(0.2),
                                               lineWidth: selected ? 2.5 : 1))
                             Text(item.noteWithoutCameraPrefix)
-                                .font(.caption2).foregroundStyle(.white.opacity(0.6))
+                                .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.6))
                                 .lineLimit(2).multilineTextAlignment(.center)
                                 .frame(height: 28)
                         }
@@ -4225,7 +4297,7 @@ struct ContentView: View {
 
     private var qualitySection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("画质").font(.headline).foregroundStyle(.white)
+            Text("画质").font(.headline).foregroundStyle(Color.appPrimaryText)
             // 清晰与锐化合并：只有一个锐化开关。胶片默认关（切胶片
             // 预设强制回关），这里可手动开，下次切胶片再回默认关
             SharpeningToggle(isOn: $adj.sharpeningEnabled)
@@ -4236,11 +4308,11 @@ struct ContentView: View {
 
     private var aspectSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("画幅比例").font(.headline).foregroundStyle(.white)
+            Text("画幅比例").font(.headline).foregroundStyle(Color.appPrimaryText)
             Text(camera.position == .front
                  ? "前置画幅与后置一致，4:3 / 3:2 / 1:1 / 16:9 都可切"
                  : "4:3 / 3:2 / 1:1 / 16:9，前后置都可切")
-                .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.5))
             HStack(spacing: 10) {
                 ForEach(CaptureAspect.allCases, id: \.label) { option in
                     let selected = aspect == option && !frontLandscapeActive
@@ -4257,15 +4329,15 @@ struct ContentView: View {
                     } label: {
                         Text(option.label)
                             .font(.headline)
-                            .foregroundStyle(selected ? .black : .white)
+                            .foregroundStyle(selected ? .black : Color.appPrimaryText)
                             .frame(maxWidth: .infinity).padding(.vertical, 16)
-                            .background(selected ? Color.sunset : .white.opacity(0.10),
+                            .background(selected ? Color.sunset : Color.appFill.opacity(0.10),
                                         in: RoundedRectangle(cornerRadius: 16,
                                                              style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 16,
                                                       style: .continuous)
                                 .strokeBorder(selected ? Color.sunset
-                                              : .white.opacity(0.2), lineWidth: 1))
+                                              : Color.appFill.opacity(0.2), lineWidth: 1))
                             .scaleEffect(selected ? 1.03 : 1)
                     }
                     .animation(.tapSelect, value: selected)
@@ -4285,9 +4357,9 @@ struct ContentView: View {
     private var frontLandscapeToggleRow: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("横屏前置").font(.subheadline).foregroundStyle(.white)
+                Text("横屏前置").font(.subheadline).foregroundStyle(Color.appPrimaryText)
                 Text("竖握前置拍 4:3 横图，取景框同步变横")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                    .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.5))
                     .lineLimit(1).minimumScaleFactor(0.8)
             }
             Spacer(minLength: 8)
@@ -4349,12 +4421,12 @@ struct ContentView: View {
                                 .font(.subheadline.bold())
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(selected ? .black : .white)
+                        .foregroundStyle(selected ? .black : Color.appPrimaryText)
                         .padding(.horizontal, 14).padding(.vertical, 9)
-                        .background(selected ? Color.white : .white.opacity(0.10),
+                        .background(selected ? Color.white : Color.appFill.opacity(0.10),
                                     in: Capsule())
                         .overlay(Capsule().strokeBorder(
-                            selected ? Color.white : .white.opacity(0.2), lineWidth: 1))
+                            selected ? Color.white : Color.appFill.opacity(0.2), lineWidth: 1))
                     }
                     .animation(.tapSelect, value: selected)
                     .disabled(adj.originalMode)
@@ -4389,6 +4461,8 @@ struct FilmPreviewView: UIViewRepresentable {
     var zebra: Bool = false
     /// 视频模式直通原帧：不套胶片滤镜/颗粒（原始相机）
     var rawPreview: Bool = false
+    /// 点按对焦点（成片归一化）：光圈预览虚化焦点平面
+    var focusPoint: CGPoint? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -4424,6 +4498,7 @@ struct FilmPreviewView: UIViewRepresentable {
         context.coordinator.cubeLUT = cubeLUT
         context.coordinator.zebra = zebra
         context.coordinator.rawPreview = rawPreview
+        context.coordinator.focusPoint = focusPoint
         camera.onFrame = { [weak coordinator = context.coordinator] image in
             if coordinator?.latestImage == nil { BootLog.write("first camera frame") }
             coordinator?.latestImage = image
@@ -4447,6 +4522,7 @@ struct FilmPreviewView: UIViewRepresentable {
         context.coordinator.cubeLUT = cubeLUT
         context.coordinator.zebra = zebra
         context.coordinator.rawPreview = rawPreview
+        context.coordinator.focusPoint = focusPoint
     }
 
     static func dismantleUIView(_ view: UIView, coordinator: Coordinator) {
@@ -4461,6 +4537,7 @@ struct FilmPreviewView: UIViewRepresentable {
         private var _cubeLUT: CubeLUT?
         private var _zebra = false
         private var _rawPreview = false
+        private var _focusPoint: CGPoint?
         private var frameSeed: CGFloat = 0
         private var commandQueue: MTLCommandQueue?
 
@@ -4487,6 +4564,10 @@ struct FilmPreviewView: UIViewRepresentable {
         var rawPreview: Bool {
             get { lock.lock(); defer { lock.unlock() }; return _rawPreview }
             set { lock.lock(); _rawPreview = newValue; lock.unlock() }
+        }
+        var focusPoint: CGPoint? {
+            get { lock.lock(); defer { lock.unlock() }; return _focusPoint }
+            set { lock.lock(); _focusPoint = newValue; lock.unlock() }
         }
 
         private var drawCount = 0
@@ -4532,7 +4613,7 @@ struct FilmPreviewView: UIViewRepresentable {
             // 若仍崩，日志能区分是渲染通路还是管线滤镜的问题
             let processed = (n == 1 || rawPreview) ? image : FilmProcessor.shared.process(
                 image, stock: currentStock, adj: adj, cubeLUT: cubeLUT, seed: frameSeed,
-                zebra: zebra, preview: true)
+                zebra: zebra, preview: true, focusPoint: focusPoint)
             guard processed.extent.width > 0, processed.extent.height > 0,
                   processed.extent.width.isFinite, processed.extent.height.isFinite
             else { return }
@@ -4973,7 +5054,15 @@ struct VersionNotesView: View {
             "曝光条对焦时出现、自动收起；调整后双击调节按钮恢复默认 0",
         ]),
         ("设置", [
-            "外观设置：跟随系统 / 浅色 / 深色，记住选择并全 App 生效",
+            "外观设置：跟随系统 / 浅色 / 深色，记住选择并全 App 生效（拍摄/相册/编辑/样片/版本页 chrome 全部跟随，取景与照片面保持深色看图）",
+        ]),
+        ("画质与对焦", [
+            "画质修复：采集恒最高质量多帧融合，不再因无锐化/HDR 关降档；油润改后处理轻去锐化，原生无修改直通系统原文件不重编码（P3/HDR/EXIF/Live 原样），胶片/编辑编码质量提到 0.98，导出不再二次重编码",
+            "点按对焦灵敏：对焦框立即出现、点哪对哪（扣取景裁切/前置镜像），单次对焦后同点恢复连续对焦跟随主体，场景大变自动恢复中心连续对焦",
+            "光圈虚化再修：深度/抠图原点对齐、焦点框跟点按对焦点、HDR 高光层一并虚化、焦点深度实测（不再写死距离），半径/峰值档位渐进不光晕",
+            "Live 开启后防抖图标紧跟 Live 显示实际生效档，关闭隐藏不留空",
+            "编辑页图片再下移约 2mm、图框上下收紧，取消/保存与图片错开，底部导航两边完整不裁切",
+            "对焦后曝光条整体缩小，双击恢复默认与自动收起不变",
         ]),
     ]
 
@@ -4990,7 +5079,7 @@ struct VersionNotesView: View {
         ("拍摄", [
             "原生取景不套处理；一键预设「原生 / 油润 / 胶片」，原片模式独立开关",
             "HDR 默认开且真生效：成片保留 gain map 高光（Adaptive HDR HEIF），视频 HLG/Dolby Vision、预览 EDR 显示高亮",
-            "锐化开关真有效：开=原生亮堂，关=绕开 Deep Fusion 油润出图；按钮文字标明「锐化开/无锐化」",
+            "锐化开关真有效：采集恒最高质量多帧融合，开=原生亮堂，关=后处理轻去锐化油润出图；按钮文字标明「锐化开/无锐化」",
             "Live 真生效：原生拍照格式优先、自动切真支持档位、导出配对标识齐全，Live 咔嚓声不录入；照片防抖 Live 开才生效，防抖图标紧跟 Live 后、关时隐藏不留空",
             "防抖分级真生效并提示实际档位；视频防抖收进视频格式菜单，整体减弱、三级差距拉开",
             "光圈模拟景深：拍摄时系统深度采集 + 人像抠图虚化，调节一键恢复默认 ƒ/8；液态阻尼滑杆全套（光圈/曝光/强度/颗粒）",
