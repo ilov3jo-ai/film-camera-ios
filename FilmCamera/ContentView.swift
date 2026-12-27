@@ -497,10 +497,18 @@ enum Haptics {
     /// 按下瞬间预热，触发时刻震感立即到位
     static func prepareLight() {
         guard enabled else { return }
-        lightGenerator.prepare()
+        if Thread.isMainThread {
+            lightGenerator.prepare()
+        } else {
+            DispatchQueue.main.async { lightGenerator.prepare() }
+        }
     }
     static func impact(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
         guard enabled else { return }
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { impact(style) }
+            return
+        }
         let generator: UIImpactFeedbackGenerator
         switch style {
         case .light: generator = lightGenerator
@@ -514,6 +522,10 @@ enum Haptics {
     /// 系统级轻震双弹跳（Live 长按结束反馈）
     static func doubleLight() {
         guard enabled else { return }
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { doubleLight() }
+            return
+        }
         lightGenerator.prepare()
         lightGenerator.impactOccurred(intensity: 1.0)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
@@ -3470,7 +3482,11 @@ struct ContentView: View {
           VStack(spacing: 0) {
             Spacer(minLength: 0)
             ZStack {
-            if camera.state == .running {
+            if camera.state == .running, captureMode == .video {
+                // 视频原生管线：预览层直连会话，不套帧处理
+                NativeVideoPreviewView(session: camera.captureSession)
+                    .transition(.opacity)
+            } else if camera.state == .running {
                 FilmPreviewView(camera: camera, stock: stock,
                                 adj: previewAdj, cubeLUT: cubeLUT,
                                 zebra: showZebra && captureMode == .photo
@@ -3767,10 +3783,10 @@ struct ContentView: View {
                     set: { camera.setManualShutter(seconds: pow(2.0, $0))
                            scheduleExposureHide(after: 6) }),
                     range: (log2(camera.shutterRange.lowerBound) ... log2(camera.shutterRange.upperBound)))
-                    .frame(width: 190)
+                    .frame(width: 150)
             }
-            .padding(.vertical, 8).padding(.horizontal, 14)
-            .liquidGlass(cornerRadius: 24, interactive: true)
+            .padding(.vertical, 6).padding(.horizontal, 10)
+            .liquidGlass(cornerRadius: 20, interactive: true)
             // 整体上提避开底部倍数胶囊（胶囊高约44+底距14），
             // 下横杆快门完整显示不被遮挡
             .padding(.top, 10).padding(.bottom, 68)
@@ -3792,14 +3808,14 @@ struct ContentView: View {
                                  : Color.appPrimaryText)
                 .lineLimit(1)
             GuardedSlider(value: binding, range: range)
-                .frame(width: 150)
+                .frame(width: 104)
                 .rotationEffect(.degrees(-90))
-                .frame(width: 38, height: 150)
+                .frame(width: 32, height: 104)
             Text(title)
                 .font(.caption2.bold())
                 .foregroundStyle(Color.appPrimaryText)
         }
-        .padding(.vertical, 10).padding(.horizontal, 4)
+        .padding(.vertical, 6).padding(.horizontal, 2)
         .liquidGlass(cornerRadius: 999, interactive: true)
         .contentShape(Capsule())
     }
@@ -4914,6 +4930,38 @@ struct ContentView: View {
 /// 预览整棵跳过（不调 updateUIView）。cubeLUT 只比维度+数据量
 /// （比 Data 全量太贵；同名 LUT 内容被替换的极端情况靠 stock
 /// 变化或重进页面刷新，见报告风险项）。
+/// 视频模式原生预览：AVCaptureVideoPreviewLayer 直连会话，
+/// 系统默认管线（Fu 定版），不套滤镜/帧处理，帧率与录制
+/// 档位天然一致，HDR 点亮由系统预览层负责。
+struct NativeVideoPreviewView: UIViewRepresentable {
+    let session: AVCaptureSession
+    final class PreviewUIView: UIView {
+        override class var layerClass: AnyClass {
+            AVCaptureVideoPreviewLayer.self
+        }
+        var previewLayer: AVCaptureVideoPreviewLayer {
+            layer as! AVCaptureVideoPreviewLayer
+        }
+    }
+    func makeUIView(context: Context) -> PreviewUIView {
+        let view = PreviewUIView()
+        view.backgroundColor = .black
+        view.previewLayer.session = session
+        view.previewLayer.videoGravity = .resizeAspectFill
+        return view
+    }
+    func updateUIView(_ view: PreviewUIView, context: Context) {
+        if view.previewLayer.session !== session {
+            view.previewLayer.session = session
+        }
+        if let conn = view.previewLayer.connection,
+           conn.isVideoRotationAngleSupported(90),
+           conn.videoRotationAngle != 90 {
+            conn.videoRotationAngle = 90
+        }
+    }
+}
+
 struct FilmPreviewView: UIViewRepresentable, Equatable {
     let camera: CameraManager
     let stock: FilmStock
@@ -5657,6 +5705,12 @@ struct VersionNotesView: View {
 
     /// 1.0.1：本批 18 项（+ 光圈按钮图标居中）
     private let sections101: [(String, [String])] = [
+        ("续批八", [
+            "视频录制去拦截：编码读回只记录不拦录制，全档位全镜头可录，4K 不闪退",
+            "Live 合成降内存防偶发闪退，震动主线程触发：开始一下结束两下",
+            "曝光面板缩小，竖竖横布局不变",
+            "视频套用原生管线：预览层直连会话+系统默认编码，不套帧处理，帧率与档位一致",
+        ]),
         ("续批七", [
             "视频编码真生效：HEVC 设置改到会话提交后下发并读回校验，不再落 ProRes，4K 30/60/120 不闪退，达不到档位降档明示",
             "曝光面板整体上提，快门横杆不再与倍数胶囊重叠",

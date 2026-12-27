@@ -375,6 +375,8 @@ final class CameraManager: NSObject, ObservableObject {
     var onVideoMessage: ((String) -> Void)?
 
     private let session = AVCaptureSession()
+    /// 视频模式原生预览层直连会话（Fu：套用原生管线）
+    var captureSession: AVCaptureSession { session }
     private let sessionQueue = DispatchQueue(label: "film.camera.session")
     private let videoOutput = AVCaptureVideoDataOutput()
     private let photoOutput = AVCapturePhotoOutput()
@@ -896,9 +898,6 @@ final class CameraManager: NSObject, ObservableObject {
         }
         applyStabilization(effectiveStabilization, notify: false)
         session.commitConfiguration()
-        if queueVideoMode, !queueLiveMode {
-            _ = applyMovieOutputSettings(hdr: queueVideoHDRActive)
-        }
         // 最终配置（format/maxPhotoDimensions/防抖/质量优先/输出集合
         // 全部定版）下探针 Live，不支持则自动降档搜索真支持配置；
         // 视频模式下 movie 输出在会话内，Live 本就 false（Apple 文档），
@@ -2358,16 +2357,10 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
             liveRingAudio.removeAll { t - $0.time > 3.5 }
             return
         }
-        // 视频模式预览回调封顶 30fps：4K120 源帧逐帧建
-        // CIImage+预览处理是发热/闪退来源，录制走 movie
-        // 输出不受影响；参数变化下一接受帧（<=33ms）生效。
-        let frameTimeEarly = CMSampleBufferGetPresentationTimeStamp(
-            sampleBuffer).seconds
-        if queueVideoMode, !queueLiveMode,
-           frameTimeEarly - lastPreviewCallbackTime < 0.032,
-           frameTimeEarly >= lastPreviewCallbackTime {
-            return
-        }
+        // 视频模式原生管线：预览走 AVCaptureVideoPreviewLayer
+        // 直连会话，帧回调不做任何处理（不建 CIImage），
+        // 帧率由 device 帧时长决定与录制档位天然一致。
+        if queueVideoMode, !queueLiveMode { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         // 输入色彩空间按管线状态判定，不逐帧拷贝附件字典
         // （120fps 下 CVBufferCopyAttachments 是纯浪费）：
@@ -2405,12 +2398,18 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
                 DispatchQueue.main.async { self.previewAspect = aspect }
             }
         }
-        // 预览回调封顶 60fps（阈值留抖动余量，60fps 源帧
-        // 不被误杀）；参数变化不经此节流——UI 参数状态独立
-        // 于帧回调，下一帧（<=16ms）即按新参数处理，立即生效
+        // 预览回调节流跟随档位：视频按所选 fps（30/60/120
+        // 分别约 33/16/8ms，阈值留 10% 抖动余量不误杀源
+        // 帧），照片/Live 60fps。device 帧时长已在
+        // applyVideoFormat 按档位钳制下发，源帧率与档位
+        // 一致，预览不再与录制帧率不匹配。参数变化下一帧
+        // 即按新参数处理，立即生效。
         let frameTime = CMSampleBufferGetPresentationTimeStamp(
             sampleBuffer).seconds
-        if frameTime - lastPreviewCallbackTime >= 0.0155
+        let previewFPS = queueVideoMode && !queueLiveMode
+            ? queueVideoFormat.fps : 60
+        let minInterval = 0.9 / max(previewFPS, 1)
+        if frameTime - lastPreviewCallbackTime >= minInterval
             || frameTime < lastPreviewCallbackTime {
             lastPreviewCallbackTime = frameTime
             onFrame?(image)
@@ -2660,11 +2659,6 @@ extension CameraManager {
             self.applyStabilization(self.effectiveStabilization,
                                     notify: video)
             self.session.commitConfiguration()
-            if video, !live {
-                // commit 后下发编码并读回校验（事务内会被冲掉）
-                _ = self.applyMovieOutputSettings(
-                    hdr: self.queueVideoHDRActive)
-            }
             if video {
                 self.publishPhotoFeatureState()
             } else if wasVideoPipeline {
@@ -2710,10 +2704,6 @@ extension CameraManager {
             // 切 4K60 封顶/不支持时 toast 实际档位
             self.applyStabilization(self.effectiveStabilization, notify: true)
             self.session.commitConfiguration()
-            if !self.queueLiveMode {
-                _ = self.applyMovieOutputSettings(
-                    hdr: self.queueVideoHDRActive)
-            }
             DispatchQueue.main.async {
                 let hdrText = self.queueLiveMode ? " · 滤镜烘入" : result.hdr ? " · HDR" : " · SDR（当前镜头不支持 HDR）"
                 self.onVideoMessage?(!result.supported
@@ -2940,7 +2930,7 @@ extension CameraManager {
         // 编码设置不在此处下发：applyVideoFormat 恒在
         // begin/commit 事务内调用，事务内 setOutputSettings
         // 会被 commit 的连接重建冲掉（真机仍 ProRes 根源）。
-        // 调用方 commit 后调 applyMovieOutputSettings 并读回校验。
+        // 编码走系统默认（原生管线，Fu 定版），不手动下发。
         applyExposureBiasToDevice()
         applyManualExposure()
         let dims = CMVideoFormatDescriptionGetDimensions(
@@ -2952,49 +2942,6 @@ extension CameraManager {
         BootLog.write("videoFormat \(option.label) actual \(dims.width)x\(dims.height) fps=\(option.fps) exact=\(exact) hdr=\(chosen.hdr) colorSpace=\(device.activeColorSpace.rawValue) subtype=\(CMFormatDescriptionGetMediaSubType(chosen.format.formatDescription))")
         return VideoFormatResult(supported: true, exact: exact,
                                  hdr: chosen.hdr)
-    }
-
-    /// movie 输出编码设置（会话队列、commit 后调用）：
-    /// 恒 HEVC（HLG 下系统自选 Main10 写 DV 元数据），
-    /// 任何档位不用 ProRes。下发后读回校验，读回不是
-    /// 目标 codec 返回 false，调用方降档重配/toast，
-    /// 不硬录不闪退。Live 模式无 movie 连接返回 true。
-    @discardableResult
-    private func applyMovieOutputSettings(hdr: Bool) -> Bool {
-        // 必须在 commitConfiguration 之后调用：事务内下发
-        // 会被连接重建冲掉，系统回落默认编码（ProRes）。
-        guard session.outputs.contains(movieOutput),
-              let conn = movieOutput.connection(with: .video),
-              conn.isActive else {
-            BootLog.write("movie settings skipped: no active connection inSession=\(session.outputs.contains(movieOutput))")
-            return !queueVideoMode || queueLiveMode
-        }
-        let codecs = movieOutput.availableVideoCodecTypes
-        // 只下发 codec 本身，不手动指定 Main10 profile：
-        // HLG 色彩空间下系统自选 HEVC Main10/DV profile，
-        // 手动 profile 与 4K120 等组合不匹配时
-        // setOutputSettings/startRecording 抛 ObjC 异常闪退。
-        let target: AVVideoCodecType? = codecs.contains(.hevc)
-            ? .hevc
-            : (codecs.contains(.h264) && !hdr ? .h264 : nil)
-        guard let target else {
-            BootLog.write("movie settings rejected: no HEVC/H264 available=\(codecs.map(\.rawValue)) hdr=\(hdr)")
-            return false
-        }
-        movieOutput.setOutputSettings(
-            [AVVideoCodecKey: target], for: conn)
-        // 读回校验：设置被系统拒绝/冲掉时 readback 不是
-        // 目标 codec，返回 false 让调用方降档重配，
-        // 绝不拿 ProRes/默认编码硬录。
-        let readback = movieOutput.outputSettings(for: conn)[
-            AVVideoCodecKey] as? String
-        let ok = readback == target.rawValue
-        let subtype = device.map {
-            CMFormatDescriptionGetMediaSubType(
-                $0.activeFormat.formatDescription)
-        } ?? 0
-        BootLog.write("movie settings target=\(target.rawValue) readback=\(readback ?? "nil") ok=\(ok) available=\(codecs.map(\.rawValue)) hdr=\(hdr) subtype=\(subtype)")
-        return ok
     }
 
     /// 本机型号标识（如 iPhone17,1），视频/静图 metadata 用
@@ -3195,7 +3142,7 @@ extension CameraManager {
             movieOutput.stopRecording()
             return
         }
-        guard isVideoMode, !isLiveMode, state == .running else { return }
+        guard isVideoMode, !isLiveMode else { return } // 不查 state：状态发布滞后会误拦录制，会话队列内再保底启动
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
             startRecording(withAudio: true)
@@ -3206,42 +3153,6 @@ extension CameraManager {
         default:
             startRecording(withAudio: false)
         }
-    }
-
-    /// 录制前最终校验（会话队列）：会话在跑、movie 输出在
-    /// 会话且连接 active、activeFormat 非 ProRes、尺寸与
-    /// 帧率区间覆盖目标档、帧时长在区间内、HEVC 可用。
-    /// 任一不满足返回 false，调用方重配一次仍不满足就
-    /// toast 取消——startRecording 的 ObjC 异常 Swift 抓
-    /// 不住，校验就是防闪退的唯一防线（4K120 闪退根源：
-    /// ProRes format + HEVC settings 不一致硬录）。
-    private func validatedRecordingConfiguration() -> Bool {
-        // 只拦真会抛异常的组合：会话没跑/movie 不在会话/
-        // 连接不 active/ProRes format。尺寸帧率达不到目标
-        // 档已在选 format 时降档兜底，不再整档拒绝
-        // （旧校验 dims>=目标+帧率区间包含+HEVC 必在列，
-        // 前置/超广角/部分档位恒失败=无法录制）。
-        guard session.isRunning,
-              session.outputs.contains(movieOutput),
-              let conn = movieOutput.connection(with: .video),
-              conn.isActive,
-              let device,
-              !Self.isProResFormat(device.activeFormat)
-        else {
-            BootLog.write("record validate failed running=\(session.isRunning) movieInSession=\(session.outputs.contains(movieOutput))")
-            return false
-        }
-        // 读回编码必须是 HEVC/H264：读回 ProRes/空说明
-        // 设置被冲掉，硬录就是 ProRes 成片或异常闪退，
-        // 返回 false 走逐档降档重配（commit 后重下发）。
-        let readback = movieOutput.outputSettings(for: conn)[
-            AVVideoCodecKey] as? String
-        let codecOK = readback == AVVideoCodecType.hevc.rawValue
-            || readback == AVVideoCodecType.h264.rawValue
-        if !codecOK {
-            BootLog.write("record validate codec readback=\(readback ?? "nil") available=\(movieOutput.availableVideoCodecTypes.map(\.rawValue))")
-        }
-        return codecOK
     }
 
     private func startRecording(withAudio: Bool) {
@@ -3271,54 +3182,19 @@ extension CameraManager {
             // 录制方向=按下录制时设备方向（横拍录横视频），镜像与预览一致
             if let recordAngle { self.queueCaptureRotationAngle = recordAngle }
             self.applyConnectionSettings()
-            var codecReady = self.applyMovieOutputSettings(
-                hdr: self.queueVideoHDRActive)
-            // 录制前重申防抖（预览/movie 减弱映射，photoLive 关）
+            // 编码系统默认（原生管线），不手动下发不拦截。
             self.applyStabilization(self.effectiveStabilization, notify: false)
-            if !codecReady || !self.validatedRecordingConfiguration() {
-                // 配置被换镜头/切档冲掉：目标档起逐档降档
-                // 重配（4K120→4K60→4K30→1080P60→1080P30），
-                // 任一档可用即录并明示实际档，绝不硬录闪退、
-                // 也不整档拒绝
-                let chain: [VideoFormatOption] = [.uhd120, .uhd60,
-                                                  .uhd30, .hd60, .hd30]
-                let startIndex = chain.firstIndex(
-                    of: self.queueVideoFormat) ?? 0
-                var applied: VideoFormatOption? = nil
-                for option in chain[startIndex...] {
-                    self.session.beginConfiguration()
-                    let result = self.applyVideoFormat(
-                        option, hdrAllowed: true)
-                    self.applyConnectionSettings()
-                    self.applyStabilization(
-                        self.effectiveStabilization, notify: false)
-                    self.session.commitConfiguration()
-                    _ = self.applyMovieOutputSettings(
-                        hdr: self.queueVideoHDRActive)
-                    if result.supported,
-                       self.validatedRecordingConfiguration() {
-                        applied = option
-                        break
-                    }
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+            guard self.session.isRunning,
+                  self.session.outputs.contains(self.movieOutput) else {
+                BootLog.write("record aborted session not running")
+                DispatchQueue.main.async {
+                    self.isRecording = false
+                    self.onVideoMessage?("相机未就绪，请重试")
                 }
-                guard let applied else {
-                    BootLog.write("record aborted no usable format")
-                    DispatchQueue.main.async {
-                        self.isRecording = false
-                        self.onVideoMessage?(
-                            "当前镜头无法录制视频，请换镜头重试")
-                    }
-                    return
-                }
-                if applied != self.queueVideoFormat {
-                    let requested = self.queueVideoFormat
-                    self.queueVideoFormat = applied
-                    DispatchQueue.main.async {
-                        self.videoFormat = applied
-                        self.onVideoMessage?(
-                            "当前镜头不支持 \(requested.label)，已用 \(applied.label) 录制")
-                    }
-                }
+                return
             }
             // 全量 metadata：创建时间/机型/软件/镜头参数/位置
             self.movieOutput.metadata = self.movieMetadataItems(
@@ -3380,7 +3256,7 @@ extension CameraManager {
         // lastFrame 全尺寸帧，不受此节流）
         liveRingGateLock.lock()
         let accepted = !liveEncodeBusy
-            && (time - lastLiveRingEncodeTime >= 0.032
+            && (time - lastLiveRingEncodeTime >= 0.04
                 || time < lastLiveRingEncodeTime)
         if accepted {
             liveEncodeBusy = true
@@ -3395,8 +3271,11 @@ extension CameraManager {
                 self.liveRingGateLock.unlock()
             }
             var frame = image
-            if frame.extent.width > 1920 {
-                let scale = 1920 / frame.extent.width
+            // 长边封顶 1280（竖帧 2160x3840 旧版只看宽
+            // 缩到 1920x3413，90 帧合成内存爆炸偶发闪退）
+            let longSide = max(frame.extent.width, frame.extent.height)
+            if longSide > 1280 {
+                let scale = 1280 / longSide
                 frame = frame.transformed(
                     by: CGAffineTransform(scaleX: scale, y: scale))
             }
@@ -3610,7 +3489,8 @@ extension CameraManager {
             kCVPixelBufferHeightKey as String: height] as CFDictionary, &pool)
         var appended = 0
         for (index, frame) in frames.enumerated() {
-            guard let raw = CIImage(data: frame.data) else { continue }
+          autoreleasepool {
+            guard let raw = CIImage(data: frame.data) else { return }
             let ci = croppedToAspect(raw)
             let processed = FilmProcessor.shared.process(
                 ci, stock: stock, adj: adj, cubeLUT: cube,
@@ -3619,7 +3499,7 @@ extension CameraManager {
             if let pool {
                 CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer)
             }
-            guard let pixelBuffer else { continue }
+            guard let pixelBuffer else { return }
             let placed = processed.transformed(by: CGAffineTransform(
                 translationX: -processed.extent.origin.x,
                 y: -processed.extent.origin.y))
@@ -3636,6 +3516,7 @@ extension CameraManager {
             if adaptor.append(pixelBuffer, withPresentationTime: pts) {
                 appended += 1
             }
+          }
         }
         videoInput.markAsFinished()
         if let audioInput {
