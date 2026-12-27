@@ -1157,13 +1157,12 @@ final class CameraManager: NSObject, ObservableObject {
             wantDepth && photoOutput.isDepthDataDeliverySupported
         photoOutput.isPortraitEffectsMatteDeliveryEnabled =
             wantDepth && photoOutput.isPortraitEffectsMatteDeliverySupported
-        if wantDepth,
-           photoOutput.availableSemanticSegmentationMatteTypes
-            .contains(.person) {
-            photoOutput.enabledSemanticSegmentationMatteTypes = [.person]
-        } else {
-            photoOutput.enabledSemanticSegmentationMatteTypes = []
-        }
+        // AVSemanticSegmentationMatte.MatteType 无 .person
+        // （只有 hair/skin/teeth/glasses/sky）；人物主体抠图
+        // 是 portraitEffectsMatte（上行已开）。语义 matte
+        // 只是局部区域，拿来当主体保护会误虚脸/身体，
+        // 故不启用、不兜底。
+        photoOutput.enabledSemanticSegmentationMatteTypes = []
         applyConnectionSettings()
         applyStabilization(probeLevel, notify: false, quiet: true)
         // 关键：supported 反映已提交的管线。旧版在 begin/commit
@@ -2520,7 +2519,8 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             pendingGainMapImage, baseExtent: oriented.extent,
             headroom: pendingHDRHeadroom)
         // 光圈深度/抠图提取：与 gain map 同方向兜底/镜像变换。
-        // 深度转视差 Float32；抠图人像 matte 优先、语义 person 兜底。
+        // 深度转视差 Float32；抠图只用 portraitEffectsMatte
+        // （语义 MatteType 无 person，见 probe 处注释）。
         pendingDepthImage = nil; pendingMatteImage = nil
         func orientAux(_ aux: CIImage) -> CIImage {
             var a = aux
@@ -2544,9 +2544,6 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                 CIImage(cvPixelBuffer: disparity.depthDataMap))
         }
         if let matte = photo.portraitEffectsMatte {
-            pendingMatteImage = orientAux(
-                CIImage(cvPixelBuffer: matte.mattingImage))
-        } else if let matte = photo.semanticSegmentationMatte(for: .person) {
             pendingMatteImage = orientAux(
                 CIImage(cvPixelBuffer: matte.mattingImage))
         }

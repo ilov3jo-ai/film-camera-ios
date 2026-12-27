@@ -285,10 +285,12 @@ final class FilmProcessor {
         previewMaskLock.unlock()
         previewMaskQueue.async { [weak self] in
             defer {
-                guard let self else { return }
-                self.previewMaskLock.lock()
-                self.previewMaskBusy = false
-                self.previewMaskLock.unlock()
+                // defer 内不许 return；self 已释放则无需清 busy
+                if let self {
+                    self.previewMaskLock.lock()
+                    self.previewMaskBusy = false
+                    self.previewMaskLock.unlock()
+                }
             }
             guard let self else { return }
             var small = image
