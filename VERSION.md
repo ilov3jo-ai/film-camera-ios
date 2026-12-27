@@ -1,6 +1,6 @@
 # Lumen Film 版本介绍
 
-## 1.0.2（2026-12-28，续批十一至二十七合并，本批 46 项）
+## 1.0.2（2026-12-28，续批十一至三十合并，本批 51 项）
 
 续批十一（GPT 源码审查 P0/P1，待冒烟+真机）：
 1. Live 后 1.5 秒帧不再被阻断：按下时不关环形门控，+1.55 秒冻结快照后才关门控合成；静图按下瞬间物化拷贝；环形间隔 0.04→1/30 真 30fps；writer/pool/timing/copy 错误全记 BootLog。
@@ -80,6 +80,17 @@
 
 续批二十七（Fu 2026-12-28 放大液态气泡，待冒烟+真机）：
 46. 变焦/模式胶囊拖动改放大液态气泡（Fu 截图式）：按下 thumb 弹簧展开大号透明玻璃圆泡（变焦 86pt/模式 94pt，iOS 26 Glass.clear interactive 真折射，LiquidGlassModifier 新增 clearGlass），泡内当前档标签放大显示（倍率 24pt/模式 22pt 落日橙）+边缘青/品红/黄色散描边模拟透镜彩边；拖动气泡跟手横移、跨档轻震（变焦即时切倍率、模式松手才切管线不变），原 thumb 与当前档小标签拖动中退淡防重影，松手气泡收缩消失并吸附最近档。模式气泡泡心略上抬不压屏幕底；旧系统降级磨玻璃+描边、放大标签保留。气泡纯视觉层 allowsHitTesting 关，不抢胶囊拖动手势。
+
+续批二十八（Fu 2026-12-28 界面一塌糊涂回退，待冒烟+真机）：
+47. 界面回退紧凑原生布局：整屏 GlassEffectContainer 与顶/底/编辑/相册巨型玻璃 Dock 整删，玻璃只留按钮/胶囊/面板，顶栏按钮改小胶囊、照片档设置靠右；控制面板与胶片抽屉限高 640 可滚动、打开时底栏完全隐藏，导入 LUT 区不再与快门/模式行重叠溢出；变焦/模式 thumb 改中性灰圆+选中橙字（染色玻璃融合吞标签的橙色团消除），标签 zIndex 置顶恒可见；拖动气泡 86/94pt 缩至 64pt 不再压快门；面板玻璃加深色衬底保可读。
+
+续批二十九（Fu 2026-12-28 4K120 慢动作，待冒烟+真机）：
+48. 4K120 改实时写入管线：根源是 AVCaptureMovieFileOutput 把 >60fps 高帧率按慢动作重定时（120 拍成 30fps 慢放），帧率硬筛选/format/帧时长都对也改不了。现仅 4K120 档切 AVCaptureVideoDataOutput+AudioDataOutput+AVAssetWriter，样本原始 PTS 原样 append 写实时 120 轨道（不重定时），其余档位仍原生 MovieFileOutput 不动。120 输出与 movieOutput 互斥挂载不双挂抢带宽，模式/格式/换镜头/冷启动直进视频统一收敛，就绪守卫按实际录制输出判定；HDR 用 x420 10-bit+preservesDynamicHDRMetadata+HEVC Main10+Rec.2020/HLG+PreserveDynamicHDRMetadata（Dolby Vision 8.4 口径），SDR 用 420 8-bit+709/P3 色彩属性；编码期望帧率 120、约 90Mbps、背压丢帧保实时（丢帧记数不排队变慢动作）；音频 AAC 按麦克风真实采样率/声道，metadata 与 movie 路径同全量，保存链共用；中断自动收尾保已录部分。BootLog writer120 finished 记录 frames/dropped/duration/fps 供真机核对。已知风险：未压缩 4K120 数据输出+预览层带宽/发热高于原生直编，编码跟不上会丢帧（fps 以 BootLog 为准），杜比标识须真机相册确认。
+
+续批三十（Fu 2026-12-28 优化建议一并改：重构护栏+油润直出，待冒烟+真机）：
+49. 工程护栏：新增 .gitignore（__pycache__/构建产物/refs 参考素材本地留存不进仓库，CI 打包不拉 refs 加速）；新增 tools/check_luts.py LUT 单一真源校验（FilmStock cubeName 声明与 FilmCamera/LUTs/ 文件一一对应、孤儿/缺失报错、.cube 尺寸/行数/有限值合法），Codemagic 与 GitHub Actions 构建前各加一步先校验再编译；tools/__pycache__ 清理。
+50. 巨型文件纯结构拆分（逻辑零改动）：ContentView 液态玻璃与通用 UI 组件抽 GlassComponents.swift（311 行），CameraManager 档位类型/CapturedPhoto/LocationTracker 抽 CameraTypes.swift（266 行），原文搬移；两新文件注册进 project.pbxproj（BuildFile/FileReference/Group/Sources），project.yml 目录源自动包含。ContentView 约 6397→6090 行、CameraManager 约 4522→4256 行，后续按取景/底栏/面板/相册与会话/视频/Live/深度继续拆。
+51. 油润直出定版：点「油润」预设自动切 48MP（镜头支持时，不支持保持当前档并由实际档提示明示）、清后期曝光残留与胶片状态隔离；成片走 originalMode 零风格旁路（FilmProcessor 整段跳过 LUT/矩阵/曲线/颗粒/暗角/halation，只留光圈景深与斑马纹），无锐化靠成片后处理轻去锐化（采集恒 .quality 保多帧融合画质，降采集档绕开融合曾致画质差一截、Fu 已确认现画质可接受，不回退 speed/balanced）；存图 HEIF+gain map/0.98 高质量编码与 EXIF 全量不变，相册信息卡滤镜名改「油润直出」（原生改「原生」）不再笼统「原片」。已知边界：48MP HEIF 系统融合锐化无法在采集端关闭，去锐化为后处理压边缘峰；超广/前置无 48MP 时按镜头实际上限。
 
 ## 1.0.1（2026-12-27 打磨批，本批 18 项）
 

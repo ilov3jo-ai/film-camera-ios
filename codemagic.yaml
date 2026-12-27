@@ -21,6 +21,9 @@ workflows:
       - name: Show Xcode version
         script: xcodebuild -version
 
+      - name: Check LUT manifest
+        script: python3 tools/check_luts.py
+
       # 冒烟测试：模拟器没有相机，App 必须在无相机环境显示占位/错误态而不崩。
       - name: Build for simulator
         script: |

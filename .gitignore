@@ -1,0 +1,17 @@
+# 构建产物与缓存
+__pycache__/
+*.pyc
+build/
+build-sim/
+Payload/
+*.ipa
+smoke-test.png
+simulator-udid.txt
+launchctl-list.txt
+crash-log.txt
+.DS_Store
+# 参考素材本地留存，不进仓库（占包体六成，CI 打包不需要）
+refs/
+sample-new.jpg
+test-reference.jpg
+test-reference-2.jpg
