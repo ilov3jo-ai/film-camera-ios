@@ -59,10 +59,12 @@ struct EditView: View {
         self.capture = capture
         self.cubeCache = cubeCache
         _stock = State(initialValue: stock)
-        // 光圈 UI 已砍（Fu 批次）：adj.aperture 字段保留给
-        // FilmProcessor 兼容，入页即恒 16 = 全清晰 no-op
+        // 拍后光圈重调：有深度 sidecar 才可调，初始值取
+        // 拍摄 ƒ；无深度恒 16 并在参数面板明示
         var adj = adj
-        adj.aperture = 16
+        adj.aperture = (capture.depthImage != nil
+                        || capture.matteImage != nil)
+            ? capture.apertureValue : 16
         _adj = State(initialValue: adj)
         let decoded: CIImage
         if let rawData = capture.rawData,
@@ -444,6 +446,15 @@ struct EditView: View {
 
     private var parameterPanel: some View {
         VStack(spacing: 2) {
+            if capture.depthImage != nil || capture.matteImage != nil {
+                paramRow("光圈", value: $adj.aperture, range: 1.4...8,
+                         format: { String(format: "ƒ/%.1f", $0) })
+            } else {
+                Text("无深度数据，光圈不可调")
+                    .font(.caption2)
+                    .foregroundStyle(Color.appPrimaryText.opacity(0.6))
+                    .frame(height: 24)
+            }
             paramRow("曝光", value: $adj.exposure, range: -2...2,
                      format: { String(format: "%+.1f EV", $0) })
             paramRow("对比", value: $adj.contrast, range: 0.7...1.3,
@@ -456,8 +467,9 @@ struct EditView: View {
             paramRow("漏光", value: $adj.lightLeak, range: 0...1, format: percent)
             Divider().overlay(Color.appFill.opacity(0.15)).padding(.vertical, 3)
             Button {
+                let keepAperture = adj.aperture
                 adj = FilmAdjustments()
-                adj.aperture = 16   // 光圈字段恒 no-op（UI 已砍）
+                adj.aperture = keepAperture
                 Haptics.impact(.medium)
             } label: {
                 Label("重置参数", systemImage: "arrow.counterclockwise")
@@ -498,8 +510,7 @@ struct EditView: View {
     /// - generation 校验：旧帧结果绝不覆盖新参数的画面；
     /// - 同参数重复触发（松手冲刷等）直接跳过不重算。
     private func scheduleRender() {
-        var currentAdj = adj
-        currentAdj.aperture = 16
+        let currentAdj = adj
         let lutID = cubeLUT?.id
         if !renderInFlight,
            lastRenderStockID == stock.id,
@@ -540,7 +551,11 @@ struct EditView: View {
             }
             let processed = FilmProcessor.shared.process(
                 image, stock: currentStock, adj: currentAdj, cubeLUT: lut,
-                seed: 42, focusPoint: focusPoint)
+                seed: 42, focusPoint: focusPoint,
+                depthImage: capture.depthImage,
+                matteImage: capture.matteImage,
+                focalLengthMM: DepthSidecar.focalLengthMM(
+                    fromMetadata: capture.metadata))
             let ui = FilmProcessor.shared.context.createCGImage(
                 processed, from: processed.extent)
                 .map { UIImage(cgImage: $0) }
@@ -568,8 +583,7 @@ struct EditView: View {
         toast = "冲洗保存中…"
         let base = baseImage
         let currentStock = stock, lut = cubeLUT
-        var currentAdj = adj
-        currentAdj.aperture = 16   // 光圈字段恒 no-op（UI 已砍）
+        let currentAdj = adj
         let liveURL = capture.liveURL
         // RAW 模式必存原片：编辑只生成新成片，RAW 数据原样保存、永不被覆盖
         let rawData = capture.rawData
@@ -577,6 +591,7 @@ struct EditView: View {
             // 编辑页原生无修改（未选滤镜/水印、未裁切、
             // 无 RAW 底图差异）直通原文件，不重编码掉画质
             if currentAdj.originalMode, currentAdj.sharpeningEnabled,
+               currentAdj.aperture >= 15.9,
                currentAdj.markStyle == .off,
                capture.rawData == nil,
                capture.originalDataIsDisplayReady,
@@ -610,7 +625,12 @@ struct EditView: View {
             }
             let processed = FilmProcessor.shared.process(
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
-                seed: CGFloat.random(in: 0...100), focusPoint: capture.focusPoint)
+                seed: CGFloat.random(in: 0...100),
+                focusPoint: capture.focusPoint,
+                depthImage: capture.depthImage,
+                matteImage: capture.matteImage,
+                focalLengthMM: DepthSidecar.focalLengthMM(
+                    fromMetadata: capture.metadata))
             guard let jpeg = MarkExportRenderer.jpeg(processed: processed,
                                                      adj: currentAdj) else {
                 await MainActor.run {
@@ -632,7 +652,16 @@ struct EditView: View {
                             + " · 强度 \(Int((currentAdj.strength * 100).rounded()))%",
                     // 相机/镜头/ISO/焦距/EV/快门写回成片 EXIF
                     metadata: capture.metadata,
-                    liveContentIdentifier: capture.liveContentIdentifier)
+                    liveContentIdentifier: capture.liveContentIdentifier,
+                    depthSidecar: DepthSidecar.make(
+                        aperture: currentAdj.aperture,
+                        focus: capture.focusPoint,
+                        depth: capture.depthImage,
+                        matte: capture.matteImage,
+                        focalLengthMM: DepthSidecar.focalLengthMM(
+                            fromMetadata: capture.metadata),
+                        originalData: capture.sidecarOriginalData
+                            ?? capture.originalData))
                 await MainActor.run {
                     isSaving = false
                     Haptics.success()
@@ -1559,8 +1588,18 @@ struct AlbumView: View {
                     originalDataIsDisplayReady: true,
                     // Live 配对标识从原图 MakerApple 17 读回，
                     // 编辑保存写回静图与配对视频保持一致
+                    focusPoint: DepthSidecar.load(forAlbumURL: url)?
+                        .focusPoint,
                     liveContentIdentifier: PhotoSaver.liveIdentifier(
-                        fromMetadata: albumMetadata))
+                        fromMetadata: albumMetadata),
+                    depthImage: DepthSidecar.load(forAlbumURL: url)?
+                        .depthImage,
+                    matteImage: DepthSidecar.load(forAlbumURL: url)?
+                        .matteImage,
+                    apertureValue: DepthSidecar.load(forAlbumURL: url)?
+                        .aperture ?? 16,
+                    sidecarOriginalData: DepthSidecar.load(
+                        forAlbumURL: url)?.originalData)
             }
         }
     }

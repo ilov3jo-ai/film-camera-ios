@@ -998,6 +998,129 @@ enum PhotoSaver {
 /// 配对：IMG_0001.HEIC（或 .JPG）+ 同名 .DNG / .MOV，导出系统
 /// 相册沿用同名。旧时间戳文件仍可列出（按修改时间排序混排）。
 /// 顶层 AppAlbum 与 PhotoSaver.AppAlbum 两个入口共用此实现。
+
+/// 光圈深度 sidecar（非破坏编辑包）：拍摄原文件 + 深度/
+/// 抠图 PNG（降采样）+ 光学参数（ƒ/焦点/等效焦距），随
+/// APP 相册同基名保存，编辑页读回重调光圈/焦点，保存时
+/// 原图与深度原样带回不被成片覆盖；无 sidecar 的照片
+/// 编辑页明示无深度数据，不假装可调。
+/// 深度存储：视差按最大值归一化进 8-bit PNG，depthMax
+/// 记录真实最大值，读回乘回真实视差（旧版 ×2.2 钳制存
+/// 法读回除 2.2 兼容）；matte 不缩放直存。
+struct DepthSidecar: Codable {
+    var aperture: Double
+    var focusX: Double?
+    var focusY: Double?
+    var depthPNG: Data?
+    var mattePNG: Data?
+    /// v2 新增（旧 sidecar 无此字段，解码为 nil 兼容）
+    var version: Int?
+    var focalLengthMM: Double?
+    var depthMax: Double?
+    var originalData: Data?
+
+    /// 从拍摄 metadata 读等效焦距（EXIF 35mm），无则 24
+    static func focalLengthMM(fromMetadata metadata: [String: Any])
+        -> Double {
+        let exif = metadata[kCGImagePropertyExifDictionary as String]
+            as? [String: Any]
+        let value = (exif?[kCGImagePropertyExifFocalLenIn35mmFilm
+                           as String] as? NSNumber)?.doubleValue
+        return (value ?? 0) > 0 ? value! : 24
+    }
+
+    static func make(aperture: Double, focus: CGPoint?,
+                     depth: CIImage?, matte: CIImage?,
+                     focalLengthMM: Double = 24,
+                     originalData: Data? = nil) -> Data? {
+        func downsampled(_ image: CIImage) -> CIImage? {
+            guard image.extent.width > 0,
+                  image.extent.height > 0 else { return nil }
+            var img = image
+            if img.extent.width > 768 {
+                let s = 768 / img.extent.width
+                img = img.transformed(
+                    by: CGAffineTransform(scaleX: s, y: s))
+            }
+            return img
+        }
+        func png(_ image: CIImage) -> Data? {
+            guard let cg = FilmProcessor.shared.context.createCGImage(
+                image, from: image.extent) else { return nil }
+            return UIImage(cgImage: cg).pngData()
+        }
+        var depthData: Data?
+        var depthMax: Double?
+        if let depth, let small = downsampled(depth) {
+            // 采样最大值做归一化（96 宽），保相对视差精度
+            let e = small.extent
+            let w = 96, h = max(1, Int(96 * e.height / e.width))
+            let probe = small.transformed(by: CGAffineTransform(
+                scaleX: CGFloat(w) / e.width,
+                y: CGFloat(h) / e.height))
+            var px = [Float](repeating: 0, count: w * h)
+            FilmProcessor.shared.context.render(
+                probe, toBitmap: &px, rowBytes: w * 4,
+                bounds: CGRect(x: 0, y: 0, width: w, height: h),
+                format: .Rf, colorSpace: nil)
+            let maxV = px.filter { $0.isFinite && $0 > 0 }.max() ?? 0
+            if maxV > 0 {
+                depthMax = Double(maxV)
+                let inv = CGFloat(1 / maxV)
+                let normalized = small.applyingFilter(
+                    "CIColorMatrix", parameters: [
+                        "inputRVector": CIVector(x: inv, y: 0, z: 0, w: 0),
+                        "inputGVector": CIVector(x: inv, y: 0, z: 0, w: 0),
+                        "inputBVector": CIVector(x: inv, y: 0, z: 0, w: 0),
+                        "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)])
+                depthData = png(normalized)
+            }
+        }
+        let matteData = matte.flatMap { downsampled($0) }
+            .flatMap { png($0) }
+        guard depthData != nil || matteData != nil else { return nil }
+        let side = DepthSidecar(
+            aperture: aperture,
+            focusX: focus.map { Double($0.x) },
+            focusY: focus.map { Double($0.y) },
+            depthPNG: depthData, mattePNG: matteData,
+            version: 2, focalLengthMM: focalLengthMM,
+            depthMax: depthMax,
+            // 原图只在光圈开时存（非破坏重调才需要），
+            // 关光圈不占双倍空间
+            originalData: aperture < 15.9 ? originalData : nil)
+        return try? JSONEncoder().encode(side)
+    }
+
+    static func load(forAlbumURL url: URL) -> DepthSidecar? {
+        let sideURL = url.deletingPathExtension()
+            .appendingPathExtension("depth.json")
+        guard let data = try? Data(contentsOf: sideURL) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(DepthSidecar.self, from: data)
+    }
+
+    var depthImage: CIImage? {
+        guard let raw = depthPNG.flatMap({ CIImage(data: $0) })
+        else { return nil }
+        // 乘回真实视差：v2 用 depthMax，旧版除 2.2 还原
+        let scale = CGFloat(depthMax ?? (1.0 / 2.2))
+        return raw.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: scale, y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: scale, y: 0, z: 0, w: 0),
+            "inputBVector": CIVector(x: scale, y: 0, z: 0, w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)])
+    }
+    var matteImage: CIImage? {
+        mattePNG.flatMap { CIImage(data: $0) }
+    }
+    var focusPoint: CGPoint? {
+        guard let focusX, let focusY else { return nil }
+        return CGPoint(x: focusX, y: focusY)
+    }
+}
+
 private enum AppAlbumCore {
     private static let lock = NSLock()
 
@@ -1021,7 +1144,8 @@ private enum AppAlbumCore {
                      location: CLLocation? = nil,
                      filterName: String? = nil,
                      metadata: [String: Any]? = nil,
-                     liveContentIdentifier: String? = nil) throws -> URL {
+                     liveContentIdentifier: String? = nil,
+                     depthSidecar: Data? = nil) throws -> URL {
         lock.lock(); defer { lock.unlock() }
         let dir = directory
         // 系统命名 IMG_XXXX：序号与系统导出共用计数器递增不重名；
@@ -1070,6 +1194,15 @@ private enum AppAlbumCore {
                 try FileManager.default.copyItem(at: liveMovieURL, to: movieURL)
                 written.append(movieURL)
             }
+            if let depthSidecar {
+                // 光圈深度 sidecar（JSON+PNG base64，见
+                // DepthSidecar）：拍后编辑重调 ƒ/焦点用，
+                // 不进系统相册导出，删除时同名一并清
+                let sideURL = dir.appendingPathComponent(
+                    base + ".depth.json")
+                try depthSidecar.write(to: sideURL, options: .atomic)
+                written.append(sideURL)
+            }
         } catch {
             for url in written { try? FileManager.default.removeItem(at: url) }
             throw error
@@ -1110,7 +1243,7 @@ private enum AppAlbumCore {
         for url in urls {
             let base = url.deletingPathExtension()
             var ok = (try? FileManager.default.removeItem(at: url)) != nil
-            for ext in ["MOV", "DNG"] {
+            for ext in ["MOV", "DNG", "depth.json"] {
                 let companion = base.appendingPathExtension(ext)
                 if FileManager.default.fileExists(atPath: companion.path) {
                     ok = (try? FileManager.default.removeItem(at: companion)) != nil && ok
@@ -1340,11 +1473,13 @@ enum AppAlbum {
                      location: CLLocation? = nil,
                      filterName: String? = nil,
                      metadata: [String: Any]? = nil,
-                     liveContentIdentifier: String? = nil) throws -> URL {
+                     liveContentIdentifier: String? = nil,
+                     depthSidecar: Data? = nil) throws -> URL {
         try AppAlbumCore.save(jpeg: jpeg, rawData: rawData,
                               liveMovieURL: liveMovieURL, location: location,
                               filterName: filterName, metadata: metadata,
-                              liveContentIdentifier: liveContentIdentifier)
+                              liveContentIdentifier: liveContentIdentifier,
+                              depthSidecar: depthSidecar)
     }
     /// 异步保存：元数据嵌入/写盘在后台队列，调用方 await
     /// 期间 UI/预览不卡；参数在调用瞬间定格传入，保存
@@ -1383,11 +1518,13 @@ extension PhotoSaver {
                          location: CLLocation? = nil,
                          filterName: String? = nil,
                          metadata: [String: Any]? = nil,
-                         liveContentIdentifier: String? = nil) throws -> URL {
+                         liveContentIdentifier: String? = nil,
+                         depthSidecar: Data? = nil) throws -> URL {
             try AppAlbumCore.save(jpeg: jpeg, rawData: rawData,
                                   liveMovieURL: liveMovieURL, location: location,
                                   filterName: filterName, metadata: metadata,
-                                  liveContentIdentifier: liveContentIdentifier)
+                                  liveContentIdentifier: liveContentIdentifier,
+                                  depthSidecar: depthSidecar)
         }
         static func saveAsync(jpeg: Data, rawData: Data?,
                               liveMovieURL: URL?,

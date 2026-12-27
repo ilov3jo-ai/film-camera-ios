@@ -145,6 +145,15 @@ struct CapturedPhoto: Identifiable {
     /// AppAlbum.save(liveContentIdentifier:) 写进静图，
     /// 否则静图/视频标识不一致，系统相册不认 Live。
     var liveContentIdentifier: String? = nil
+    /// 光圈景深：系统深度（视差）/抠图（人像或语义），已与
+    /// orientedImage 同方向/镜像；光圈关或设备不支持时 nil。
+    var depthImage: CIImage? = nil
+    var matteImage: CIImage? = nil
+    /// 拍摄光圈 ƒ 值（sidecar 读回，编辑页重调初始值）
+    var apertureValue: Double = 16
+    /// 非破坏编辑原图数据（sidecar 存的拍摄原文件，
+    /// 编辑保存时原样带回 sidecar，不被成片覆盖）
+    var sidecarOriginalData: Data? = nil
 }
 
 /// 定位跟踪：开关读 UserDefaults "setLocation"（默认开，设置页写该 key）。
@@ -271,6 +280,8 @@ final class CameraManager: NSObject, ObservableObject {
     /// 下横杆快门，任一手动即 custom 曝光锁定两者
     /// （另一项取当前自动值定格），双击恢复全自动。
     @Published var manualISO: Float? = nil
+    /// 光圈 ƒ 值（ContentView 同步）：<16 时拍照采集深度/抠图
+    var apertureValue: Double = 16
     @Published var manualShutterSeconds: Double? = nil
     @Published var isoRange: ClosedRange<Float> = 50...3200
     @Published var shutterRange: ClosedRange<Double> = (1.0/8000)...1.0
@@ -378,6 +389,8 @@ final class CameraManager: NSObject, ObservableObject {
     private var recordTimer: Timer?
     private var device: AVCaptureDevice?
     private var pendingStill: (data: Data, size: CGSize, image: CIImage, metadata: [String: Any])?
+    private var pendingDepthImage: CIImage?
+    private var pendingMatteImage: CIImage?
     private var pendingGainMapImage: CIImage?
     private var pendingHDRHeadroom: Float = 0
     private var pendingCaptureHDR = true
@@ -1012,11 +1025,8 @@ final class CameraManager: NSObject, ObservableObject {
             if device.activeFormat != candidate.format {
                 device.activeFormat = candidate.format
             }
-            // 景深已整条砍掉：显式清深度 format，不给管线
-            // 预留深度资源、不交付深度/抠图
-            if device.activeDepthDataFormat != nil {
-                device.activeDepthDataFormat = nil
-            }
+            // 光圈景深恢复：不清 activeDepthDataFormat，
+            // 深度交付由 photoOutput/settings 层按光圈开关控制
             // 预览与成片一致：强制 SDR + sRGB 视频帧。
             // 默认 automaticallyAdjustsVideoHDREnabled=true，夜间系统会自动开
             // 视频 HDR，帧是 HLG/线性编码；CIImage 按 sRGB gamma 解码会二次
@@ -1140,11 +1150,17 @@ final class CameraManager: NSObject, ObservableObject {
         if wantLive, resetLive || preferredWillChange {
             photoOutput.isLivePhotoCaptureEnabled = false
         }
-        // 景深已整条砍掉：深度/人像抠图/语义抠图交付恒关，
-        // 不采集、不给管线预留资源
-        photoOutput.isDepthDataDeliveryEnabled = false
-        photoOutput.isPortraitEffectsMatteDeliveryEnabled = false
-        photoOutput.enabledSemanticSegmentationMatteTypes = []
+        // 光圈开（ƒ<16）才交付深度/抠图，关时恒关不占资源；
+        // 支持性逐项查，不支持的静默跳过（成片不虚化）
+        let wantDepth = apertureValue < 15.9
+        photoOutput.isDepthDataDeliveryEnabled =
+            wantDepth && photoOutput.isDepthDataDeliverySupported
+        photoOutput.isPortraitEffectsMatteDeliveryEnabled =
+            wantDepth && photoOutput.isPortraitEffectsMatteDeliverySupported
+        photoOutput.enabledSemanticSegmentationMatteTypes = wantDepth
+            ? photoOutput.availableSemanticSegmentationMatteTypes
+                .filter { $0 == .person }
+            : []
         applyConnectionSettings()
         applyStabilization(probeLevel, notify: false, quiet: true)
         // 关键：supported 反映已提交的管线。旧版在 begin/commit
@@ -2198,12 +2214,19 @@ final class CameraManager: NSObject, ObservableObject {
                         : "当前配置不支持 Live，已拍静态图")
                 }
             }
-            // 景深已整条砍掉：settings 层深度/抠图交付恒关、
-            // 不嵌入深度数据
-            settings.isDepthDataDeliveryEnabled = false
+            // 光圈景深：ƒ<16 且输出层已开交付时 settings 同步开；
+            // 不嵌入深度数据（只取来虚化，不进文件）
+            let wantDepth = self.apertureValue < 15.9
+            settings.isDepthDataDeliveryEnabled =
+                wantDepth && self.photoOutput.isDepthDataDeliveryEnabled
             settings.embedsDepthDataInPhoto = false
-            settings.isPortraitEffectsMatteDeliveryEnabled = false
-            settings.enabledSemanticSegmentationMatteTypes = []
+            settings.isPortraitEffectsMatteDeliveryEnabled =
+                wantDepth
+                && self.photoOutput.isPortraitEffectsMatteDeliveryEnabled
+            settings.enabledSemanticSegmentationMatteTypes = wantDepth
+                ? self.photoOutput.enabledSemanticSegmentationMatteTypes
+                : []
+            BootLog.write("capture aperture=\(self.apertureValue) depth=\(settings.isDepthDataDeliveryEnabled) matte=\(settings.isPortraitEffectsMatteDeliveryEnabled) semantic=\(settings.enabledSemanticSegmentationMatteTypes.count)")
             if self.expectingLive {
                 let url = FileManager.default.temporaryDirectory
                     .appendingPathComponent("live-\(UUID().uuidString).mov")
@@ -2264,8 +2287,11 @@ final class CameraManager: NSObject, ObservableObject {
                                     // 处理成片与配对视频对齐
                                     liveContentIdentifier: PhotoSaver
                                         .liveIdentifier(
-                                            fromMetadata: still.metadata))
+                                            fromMetadata: still.metadata),
+                                    depthImage: pendingDepthImage,
+                                    matteImage: pendingMatteImage)
         pendingStill = nil
+        pendingDepthImage = nil; pendingMatteImage = nil
         pendingGainMapImage = nil; pendingHDRHeadroom = 0
         pendingRawData = nil; pendingLiveURL = nil
         pendingLocation = nil; pendingCropAspect = nil
@@ -2489,6 +2515,38 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         FilmProcessor.shared.registerHDRGainMap(
             pendingGainMapImage, baseExtent: oriented.extent,
             headroom: pendingHDRHeadroom)
+        // 光圈深度/抠图提取：与 gain map 同方向兜底/镜像变换。
+        // 深度转视差 Float32；抠图人像 matte 优先、语义 person 兜底。
+        pendingDepthImage = nil; pendingMatteImage = nil
+        func orientAux(_ aux: CIImage) -> CIImage {
+            var a = aux
+            if (exifOrientation == nil || exifOrientation == 1),
+               ci.extent.width > ci.extent.height,
+               let fresh = pendingFreshCaptureAngle,
+               fresh == 90 || fresh == 270 {
+                a = a.oriented(forExifOrientation: fresh == 90 ? 6 : 8)
+            }
+            if manualMirror {
+                a = a.transformed(
+                    by: CGAffineTransform(scaleX: -1, y: 1)
+                        .translatedBy(x: -a.extent.width, y: 0))
+            }
+            return a
+        }
+        if let depth = photo.depthData {
+            let disparity = depth.converting(
+                toDepthDataType: kCVPixelFormatType_DisparityFloat32)
+            pendingDepthImage = orientAux(
+                CIImage(cvPixelBuffer: disparity.depthDataMap))
+        }
+        if let matte = photo.portraitEffectsMatte {
+            pendingMatteImage = orientAux(
+                CIImage(cvPixelBuffer: matte.mattingImage))
+        } else if let matte = photo.semanticSegmentationMattes[.person] {
+            pendingMatteImage = orientAux(
+                CIImage(cvPixelBuffer: matte.mattingImage))
+        }
+        BootLog.write("aperture aux depth=\(pendingDepthImage != nil) matte=\(pendingMatteImage != nil)")
         pendingStill = (data, oriented.extent.size, oriented, photo.metadata)
         finishIfReady()
     }

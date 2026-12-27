@@ -576,8 +576,8 @@ struct GuardedSlider: View {
 
 // MARK: - 水平仪（取景水平线，CoreMotion 重力方向）
 
-/// 曝光条隐藏计时节流盒子（见 scheduleExposureHide）
-final class ExposureHideBox {
+/// 曝光条隐藏计时节流盒子（见 scheduleApertureHide）
+final class ApertureHideBox {
     var lastScheduledAt: TimeInterval = 0
 }
 
@@ -2141,11 +2141,14 @@ struct ContentView: View {
     /// 只持引用不订阅发布（订阅在 HistogramOverlayHost）
     @State private var histogramStore = HistogramStore()
     @State private var toastToken = 0
-    @State private var showExposure = false
-    @State private var exposureHideToken = 0
+    @State private var showAperture = false
+    /// 对焦后曝光小太阳（Fu 恢复）：点按对焦短暂出现竖滑杆
+    @State private var showFocusExposure = false
+    @State private var focusExposureToken = 0
+    @State private var apertureHideToken = 0
     /// 上次排曝光条隐藏的时间（引用盒子，赋值不触发重渲染）：
     /// 滑杆每帧都排一个 asyncAfter 是无谓的定时器堆积
-    @State private var exposureHideBox = ExposureHideBox()
+    @State private var apertureHideBox = ApertureHideBox()
     /// 捏合变焦基准倍率
     @State private var pinchBaseZoom: CGFloat?
     /// 左下相册圆钮缩略图（最近拍/导入的一张）
@@ -2184,9 +2187,8 @@ struct ContentView: View {
     private var previewAdj: FilmAdjustments {
         var a = adj
         a.sharpeningEnabled = false
-        // 光圈 UI 已砍（Fu 批次）：adj.aperture 字段保留给
-        // FilmProcessor 兼容，恒 16 = 全清晰 no-op，永不虚化
-        a.aperture = 16
+        // 光圈开时预览实时虚化（Vision 缓存掩膜低清近似，
+        // 成片用真实深度）；关时恒 16 原生取景
         return a
     }
 
@@ -2381,7 +2383,7 @@ struct ContentView: View {
         .animation(glassSpring, value: topMenu)
         .animation(glassSpring, value: showFilmDrawer)
         .animation(glassSpring, value: showControlPanel)
-        .animation(glassSpring, value: showExposure)
+        .animation(glassSpring, value: showAperture)
         .animation(glassSpring, value: showGuide)
         .animation(glassSpring, value: toast)
         .animation(glassSpring, value: camera.errorMessage)
@@ -2601,10 +2603,7 @@ struct ContentView: View {
         adj.customDateText = preferMarkText
         camera.setOriginalMode(adj.originalMode,
                                sharpeningEnabled: adj.sharpeningEnabled)
-        // 光圈 UI 已砍：字段恒 16 no-op（见 previewAdj 注）；
-        // 不再同步 camera.setAperture，相机层深度采集随之停用
-        // （CameraManager 侧默认值由其负责人改，见报告）
-        adj.aperture = 16
+        camera.apertureValue = adj.aperture
     }
 
     /// 直方图小窗数据：开启时每 0.7 秒用取景帧快照后台算亮度分布
@@ -2652,7 +2651,7 @@ struct ContentView: View {
     /// 新手引导：首次打开出现，可跳过，只出现一次（设置页可重看）
     private var guideOverlay: some View {
         let pages: [(String, String, String)] = [
-            ("sun.max.fill", "曝光与风格", "点快门左侧太阳钮调曝光补偿（双击滑杆归零）；取景上滑选模拟相机，横滑缩略图换风格"),
+            ("camera.aperture", "光圈与风格", "点快门左侧光圈钮调 ƒ 值景深虚化（双击关闭）；取景上滑选模拟相机，横滑缩略图换风格"),
             ("circle.grid.3x3.fill", "六点选相机和质感", "点右下六点选原生/油润/胶片预设与模拟相机/质感，上拉展开三级详情"),
             ("doc.on.doc", "RAW 双存", "顶栏 HEIF 胶囊切普通/RAW 与 12/24/48MP；RAW 存模拟成片 + 原片两张"),
             ("gearshape", "设置", "顶栏齿轮里有网格、水平仪、直方图、斑马纹、镜像前置等，都会记住"),
@@ -2744,8 +2743,7 @@ struct ContentView: View {
     /// 「保存到系统相册」才导出。编辑改到相册里点图再进。
     private func saveCaptureDirectly(_ capture: CapturedPhoto) {
         let currentStock = stock, lut = cubeLUT
-        var currentAdj = adj
-        currentAdj.aperture = 16   // 光圈 UI 已砍，恒 no-op
+        let currentAdj = adj   // 光圈保留：成片虚化
         let hdrOn = camera.hdrEnabled
         showToast("保存中…")
         Task.detached(priority: .userInitiated) {
@@ -2764,6 +2762,7 @@ struct ContentView: View {
             }()
             // HDR 关时原文件仍带 gain map，直通会违背开关，走管线剥离
             if hdrOn, currentAdj.originalMode, currentAdj.sharpeningEnabled,
+               currentAdj.aperture >= 15.9,
                currentAdj.markStyle == .off,
                !cropNeeded, capture.originalDataIsDisplayReady,
                let originalData = capture.originalData {
@@ -2808,10 +2807,30 @@ struct ContentView: View {
                         width: size.width, height: size.height))
                 }
             }
+            // 光圈深度/抠图同步裁切（与 gain map 同理按比例）
+            func croppedAux(_ aux: CIImage?) -> CIImage? {
+                guard let aux, base.extent != capture.orientedImage.extent,
+                      capture.orientedImage.extent.width > 0,
+                      capture.orientedImage.extent.height > 0
+                else { return aux }
+                let sx = aux.extent.width / capture.orientedImage.extent.width
+                let sy = aux.extent.height / capture.orientedImage.extent.height
+                let e = base.extent
+                return aux.cropped(to: CGRect(
+                    x: (e.origin.x - capture.orientedImage.extent.origin.x) * sx
+                        + aux.extent.origin.x,
+                    y: (e.origin.y - capture.orientedImage.extent.origin.y) * sy
+                        + aux.extent.origin.y,
+                    width: e.width * sx, height: e.height * sy))
+            }
             let processed = FilmProcessor.shared.process(
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
                 seed: CGFloat.random(in: 0...100),
-                focusPoint: capture.focusPoint)
+                focusPoint: capture.focusPoint,
+                depthImage: croppedAux(capture.depthImage),
+                matteImage: croppedAux(capture.matteImage),
+                focalLengthMM: DepthSidecar.focalLengthMM(
+                    fromMetadata: capture.metadata))
             // gain map 同步裁切；HDR 关不写、开必保留
             var gainMap = hdrOn ? capture.hdrGainMapImage : nil
             if let gain = gainMap, base.extent != capture.orientedImage.extent,
@@ -2854,7 +2873,15 @@ struct ContentView: View {
                             + " · 强度 \(Int((currentAdj.strength * 100).rounded()))%"),
                     // 相机/镜头/ISO/焦距/EV/快门写回成片 EXIF
                     metadata: capture.metadata,
-                    liveContentIdentifier: capture.liveContentIdentifier)
+                    liveContentIdentifier: capture.liveContentIdentifier,
+                    depthSidecar: DepthSidecar.make(
+                        aperture: currentAdj.aperture,
+                        focus: capture.focusPoint,
+                        depth: croppedAux(capture.depthImage),
+                        matte: croppedAux(capture.matteImage),
+                        focalLengthMM: DepthSidecar.focalLengthMM(
+                            fromMetadata: capture.metadata),
+                        originalData: capture.originalData))
                 await MainActor.run {
                     Haptics.success()
                     showToast(capture.rawData != nil
@@ -2875,7 +2902,7 @@ struct ContentView: View {
         withAnimation(glassSpring) {
             showFilmDrawer = false
             showControlPanel = false
-            showExposure = false
+            showAperture = false
             topMenu = topMenu == menu ? nil : menu
         }
         Haptics.impact(.light)
@@ -3474,7 +3501,8 @@ struct ContentView: View {
                                 // 取景框原生：视频直通原帧；原片直通；
                                 // 按住看原图时长按直通，松手恢复模拟
                                 rawPreview: captureMode == .video || holdOriginal
-                                    || (captureMode == .photo && adj.originalMode),
+                                    || (captureMode == .photo && adj.originalMode
+                                        && adj.aperture >= 15.9),
                                 focusPoint: focusImagePoint,
                                 hdrPreview: camera.hdrEnabled
                                     && captureMode != .video,
@@ -3531,8 +3559,13 @@ struct ContentView: View {
                     .allowsHitTesting(false)
                     .transition(.scale(scale: 1.25).combined(with: .opacity))
             }
-            if showExposure && camera.state == .running {
-                exposureOverlay
+            if showAperture && camera.state == .running {
+                apertureOverlay
+                    .transition(.opacity)
+            }
+            if showFocusExposure, let focusPoint,
+               camera.state == .running, captureMode == .photo {
+                focusExposureSun(at: focusPoint, width: width)
                     .transition(.opacity)
             }
             }
@@ -3620,9 +3653,17 @@ struct ContentView: View {
                 y: 0.5 + (ny - 0.5) * visibleH)
             focusImagePoint = imagePoint
             camera.focus(at: imagePoint)
-            // 点按对焦后短暂出现曝光滑杆（原生式），3.5 秒自动收起
-            withAnimation(glassSpring) { showExposure = true }
-            scheduleExposureHide()
+            // 对焦后曝光小太阳短暂出现（Fu 恢复），3.5s 自动藏
+            withAnimation(.tapSelect) { showFocusExposure = true }
+            focusExposureToken += 1
+            let token = focusExposureToken
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+                if focusExposureToken == token {
+                    withAnimation(.tapSelect) {
+                        showFocusExposure = false
+                    }
+                }
+            }
         }
         .gesture(MagnificationGesture()
             .onChanged { value in
@@ -3673,131 +3714,136 @@ struct ContentView: View {
         LevelOverlayHost(monitor: levelMonitor)
     }
 
-    /// 曝光条自动收起（点按对焦 3.5s；按钮呼出给 6s 慢慢调；
+
+    /// 对焦曝光小太阳：焦点框右侧竖滑杆调曝光补偿
+    /// （原生相机式），双击归零；不抢对焦点按（滑杆区外
+    /// 点按仍走取景对焦）。
+    private func focusExposureSun(at point: CGPoint,
+                                  width: CGFloat) -> some View {
+        let x = min(point.x + 52, width - 28)
+        return VStack(spacing: 4) {
+            Image(systemName: "sun.max.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.sunset)
+            GuardedSlider(value: Binding(
+                get: { Double(camera.exposureBias) },
+                set: { v in
+                    camera.setExposureBias(Float(v))
+                    focusExposureToken += 1
+                    let token = focusExposureToken
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 3.5) {
+                        if focusExposureToken == token {
+                            withAnimation(.tapSelect) {
+                                showFocusExposure = false
+                            }
+                        }
+                    }
+                }),
+                range: (Double(camera.exposureBiasLimits.lowerBound)
+                        ... Double(camera.exposureBiasLimits.upperBound)))
+                .rotationEffect(.degrees(-90))
+                .frame(width: 110, height: 28)
+        }
+        .frame(width: 44, height: 150)
+        .liquidGlass(cornerRadius: 22, interactive: true)
+        .position(x: x, y: point.y)
+        .simultaneousGesture(TapGesture(count: 2).onEnded {
+            camera.setExposureBias(0)
+            Haptics.impact(.medium)
+        })
+        .accessibilityLabel("曝光补偿")
+    }
+
+    /// 光圈面板自动收起（按钮呼出给 6s 慢慢调；
     /// 拖动滑杆/双击归零都重新计时，拖到一半不消失）
-    private func scheduleExposureHide(after delay: TimeInterval = 3.5) {
+    private func scheduleApertureHide(after delay: TimeInterval = 3.5) {
         // 拖动中每帧调用：1 秒内只排一次（隐藏时刻最多提前
         // 不到 1 秒，松手后仍有约 5 秒可调，不影响操作）
         let now = Date().timeIntervalSince1970
-        if delay > 4, now - exposureHideBox.lastScheduledAt < 1 {
+        if delay > 4, now - apertureHideBox.lastScheduledAt < 1 {
             return
         }
-        exposureHideBox.lastScheduledAt = now
-        exposureHideToken += 1
-        let token = exposureHideToken
+        apertureHideBox.lastScheduledAt = now
+        apertureHideToken += 1
+        let token = apertureHideToken
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            if exposureHideToken == token {
+            if apertureHideToken == token {
                 withAnimation(glassSpring) {
-                    showExposure = false
-                    focusPoint = nil
+                    showAperture = false
                 }
             }
         }
     }
 
-    /// 双击曝光面板恢复全自动（EV 归零 + ISO/快门自动）
-    private func resetExposureBias() {
+    /// 光圈档位（ƒ 值）：16=关，1.4 最强虚化
+    private static let apertureStops: [Double] =
+        [1.4, 1.8, 2, 2.8, 4, 5.6, 8, 16]
+
+    private func apertureLabel(_ f: Double) -> String {
+        if f >= 15.9 { return "关" }
+        return f == f.rounded() ? "ƒ/\(Int(f))"
+            : String(format: "ƒ/%.1f", f)
+    }
+
+    /// 双击光圈面板关闭虚化（ƒ/16 全清晰）
+    private func resetAperture() {
         withAnimation(.tapSelect) {
-            camera.setExposureBias(0)
-            camera.resetManualExposure()
+            adj.aperture = 16
+            camera.apertureValue = 16
         }
         Haptics.impact(.medium)
-        showToast("曝光已恢复自动")
-        scheduleExposureHide()
+        showToast("光圈已关，全清晰")
+        scheduleApertureHide()
     }
 
-    private func shutterLabel(_ seconds: Double) -> String {
-        if seconds >= 1 {
-            return String(format: "%.1fs", seconds)
-        }
-        return "1/\(max(1, Int((1 / max(seconds, 0.00001)).rounded())))"
-    }
-
-    /// 曝光面板（Fu 定版竖竖横）：左竖杆 EV 补偿、右竖杆
-    /// ISO、下横杆快门（短杆居中不通栏）。ISO/快门对数
-    /// 刻度，拖动即手动锁定（另一项定格），双击恢复自动。
-    private var exposureOverlay: some View {
+    /// 光圈面板：横滑杆 ƒ/1.4...ƒ/8/关（对数刻度档位吸附），
+    /// 双击关闭。预览实时虚化（Vision 掩膜），成片真实深度。
+    private var apertureOverlay: some View {
         VStack {
             Spacer()
-            HStack(alignment: .center) {
-                exposureVerticalSlider(
-                    title: "EV",
-                    valueText: String(format: "%+.1f", camera.exposureBias),
-                    active: abs(camera.exposureBias) >= 0.01,
-                    binding: Binding(
-                        get: { Double(camera.exposureBias) },
-                        set: { camera.setExposureBias(Float($0))
-                               scheduleExposureHide(after: 6) }),
-                    range: (Double(camera.exposureBiasLimits.lowerBound) ... Double(camera.exposureBiasLimits.upperBound)))
-                Spacer()
-                exposureVerticalSlider(
-                    title: "ISO",
-                    valueText: camera.manualISO.map {
-                        "\(Int($0.rounded()))"
-                    } ?? "自动",
-                    active: camera.manualISO != nil,
-                    binding: Binding(
-                        get: { log2(Double(camera.manualISO
-                                           ?? camera.currentISO)) },
-                        set: { camera.setManualISO(Float(pow(2.0, $0)))
-                               scheduleExposureHide(after: 6) }),
-                    range: (log2(Double(camera.isoRange.lowerBound)) ... log2(Double(camera.isoRange.upperBound))))
-            }
-            .padding(.horizontal, 14)
-            // 下横杆快门：短杆居中
-            VStack(spacing: 4) {
+            VStack(spacing: 6) {
                 HStack(spacing: 8) {
-                    Text("快门").font(.caption2.bold())
-                    Text(camera.manualShutterSeconds.map {
-                        shutterLabel($0)
-                    } ?? "自动")
+                    Text("光圈").font(.caption2.bold())
+                    Text(apertureLabel(adj.aperture))
                         .font(.caption2.bold().monospacedDigit())
-                        .foregroundStyle(camera.manualShutterSeconds != nil
+                        .foregroundStyle(adj.aperture < 15.9
                                          ? Color.sunset
                                          : Color.appPrimaryText)
                 }
                 .foregroundStyle(Color.appPrimaryText)
                 GuardedSlider(value: Binding(
-                    get: { log2(camera.manualShutterSeconds
-                                ?? camera.currentShutterSeconds) },
-                    set: { camera.setManualShutter(seconds: pow(2.0, $0))
-                           scheduleExposureHide(after: 6) }),
-                    range: (log2(camera.shutterRange.lowerBound) ... log2(camera.shutterRange.upperBound)))
-                    .frame(width: 150)
+                    get: { log2(adj.aperture) },
+                    set: { v in
+                        let raw = pow(2.0, v)
+                        let snapped = Self.apertureStops.min {
+                            abs(log2($0 / raw)) < abs(log2($1 / raw))
+                        } ?? 16
+                        if snapped != adj.aperture {
+                            adj.aperture = snapped
+                            camera.apertureValue = snapped
+                            Haptics.impact(.light)
+                        }
+                        scheduleApertureHide(after: 6)
+                    }),
+                    range: (log2(1.4) ... log2(16.0)))
+                    .frame(width: 220)
+                HStack {
+                    Text("ƒ/1.4").font(.caption2)
+                    Spacer()
+                    Text("关").font(.caption2)
+                }
+                .foregroundStyle(Color.appPrimaryText)
+                .frame(width: 220)
             }
-            .padding(.vertical, 6).padding(.horizontal, 10)
+            .padding(.vertical, 8).padding(.horizontal, 14)
             .liquidGlass(cornerRadius: 20, interactive: true)
-            // 整体上提避开底部倍数胶囊（胶囊高约44+底距14），
-            // 下横杆快门完整显示不被遮挡
-            .padding(.top, 10).padding(.bottom, 68)
+            .padding(.bottom, 68)
         }
         .simultaneousGesture(
-            TapGesture(count: 2).onEnded { resetExposureBias() })
+            TapGesture(count: 2).onEnded { resetAperture() })
         .accessibilityElement(children: .contain)
-        .accessibilityHint("左曝光补偿，右 ISO，下快门，双击恢复自动")
-    }
-
-    private func exposureVerticalSlider(
-        title: String, valueText: String, active: Bool,
-        binding: Binding<Double>,
-        range: ClosedRange<Double>) -> some View {
-        VStack(spacing: 6) {
-            Text(valueText)
-                .font(.caption2.bold().monospacedDigit())
-                .foregroundStyle(active ? Color.sunset
-                                 : Color.appPrimaryText)
-                .lineLimit(1)
-            GuardedSlider(value: binding, range: range)
-                .frame(width: 104)
-                .rotationEffect(.degrees(-90))
-                .frame(width: 32, height: 104)
-            Text(title)
-                .font(.caption2.bold())
-                .foregroundStyle(Color.appPrimaryText)
-        }
-        .padding(.vertical, 6).padding(.horizontal, 2)
-        .liquidGlass(cornerRadius: 999, interactive: true)
-        .contentShape(Capsule())
+        .accessibilityHint("光圈滑杆，左大光圈虚化强，右关，双击关闭")
     }
 
     /// 变焦胶囊 .5 / 1× / 2 / 5（按设备镜头：无超广角不显示 .5，前置只有 1×）
@@ -3852,9 +3898,9 @@ struct ContentView: View {
 
     private var shutterRow: some View {
         HStack {
-            // 曝光补偿钮只在照片档（原 ƒ 光圈位，Fu 批次换曝光；
-            // Live/视频占位保快门居中）。点按呼出/收起取景右侧
-            // 竖滑杆；非零时太阳变落日橙黄并显示数值。
+            // 光圈钮只在照片档（Fu：曝光按钮改回光圈，曝光
+            // 三杆面板删）。点按呼出/收起光圈滑杆；开虚化时
+            // 显示 ƒ 值并变落日橙。Live/视频占位保快门居中。
             if captureMode != .photo {
                 Color.clear.frame(width: 58, height: 58)
             } else {
@@ -3863,25 +3909,30 @@ struct ContentView: View {
                     showFilmDrawer = false
                     showControlPanel = false
                     topMenu = nil
-                    showExposure.toggle()
+                    showAperture.toggle()
                 }
-                if showExposure { scheduleExposureHide(after: 6) }
+                if showAperture { scheduleApertureHide(after: 6) }
                 Haptics.impact(.light)
             } label: {
-                // 曝光只要图标不要字（Fu 定版）；手动/非零时变橙
-                Image(systemName: "sun.max.fill")
-                    .font(.system(size: 21, weight: .semibold))
-                .foregroundStyle(showExposure
-                                 || abs(camera.exposureBias) >= 0.01
-                                 || camera.manualISO != nil
-                                 || camera.manualShutterSeconds != nil
+                // 光圈钮：关时 ƒ 图标，开时 ƒ 值
+                Group {
+                    if adj.aperture < 15.9 {
+                        Text(apertureLabel(adj.aperture))
+                            .font(.system(size: 15, weight: .bold)
+                                .monospacedDigit())
+                    } else {
+                        Image(systemName: "camera.aperture")
+                            .font(.system(size: 21, weight: .semibold))
+                    }
+                }
+                .foregroundStyle(showAperture || adj.aperture < 15.9
                                  ? Color.sunset : Color.appPrimaryText)
                 .frame(width: 58, height: 58, alignment: .center)
                 .liquidGlass(cornerRadius: 999, interactive: true)
             }
             .disabled(camera.state != .running)
             .opacity(camera.state == .running ? 1 : 0.45)
-            .accessibilityLabel("曝光调节，点开面板，双击恢复自动")
+            .accessibilityLabel("光圈调节，点开滑杆，双击关闭")
             }
 
             Spacer()
@@ -3990,7 +4041,7 @@ struct ContentView: View {
                     withAnimation(glassSpring) {
                         showFilmDrawer = false
                         topMenu = nil
-                        showExposure = false
+                        showAperture = false
                         showControlPanel.toggle()
                     }
                     Haptics.impact(.light)
@@ -4102,7 +4153,7 @@ struct ContentView: View {
             showFilmDrawer = false
             showControlPanel = false
             topMenu = nil
-            showExposure = false
+            showAperture = false
         }
         camera.setLiveFilter(stock: stock, adj: adj, cubeLUT: cubeLUT)
         switch mode {
@@ -4169,7 +4220,7 @@ struct ContentView: View {
         withAnimation(glassSpring) {
             showControlPanel = false
             topMenu = nil
-            showExposure = false
+            showAperture = false
             showFilmDrawer = true
         }
     }
@@ -5236,6 +5287,9 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
                 let scale = maxPreviewWidth / image.extent.width
                 image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             }
+            if snap.adj.aperture < 15.9, !snap.rawPreview {
+                FilmProcessor.shared.submitPreviewDepthFrame(image)
+            }
             frameSeed += 1
             // 胶片切换即时生效并留日志：选了哪款、预览用的就是哪款
             let currentStock = snap.stock
@@ -5691,6 +5745,20 @@ struct VersionNotesView: View {
 
     /// 1.0.1：本批 18 项（+ 光圈按钮图标居中）
     private let sections101: [(String, [String])] = [
+        ("续批十四", [
+            "专业景深引擎：连续深度场光学弥散圆，4 层散景不同距离虚化不同",
+            "边缘引导精修贴合发丝，前景散景不漫过主体",
+            "非破坏保存原图+深度+参数，编辑重调不损原片",
+        ]),
+        ("续批十三", [
+            "光圈 ƒ/1.4...ƒ/8 实时预览虚化，点按焦平面前后景渐虚",
+            "深度随照片保存，编辑页可重调光圈；无深度明示不可调",
+            "对焦后曝光小太阳恢复，双击归零",
+        ]),
+        ("续批十二", [
+            "曝光按钮改回光圈：ƒ 钮呼出光圈滑杆 ƒ/1.4...关，双击关闭，曝光三杆面板删除",
+            "光圈景深虚化恢复：系统深度/抠图成片掩膜虚化，预览保持原生",
+        ]),
         ("续批十一", [
             "Live 后 1.5 秒画面完整：按下不关环形采集，快照冻结后才合成",
             "Live 静图时刻改标准定时轨道，配对更可靠",

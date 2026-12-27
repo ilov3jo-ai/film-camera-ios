@@ -2,6 +2,7 @@ import CoreImage
 import CoreVideo
 import ImageIO
 import UIKit
+import Vision
 
 /// 胶片模拟管线：取景预览、拍照成片、相册导入、Live Photo 视频共用同一条管线，
 /// 保证所见即所得。思路借鉴开源物理模拟项目 spektrafilm / Lumière：
@@ -255,6 +256,361 @@ final class FilmProcessor {
             .settingStringProperties(gain.properties)
     }
 
+
+
+    // MARK: - 光圈实时预览掩膜（Vision 前景分割，低频缓存）
+
+    /// 预览掩膜缓存：Vision 前景实例分割（人物/静物/宠物
+    /// 主体都覆盖）约 8fps 在后台队列跑 512 宽小图，预览
+    /// 管线只读缓存掩膜做低分辨率虚化，不碰采集管线、
+    /// 不加 DepthDataOutput（避免与 4K120/Live/RAW 抢
+    /// format）；成片仍用系统真实深度/抠图，预览是近似。
+    private let previewMaskLock = NSLock()
+    private var previewMask: CIImage?
+    private var previewMaskAt: TimeInterval = 0
+    private var previewMaskBusy = false
+    private let previewMaskQueue = DispatchQueue(
+        label: "film.aperture.preview", qos: .userInitiated)
+
+    /// 预览帧提交（Coordinator draw 调用，内部节流+单飞）：
+    /// 光圈开时才提交；掩膜过期（>1.5s）预览自动不虚，
+    /// 宁可清晰也不拿旧掩膜错位虚化。
+    func submitPreviewDepthFrame(_ image: CIImage) {
+        let now = Date().timeIntervalSince1970
+        previewMaskLock.lock()
+        if previewMaskBusy || now - previewMaskAt < 0.12 {
+            previewMaskLock.unlock(); return
+        }
+        previewMaskBusy = true; previewMaskAt = now
+        previewMaskLock.unlock()
+        previewMaskQueue.async { [weak self] in
+            defer {
+                guard let self else { return }
+                self.previewMaskLock.lock()
+                self.previewMaskBusy = false
+                self.previewMaskLock.unlock()
+            }
+            guard let self else { return }
+            var small = image
+            if small.extent.width > 512 {
+                let s = 512 / small.extent.width
+                small = small.transformed(
+                    by: CGAffineTransform(scaleX: s, y: s))
+            }
+            guard small.extent.width > 0, small.extent.height > 0,
+                  let cg = self.context.createCGImage(
+                    small, from: small.extent) else { return }
+            let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+            var maskBuffer: CVPixelBuffer?
+            if #available(iOS 17.0, *) {
+                let request = VNGenerateForegroundInstanceMaskRequest()
+                if (try? handler.perform([request])) != nil,
+                   let obs = request.results?.first,
+                   !obs.allInstances.isEmpty {
+                    maskBuffer = try? obs.generateScaledMaskForImage(
+                        forInstances: obs.allInstances, from: handler)
+                }
+            }
+            if maskBuffer == nil {
+                let request = VNGeneratePersonSegmentationRequest()
+                request.qualityLevel = .balanced
+                request.outputPixelFormat =
+                    kCVPixelFormatType_OneComponent8
+                if (try? handler.perform([request])) != nil {
+                    maskBuffer = request.results?.first?.pixelBuffer
+                }
+            }
+            guard let maskBuffer else { return }
+            let mask = CIImage(cvPixelBuffer: maskBuffer)
+            self.previewMaskLock.lock()
+            self.previewMask = mask
+            self.previewMaskAt = Date().timeIntervalSince1970
+            self.previewMaskLock.unlock()
+        }
+    }
+
+    private func cachedPreviewMask() -> CIImage? {
+        previewMaskLock.lock(); defer { previewMaskLock.unlock() }
+        guard Date().timeIntervalSince1970 - previewMaskAt < 1.5
+        else { return nil }
+        return previewMask
+    }
+
+    // MARK: - 专业景深引擎（续批十四）
+    //
+    // 连续视差场 -> 光学弥散圆（CoC）场 -> 4 层分带散景合成，
+    // 不是主体/背景二值掩膜整图模糊：
+    //  * 光学模型：CoC ∝ f²/N · |d - df|（d=视差≈1/距离，
+    //    df=焦平面视差，f=等效焦距，N=模拟 ƒ 值），焦平面
+    //    两侧景深容差随 N 增大；不同距离虚化程度连续变化。
+    //  * 边缘引导：CoC 场先经 CIGuidedFilter 以原图为引导
+    //    精修（贴合发丝/肩部等真实边缘），再叠 matte 主体
+    //    保护（matte 内 CoC 压低），防虚化穿透与光晕。
+    //  * 前景遮挡：CoC 核同时输出前景标记（d>df），合成
+    //    先背景层、后前景层，前景掩膜腐蚀收缩，前景散景
+    //    不漫过主体边缘。
+    //  * 预览一致：预览无真实深度时 Vision matte 生成伪
+    //    CoC 场，走同一套分层合成与半径缩放，ƒ 变化的
+    //    相对强弱与成片一致（绝对量近似，如实标注）。
+
+    /// CoC 核：输入视差 d 与 matte m（无 matte 传黑图），
+    /// 输出 R=CoC(0...1) G=前景标记 B=matte。
+    /// gain = f² 归一化 / N，tol = 景深容差（视差域）。
+    private static let cocKernel = CIColorKernel(source: """
+        kernel vec4 lumenCoC(__sample d, __sample m, float focal,
+                             float gain, float tol) {
+            float diff = d.r - focal;
+            float coc = clamp((abs(diff) - tol) * gain, 0.0, 1.0);
+            coc = coc * coc * (3.0 - 2.0 * coc);
+            float fg = smoothstep(tol, tol * 3.0 + 0.001, diff);
+            return vec4(coc, fg, clamp(m.r, 0.0, 1.0), 1.0);
+        }
+        """)
+
+    /// 分带权重核：第 band 层（0...3）权重，CoC 进入该带
+    /// 渐满；fgMode 0=背景层 1=前景层，另一侧权重归零。
+    private static let cocBandKernel = CIColorKernel(source: """
+        kernel vec4 lumenCoCBand(__sample c, float band,
+                                 float fgMode) {
+            float w = clamp(c.r * 4.0 - band, 0.0, 1.0);
+            w = w * w * (3.0 - 2.0 * w);
+            float side = fgMode > 0.5 ? c.g : 1.0 - c.g;
+            float v = w * side;
+            return vec4(v, v, v, 1.0);
+        }
+        """)
+
+    /// matte-only 伪 CoC 核（预览/无深度）：主体外 CoC =
+    /// strength，前景标记 0（全按背景处理）。
+    private static let matteCoCKernel = CIColorKernel(source: """
+        kernel vec4 lumenMatteCoC(__sample m, float strength) {
+            float coc = clamp((1.0 - m.r) * strength, 0.0, 1.0);
+            return vec4(coc, 0.0, clamp(m.r, 0.0, 1.0), 1.0);
+        }
+        """)
+
+    /// 采样焦平面视差：焦点 16x16 邻域 Float 均值；
+    /// 焦点坐标成片归一化（x 右 y 下），CIImage y 向上翻转。
+    private func focalDisparity(depth: CIImage,
+                                focus: CGPoint) -> Float? {
+        let e = depth.extent
+        guard e.width > 0, e.height > 0 else { return nil }
+        let cx = e.origin.x + min(max(focus.x, 0), 1) * e.width
+        let cy = e.origin.y + (1 - min(max(focus.y, 0), 1)) * e.height
+        let rect = CGRect(x: cx - 8, y: cy - 8, width: 16, height: 16)
+            .intersection(e)
+        guard rect.width >= 1, rect.height >= 1 else { return nil }
+        let w = Int(rect.width), h = Int(rect.height)
+        var pixels = [Float](repeating: 0, count: w * h)
+        context.render(depth, toBitmap: &pixels, rowBytes: w * 4,
+                       bounds: rect, format: .Rf,
+                       colorSpace: nil)
+        let valid = pixels.filter { $0.isFinite && $0 > 0 }
+        guard !valid.isEmpty else { return nil }
+        return valid.reduce(0, +) / Float(valid.count)
+    }
+
+    /// 无点按焦点时估计焦平面：matte 主体区视差均值优先
+    /// （人物/静物主体即焦点），无 matte 取视差 70 分位
+    /// （近景主体）。96 宽小图采样，不碰全图。
+    private func estimateFocusDisparity(depth: CIImage,
+                                        matte: CIImage?) -> Float? {
+        let e = depth.extent
+        guard e.width > 0, e.height > 0 else { return nil }
+        let w = 96
+        let h = max(1, Int(96 * e.height / e.width))
+        let small = depth.transformed(by: CGAffineTransform(
+            scaleX: CGFloat(w) / e.width,
+            y: CGFloat(h) / e.height))
+        var dpx = [Float](repeating: 0, count: w * h)
+        context.render(small, toBitmap: &dpx, rowBytes: w * 4,
+                       bounds: CGRect(x: 0, y: 0, width: w, height: h),
+                       format: .Rf, colorSpace: nil)
+        if let matte, matte.extent.width > 0 {
+            let me = matte.extent
+            let mSmall = matte.transformed(by: CGAffineTransform(
+                scaleX: CGFloat(w) / me.width,
+                y: CGFloat(h) / me.height))
+            var mpx = [Float](repeating: 0, count: w * h)
+            context.render(mSmall, toBitmap: &mpx, rowBytes: w * 4,
+                           bounds: CGRect(x: 0, y: 0,
+                                          width: w, height: h),
+                           format: .Rf, colorSpace: nil)
+            var sum: Float = 0, count = 0
+            for i in 0..<(w * h) where mpx[i] > 0.5
+                && dpx[i].isFinite && dpx[i] > 0 {
+                sum += dpx[i]; count += 1
+            }
+            if count >= 8 { return sum / Float(count) }
+        }
+        let valid = dpx.filter { $0.isFinite && $0 > 0 }.sorted()
+        guard !valid.isEmpty else { return nil }
+        return valid[min(valid.count - 1,
+                         Int(Double(valid.count) * 0.7))]
+    }
+
+    /// 掩膜/深度对齐成片 extent（原点归零 -> 缩放 -> 平移）。
+    private func alignedToExtent(_ img: CIImage,
+                                 _ extent: CGRect) -> CIImage? {
+        let e = img.extent
+        guard e.width > 0, e.height > 0 else { return nil }
+        return img.transformed(by: CGAffineTransform(
+            translationX: -e.origin.x, y: -e.origin.y))
+            .transformed(by: CGAffineTransform(
+                scaleX: extent.width / e.width,
+                y: extent.height / e.height))
+            .transformed(by: CGAffineTransform(
+                translationX: extent.origin.x,
+                y: extent.origin.y))
+            .cropped(to: extent)
+    }
+
+    /// 光圈景深虚化：连续 CoC 场 4 层分带散景。
+    /// focalLengthMM 为等效焦距（EXIF 读回，缺省 24）：
+    /// 长焦同 ƒ 虚化更强，符合光学模型 f² 关系（归一化
+    /// 到 24mm 基准并钳制，防极端值爆半径）。
+    private func applyApertureBlur(_ image: CIImage,
+                                   adj: FilmAdjustments,
+                                   extent: CGRect,
+                                   depthImage: CIImage?,
+                                   matteImage: CIImage?,
+                                   focusPoint: CGPoint? = nil,
+                                   focalLengthMM: Double = 24)
+        -> CIImage {
+        guard adj.aperture < 15.9,
+              depthImage != nil || matteImage != nil,
+              extent.width > 0, extent.height > 0 else { return image }
+        let fNumber = min(max(adj.aperture, 1.4), 8)
+        let maxSide = max(extent.width, extent.height)
+        // 最大散景半径：ƒ/1.4 全 CoC 时约长边 1.6%
+        let maxRadius = maxSide * 0.016
+        guard maxRadius > 0.5 else { return image }
+
+        // 1) CoC 场（对齐成片尺寸）
+        var coc: CIImage?
+        if let depthImage,
+           let focal = focusPoint.flatMap({
+               focalDisparity(depth: depthImage, focus: $0)
+           }) ?? estimateFocusDisparity(depth: depthImage,
+                                        matte: matteImage),
+           let kernel = Self.cocKernel,
+           let depthAligned = alignedToExtent(depthImage, extent) {
+            let matteAligned = matteImage.flatMap {
+                alignedToExtent($0, extent)
+            } ?? CIImage(color: .black).cropped(to: extent)
+            // 光学增益：CoC = (f/24)² · 1.4/N · (|d-df|-tol)
+            // 主体 1m(df=1)、背景无穷(d=0)、24mm、ƒ/1.4 时
+            // CoC≈1 全虚；ƒ/8 时 ≈0.18 轻虚；主体 3m 时
+            // 背景 CoC≈0.33——距离越远虚化越弱，合光学。
+            let focalNorm = min(max(focalLengthMM, 13), 120) / 24
+            let gain = Float(focalNorm * focalNorm * 1.4 / fNumber)
+            // 景深容差（视差域）：N 越大容差越宽
+            let tol = Float(0.006 * fNumber) * max(focal, 0.15)
+            coc = kernel.apply(
+                extent: extent,
+                roiCallback: { _, rect in rect },
+                arguments: [depthAligned, matteAligned,
+                            NSNumber(value: focal),
+                            NSNumber(value: gain),
+                            NSNumber(value: tol)])
+        } else if let matteImage,
+                  let matteAligned = alignedToExtent(matteImage,
+                                                     extent),
+                  let kernel = Self.matteCoCKernel {
+            // 无深度（预览 Vision matte）：伪 CoC，ƒ 强弱
+            // 映射与深度路径同量级，预览/成片相对一致
+            let strength = Float(0.22 + 0.78 * 1.4 / fNumber)
+            coc = kernel.apply(
+                extent: extent,
+                roiCallback: { _, rect in rect },
+                arguments: [matteAligned,
+                            NSNumber(value: strength)])
+        }
+        guard var cocField = coc else { return image }
+
+        // 2) 边缘引导精修：以原图为 guide 的 guided filter
+        // 让 CoC 贴合真实边缘（发丝/肩部），防光晕穿透；
+        // 滤镜不可用时退化为轻模糊羽化，不硬崩。
+        if let guided = CIFilter(name: "CIGuidedFilter") {
+            guided.setValue(cocField, forKey: kCIInputImageKey)
+            guided.setValue(image, forKey: "inputGuideImage")
+            guided.setValue(max(2, maxSide * 0.004),
+                            forKey: kCIInputRadiusKey)
+            guided.setValue(0.02, forKey: "inputEpsilon")
+            if let refined = guided.outputImage {
+                cocField = refined.cropped(to: extent)
+            }
+        } else {
+            cocField = cocField.clampedToExtent()
+                .applyingFilter("CIGaussianBlur", parameters: [
+                    kCIInputRadiusKey: max(1, maxSide * 0.002)])
+                .cropped(to: extent)
+        }
+        // matte 主体保护：主体内 CoC 压到 10%（引导精修后
+        // 再保险，头发边缘 matte 不全时靠 guided 贴边）
+        if let matteImage,
+           let matteAligned = alignedToExtent(matteImage, extent) {
+            let protect = matteAligned.applyingFilter(
+                "CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x: -0.9, y: 0, z: 0, w: 0),
+                    "inputGVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                    "inputBVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+                    // G/B 恒 1：只压 R(CoC)，前景标记不丢
+                    "inputBiasVector": CIVector(x: 1, y: 1, z: 1, w: 0)])
+            cocField = cocField.applyingFilter(
+                "CIMultiplyCompositing",
+                parameters: [kCIInputBackgroundImageKey: protect])
+                .cropped(to: extent)
+        }
+
+        // 3) 4 层分带合成：半径按带中心 CoC 比例，最大层
+        // 用圆盘散景（CIDiscBlur，高光成圆斑），其余高斯。
+        // 先背景层（远景不漫主体），后前景层（掩膜腐蚀
+        // 收缩，前景散景不盖主体边缘）。
+        guard let bandKernel = Self.cocBandKernel else { return image }
+        var out = image
+        for fgMode in [0, 1] {
+            for band in 0..<4 {
+                let center = (Double(band) + 0.5) / 4
+                let radius = maxRadius * CGFloat(center)
+                guard radius > 0.4,
+                      var weight = bandKernel.apply(
+                        extent: extent,
+                        roiCallback: { _, rect in rect },
+                        arguments: [cocField,
+                                    NSNumber(value: Float(band)),
+                                    NSNumber(value: Float(fgMode))])
+                else { continue }
+                if fgMode == 1 {
+                    // 前景权重腐蚀：散景向内收，保主体边缘
+                    weight = weight.applyingFilter(
+                        "CIMorphologyMinimum", parameters: [
+                            kCIInputRadiusKey:
+                                max(1, maxSide * 0.0025)])
+                        .cropped(to: extent)
+                }
+                let blurred: CIImage
+                if band == 3 {
+                    blurred = image.clampedToExtent()
+                        .applyingFilter("CIDiscBlur", parameters: [
+                            kCIInputRadiusKey: radius])
+                        .cropped(to: extent)
+                } else {
+                    blurred = image.clampedToExtent()
+                        .applyingFilter("CIGaussianBlur", parameters: [
+                            kCIInputRadiusKey: radius])
+                        .cropped(to: extent)
+                }
+                out = blurred.applyingFilter("CIBlendWithMask",
+                    parameters: [kCIInputBackgroundImageKey: out,
+                                 kCIInputMaskImageKey: weight])
+                    .cropped(to: extent)
+            }
+        }
+        return checkedSize(out, extent: extent, stage: "aperture")
+    }
+
     /// 查成片对应的原基底（process 输入），身份不符返回 nil；
     /// clear=true 时无论是否匹配都清掉配对（渲染成功后释放
     /// 对整张配方的强引用）。
@@ -274,11 +630,17 @@ final class FilmProcessor {
     func process(_ input: CIImage, stock: FilmStock, adj: FilmAdjustments,
                  cubeLUT: CubeLUT? = nil, seed: CGFloat = 0,
                  zebra: Bool = false, preview: Bool = false,
-                 focusPoint: CGPoint? = nil) -> CIImage {
+                 focusPoint: CGPoint? = nil,
+                 depthImage: CIImage? = nil,
+                 matteImage: CIImage? = nil,
+                 focalLengthMM: Double = 24) -> CIImage {
         let output = processImpl(input, stock: stock, adj: adj,
                                  cubeLUT: cubeLUT, seed: seed,
                                  zebra: zebra, preview: preview,
-                                 focusPoint: focusPoint)
+                                 focusPoint: focusPoint,
+                                 depthImage: depthImage,
+                                 matteImage: matteImage,
+                                 focalLengthMM: focalLengthMM)
         if !preview, input.extent.width >= 1000,
            input.extent.width.isFinite {
             hdrLock.lock()
@@ -292,14 +654,16 @@ final class FilmProcessor {
     /// 强度混合 + 斑马纹；跳过颗粒/halation/暗角/漏光/
     /// 质感光晕柔肤/机身柔化/锐化等重活与发雾项，取景更透、更省电。
     /// preview=false（成片/Live/编辑保存）：全套不变（各发雾项已收敛）。
-    /// 模拟光圈景深已整条砍掉（Fu 定版）：管线不再接收深度/
-    /// 抠图，focusPoint 仅保留给对焦框等 UI 语义，管线不消费。
+    /// 光圈景深（Fu 恢复）：adj.aperture<16 且有深度/抠图时
+    /// 成片掩膜虚化（预览不虚，保取景流畅与原生）。
     private func processImpl(_ input: CIImage, stock: FilmStock,
                              adj: FilmAdjustments,
                  cubeLUT: CubeLUT? = nil, seed: CGFloat = 0,
                  zebra: Bool = false, preview: Bool = false,
-                 focusPoint: CGPoint? = nil) -> CIImage {
-        _ = focusPoint   // 景深砍后管线不消费，保留参数兼容调用方
+                 focusPoint: CGPoint? = nil,
+                 depthImage: CIImage? = nil,
+                 matteImage: CIImage? = nil,
+                 focalLengthMM: Double = 24) -> CIImage {
         var img = input
         let extent = img.extent
         guard extent.width > 0, extent.height > 0,
@@ -321,6 +685,13 @@ final class FilmProcessor {
                     .cropped(to: extent)
                 out = blend(blurred, over: out, alpha: 0.38, extent: extent)
             }
+            out = applyApertureBlur(
+                out, adj: adj, extent: extent,
+                depthImage: depthImage,
+                matteImage: matteImage
+                    ?? (preview ? cachedPreviewMask() : nil),
+                focusPoint: focusPoint,
+            focalLengthMM: focalLengthMM)
             if zebra { out = applyZebra(out, extent: extent) }
             return checkedSize(out, extent: extent, stage: "original")
         }
@@ -475,6 +846,16 @@ final class FilmProcessor {
             img = applyTexture(img, adj: adj, extent: extent)
             img = applySoftnessClarity(img, stock: stock, adj: adj, extent: extent)
         }
+
+        // 9.6) 光圈景深虚化（预览用 Vision 缓存掩膜低清虚，
+        // 成片用真实深度/抠图；颗粒之前虚、颗粒后叠保胶片感）
+        img = applyApertureBlur(
+            img, adj: adj, extent: extent,
+            depthImage: depthImage,
+            matteImage: matteImage
+                ?? (preview ? cachedPreviewMask() : nil),
+            focusPoint: focusPoint,
+            focalLengthMM: focalLengthMM)
 
         // 10) 颗粒（独立开关，可叠加任意质感；强度沿用参数面板数值）：随机噪声 → 单色 → 按亮度加权（中间调最明显，模拟卤化银统计）
         let grainAmount = (!preview && adj.grainEnabled && adj.texture == .grain)
