@@ -652,19 +652,6 @@ final class StyleThumbnailCache {
             var itemAdj = thumbAdj
             itemAdj.strength = item.defaultStrength
             let lut = item.cubeName.flatMap { cubeCache[$0] }
-            // gain map 按基底裁切比例同步裁切，保持与成片对齐
-            var gainMap = capture.hdrGainMapImage
-            if let gain = gainMap, base.extent != capture.orientedImage.extent {
-                let sx = gain.extent.width / capture.orientedImage.extent.width
-                let sy = gain.extent.height / capture.orientedImage.extent.height
-                let e = base.extent
-                gainMap = gain.cropped(to: CGRect(
-                    x: (e.origin.x - capture.orientedImage.extent.origin.x) * sx
-                        + gain.extent.origin.x,
-                    y: (e.origin.y - capture.orientedImage.extent.origin.y) * sy
-                        + gain.extent.origin.y,
-                    width: e.width * sx, height: e.height * sy))
-            }
             let processed = FilmProcessor.shared.process(
                 image, stock: item, adj: itemAdj, cubeLUT: lut, seed: 7)
             if let cg = FilmProcessor.shared.context.createCGImage(
@@ -972,59 +959,73 @@ struct StyleThumbnailStrip: View {
     }
 }
 
-// MARK: - 样片对比（当前相机全部风格同图对比）
+// MARK: - 样片对比（整页上原始 / 下当前滤镜）
 
-/// 六点面板「样片」浮层：按当前相机 stock.cameraID 列出该相机全部
-/// 风格（至少两种，富士四种），同一张底图逐个经 FilmProcessor +
-/// cubeCache 渲染并排对比，标签只写风格名。底图优先用打开时抓的
-/// 取景帧 drawerSnapshot，抓不到（相机未就绪）用合成彩色测试图。
-/// stock 是绑定：浮层内横滑切相机样片立即跟随，点一张样片即选用
-/// 该风格回写拍摄页；原片模式也可看（渲染强制关原片套模拟）。
+/// 六点面板「样片」整页：固定样片图（SampleA，Fu 指定图）上半页
+/// 原始图、下半页当前滤镜渲染图，上下对比；图片按比例完整显示，
+/// 放不满时在各自半页内居中。横滑切相机跟随当前滤镜。
 struct CameraSampleSheet: View {
     @Binding var stock: FilmStock
     var adj: FilmAdjustments
     var cubeCache: [String: CubeLUT]
     @Environment(\.dismiss) private var dismiss
-    @State private var images: [String: UIImage] = [:]
+    @State private var filteredImage: UIImage?
     @State private var isRendering = true
 
-    /// 当前相机全部风格；导入 LUT（custom）不在阵容里，只显示当前一张
-    private var sampleStocks: [FilmStock] {
-        // 固定两张对比图：当前相机前两种风格，同一固定样片
-        let list = FilmStock.stocks(forCamera: stock.cameraID)
-        return list.isEmpty ? [stock] : Array(list.prefix(2))
-    }
-
-    /// 切相机/强度变化/LUT 后到时重新渲染
+    /// 切相机/风格/强度变化/LUT 后到时重新渲染下半页
     private var renderKey: String {
-        "\(stock.cameraID)|\(cubeCache.count)|fixed|\(Int(adj.strength * 100))"
+        "\(stock.id)|\(cubeCache.count)|fixed|\(Int(adj.strength * 100))"
     }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            VStack(spacing: 14) {
+            VStack(spacing: 10) {
                 header
                 cameraStrip
-                ScrollView(showsIndicators: false) {
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
-                                        GridItem(.flexible(), spacing: 12)],
-                              spacing: 14) {
-                        ForEach(sampleStocks) { item in
-                            sampleCard(item)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
+                // 整页上下对比：上原始、下当前滤镜，各占一半，
+                // 图片完整显示，放不满时居中
+                VStack(spacing: 10) {
+                    samplePane(title: "原始",
+                               image: UIImage(named: "SampleA"))
+                    samplePane(title: "\(stock.cameraName) · \(stock.name)",
+                               image: filteredImage)
                 }
-                Text("固定样片渲染 · 强度跟随当前模拟强度")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.45))
-                    .lineLimit(1).minimumScaleFactor(0.8)
-                    .padding(.bottom, 10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
             }
             .padding(.top, 18)
         }
         .task(id: renderKey) { await renderSamples() }
+    }
+
+    /// 半页样片：标题 + 图片居中完整显示（scaledToFit 不裁切）
+    private func samplePane(title: String, image: UIImage?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.subheadline.bold()).foregroundStyle(.white)
+                .lineLimit(1).minimumScaleFactor(0.8)
+            ZStack {
+                Color.white.opacity(0.06)
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity,
+                               alignment: .center)
+                } else if isRendering {
+                    ProgressView().tint(.white)
+                } else {
+                    Image(systemName: "photo")
+                        .foregroundStyle(.white.opacity(0.35))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityLabel("样片 \(title)")
     }
 
     /// 大标题保留相机名，下方样片标签只写风格名
@@ -1034,7 +1035,7 @@ struct CameraSampleSheet: View {
                 Text("\(stock.cameraName) 样片")
                     .font(.title2.bold()).foregroundStyle(.white)
                     .lineLimit(1).minimumScaleFactor(0.8)
-                Text("同一张图 · \(sampleStocks.count) 种风格对比，点一张选用")
+                Text("上原始 · 下当前滤镜，强度跟随当前模拟强度")
                     .font(.caption).foregroundStyle(.white.opacity(0.6))
                     .lineLimit(1).minimumScaleFactor(0.8)
             }
@@ -1086,57 +1087,10 @@ struct CameraSampleSheet: View {
         }
     }
 
-    private func sampleCard(_ item: FilmStock) -> some View {
-        let selected = stock.id == item.id
-        return Button {
-            stock = item
-            Haptics.impact(.light)
-        } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                Color.white.opacity(0.08)
-                .aspectRatio(4 / 3, contentMode: .fit)
-                .overlay {
-                    if let image = images[item.id] {
-                        Image(uiImage: image)
-                            .resizable().scaledToFill()
-                    } else if isRendering {
-                        ProgressView().tint(.white)
-                    } else {
-                        Image(systemName: "photo")
-                            .foregroundStyle(.white.opacity(0.35))
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(selected ? Color.white
-                                          : .white.opacity(0.18),
-                                      lineWidth: selected ? 2.5 : 1))
-                HStack(spacing: 6) {
-                    // 标签只写风格名，不重复相机名
-                    Text(item.name)
-                        .font(.subheadline.bold())
-                        .foregroundStyle(.white)
-                        .lineLimit(1).minimumScaleFactor(0.8)
-                    Spacer(minLength: 0)
-                    if selected {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(.black, Color.sunset)
-                    }
-                }
-                .frame(height: 20)
-            }
-            .contentShape(Rectangle())
-        }
-        .accessibilityLabel("样片 \(item.name)")
-        .accessibilityValue(selected ? "当前风格" : "")
-    }
-
-    /// 同图逐风格渲染：关原片/颗粒/暗角/漏光/水印，曝光对比饱和
+    /// 当前滤镜渲染：关原片/颗粒/暗角/漏光/水印，曝光对比饱和
     /// 归零，只留当前模拟强度，风格之间公平对比
     private func renderSamples() async {
-        let stocks = sampleStocks
+        let stocks = [stock]
         let cache = cubeCache
         let base = FixedSample.primary
         var sampleAdj = adj
@@ -1160,7 +1114,7 @@ struct CameraSampleSheet: View {
                         adj: sampleAdj, cubeCache: cache)
         }.value
         guard !Task.isCancelled else { return }
-        if !rendered.isEmpty { images = rendered }
+        if let image = rendered[stocks[0].id] { filteredImage = image }
         isRendering = false
     }
 
@@ -2194,6 +2148,21 @@ struct ContentView: View {
             let processed = FilmProcessor.shared.process(
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
                 seed: CGFloat.random(in: 0...100), depth: capture.depthImage, portraitMatte: capture.portraitMatteImage)
+            // gain map 按基底裁切比例同步裁切，保持与成片对齐
+            var gainMap = capture.hdrGainMapImage
+            if let gain = gainMap, base.extent != capture.orientedImage.extent,
+               capture.orientedImage.extent.width > 0,
+               capture.orientedImage.extent.height > 0 {
+                let sx = gain.extent.width / capture.orientedImage.extent.width
+                let sy = gain.extent.height / capture.orientedImage.extent.height
+                let e = base.extent
+                gainMap = gain.cropped(to: CGRect(
+                    x: (e.origin.x - capture.orientedImage.extent.origin.x) * sx
+                        + gain.extent.origin.x,
+                    y: (e.origin.y - capture.orientedImage.extent.origin.y) * sy
+                        + gain.extent.origin.y,
+                    width: e.width * sx, height: e.height * sy))
+            }
             // 导出像素 = 裁切后原图尺寸（水印绘制 scale=1，见 MarkExportRenderer）
             // HDR 优先 HEIF+gain map（屏幕高亮），失败回退 JPEG
             guard let jpeg = FilmProcessor.shared.renderHEIF(
@@ -3705,7 +3674,7 @@ struct ContentView: View {
                 .liquidGlass(cornerRadius: 999, interactive: true)
                 .contentShape(Capsule())
             }
-            .accessibilityLabel("样片对比，当前相机两种风格")
+            .accessibilityLabel("样片对比，上原始下当前滤镜")
 
             Button { closeControlPanel() } label: {
                 Image(systemName: "xmark")
@@ -4622,7 +4591,7 @@ struct VersionNotesView: View {
             "二级菜单单层简化，不再胶囊套胶囊；视频防抖收进视频格式菜单",
             "相册大图左右滑动看图，空白处下拉返回拍摄",
             "胶片选择不重复相机名；六点菜单图标横向一排",
-            "样片固定两张对比图按当前相机两种风格，不取景；原片横向、样片靠右，面板选中收橙改白",
+            "样片换指定图整页对比：上原始、下当前滤镜，放不满居中；原片横向、样片靠右，面板选中收橙改白",
             "六点按钮六个点横向两行三列；照片 Live 关时防抖图标隐藏、Live 开才显示",
         ]),
         ("设置", [
