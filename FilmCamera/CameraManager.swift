@@ -694,8 +694,15 @@ final class CameraManager: NSObject, ObservableObject {
         writerVideoOutput.alwaysDiscardsLateVideoFrames = true
         writerVideoOutput.automaticallyConfiguresOutputBufferDimensions = false
         writerVideoOutput.deliversPreviewSizedOutputBuffers = false
-        writerVideoOutput.preservesDynamicHDRMetadata =
-            queueVideoHDRMode != .sdr
+        // preservesDynamicHDRMetadata iOS 26 起（部署目标
+        // 17.0 须守卫）；旧系统无此开关，HDR 元数据附件
+        // 不保留，writer 侧压缩设置仍照常下发。
+        var preservesHDR = false
+        if #available(iOS 26.0, *) {
+            writerVideoOutput.preservesDynamicHDRMetadata =
+                queueVideoHDRMode != .sdr
+            preservesHDR = writerVideoOutput.preservesDynamicHDRMetadata
+        }
         let target: OSType = queueVideoHDRMode != .sdr
             ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -712,7 +719,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
         writerVideoOutput.setSampleBufferDelegate(self, queue: writerQueue)
         writerAudioOutput.setSampleBufferDelegate(self, queue: writerQueue)
-        BootLog.write("writer120 configured hdrMode=\(queueVideoHDRMode) pixelFormat=\(target) preservesHDR=\(writerVideoOutput.preservesDynamicHDRMetadata)")
+        BootLog.write("writer120 configured hdrMode=\(queueVideoHDRMode) pixelFormat=\(target) preservesHDR=\(preservesHDR)")
     }
 
     // MARK: 配置
@@ -3317,9 +3324,14 @@ extension CameraManager {
             failWriter120(message: "4K120 录制初始化失败，请重试")
             return false
         }
-        let timescale = writerVideoOutput
-            .recommendedMediaTimeScaleForAssetWriter
-        if timescale > 0 { writer.movieTimeScale = timescale }
+        // recommendedMediaTimeScaleForAssetWriter 新系统
+        // API 须守卫；旧系统不设 movieTimeScale，走
+        // AVAssetWriter 默认时间刻度。
+        if #available(iOS 26.0, *) {
+            let timescale = writerVideoOutput
+                .recommendedMediaTimeScaleForAssetWriter
+            if timescale > 0 { writer.movieTimeScale = timescale }
+        }
         var compression: [String: Any] = [
             AVVideoExpectedSourceFrameRateKey: 120,
             AVVideoAverageBitRateKey: 90_000_000,
@@ -3346,17 +3358,25 @@ extension CameraManager {
             compression[kVTCompressionPropertyKey_PreserveDynamicHDRMetadata
                 as String] = true
         } else if pending.colorSpace == .P3_D65 {
+            // AVVideoTransferFunction_IEC_sRGB iOS 18 起
+            // （部署目标 17.0 须守卫）；iOS 17 回退
+            // ITU_R_709_2 传递函数，P3 原色不变。
+            let transfer: String
+            if #available(iOS 18.0, *) {
+                transfer = AVVideoTransferFunction_IEC_sRGB
+            } else {
+                transfer = AVVideoTransferFunction_ITU_R_709_2
+            }
             settings[AVVideoColorPropertiesKey] = [
                 AVVideoColorPrimariesKey:
                     AVVideoColorPrimaries_P3_D65,
-                AVVideoTransferFunctionKey:
-                    AVVideoTransferFunction_IEC_sRGB,
+                AVVideoTransferFunctionKey: transfer,
                 AVVideoYCbCrMatrixKey:
                     AVVideoYCbCrMatrix_ITU_R_709_2]
         } else {
             settings[AVVideoColorPropertiesKey] = [
                 AVVideoColorPrimariesKey:
-                    AVVideoColorPrimaries_ITU_R_709,
+                    AVVideoColorPrimaries_ITU_R_709_2,
                 AVVideoTransferFunctionKey:
                     AVVideoTransferFunction_ITU_R_709_2,
                 AVVideoYCbCrMatrixKey:
