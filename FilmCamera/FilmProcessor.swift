@@ -56,12 +56,49 @@ final class FilmProcessor {
         /// 原始 content headroom（0 = 未知），仅日志/诊断用
         let headroom: Float
     }
+    /// 小容量 LRU（续批二十）：旧单槽位缓存在并发渲染/后台
+    /// 保存时后一次覆盖前一次，gain map/成片配对/主体掩膜
+    /// 都可能串图。容量封顶 4，命中提升为最近使用，超出
+    /// 淘汰最久未用；调用方各自持锁/串行队列保护。
+    private struct SmallLRU<Key: Hashable, Value> {
+        let capacity: Int
+        private var order: [Key] = []
+        private var values: [Key: Value] = [:]
+        init(capacity: Int) { self.capacity = max(1, capacity) }
+        mutating func get(_ key: Key) -> Value? {
+            guard let value = values[key] else { return nil }
+            order.removeAll { $0 == key }
+            order.append(key)
+            return value
+        }
+        mutating func set(_ value: Value, for key: Key) {
+            values[key] = value
+            order.removeAll { $0 == key }
+            order.append(key)
+            while order.count > capacity {
+                values.removeValue(forKey: order.removeFirst())
+            }
+        }
+        mutating func remove(_ key: Key) {
+            values.removeValue(forKey: key)
+            order.removeAll { $0 == key }
+        }
+    }
     private let hdrLock = NSLock()
-    private var hdrRegistration: HDRGainRegistration?
-    /// 最近一次成片 process 的输入/输出配对：renderHEIF 靠对象
-    /// 身份确认「这张成片的原基底是哪张」，逐像素算胶片压暗
-    /// 高光的亮度比补偿 gain map（见 compensatedGainMap）。
-    private var lastProcessPair: (input: CIImage, output: CIImage)?
+    /// gain map 登记按基底尺寸分键（无对象身份可绑）：
+    /// 不同尺寸并发不互覆盖；同尺寸新登记替换旧登记，
+    /// 登记 nil 只清同尺寸，防无 HDR 图串用上一张。
+    private var hdrRegistrations =
+        SmallLRU<String, HDRGainRegistration>(capacity: 4)
+    /// 成片 process 输入/输出配对按输出对象身份分键：
+    /// renderHEIF 靠身份确认原基底逐像素补偿 gain map
+    /// （见 compensatedGainMap），并发成片互不覆盖。
+    private var processPairs = SmallLRU<
+        ObjectIdentifier, (input: CIImage, output: CIImage)>(
+            capacity: 4)
+    private static func hdrKey(_ extent: CGRect) -> String {
+        "\(Int(extent.width.rounded()))x\(Int(extent.height.rounded()))"
+    }
 
     /// 登记/清除当前照片的 gain map。拍摄回调（CameraManager）
     /// 与相册图打开（PhotoSaver.imageProperties）调用；gainMap
@@ -72,11 +109,11 @@ final class FilmProcessor {
         if let gainMap, gainMap.extent.width > 0,
            gainMap.extent.height > 0, baseExtent.width > 0,
            baseExtent.height > 0 {
-            hdrRegistration = HDRGainRegistration(
+            hdrRegistrations.set(HDRGainRegistration(
                 gainMap: gainMap, baseExtent: baseExtent,
-                headroom: headroom)
-        } else {
-            hdrRegistration = nil
+                headroom: headroom), for: Self.hdrKey(baseExtent))
+        } else if baseExtent.width > 0, baseExtent.height > 0 {
+            hdrRegistrations.remove(Self.hdrKey(baseExtent))
         }
     }
 
@@ -228,8 +265,10 @@ final class FilmProcessor {
     /// 防样本对比/缩略图等无关渲染误带 gain map。
     private func registeredGainMap(forProcessed image: CIImage) -> CIImage? {
         hdrLock.lock(); defer { hdrLock.unlock() }
-        guard let registration = hdrRegistration,
-              let pair = lastProcessPair, pair.output === image
+        guard let pair = processPairs.get(ObjectIdentifier(image)),
+              pair.output === image,
+              let registration = hdrRegistrations.get(
+                Self.hdrKey(pair.input.extent))
         else { return nil }
         let extent = image.extent
         let base = registration.baseExtent
@@ -381,9 +420,12 @@ final class FilmProcessor {
     // 不逐帧跑 Vision、不阻塞采集线程（调用方均在后台）。
     private let finalMaskQueue = DispatchQueue(
         label: "film.aperture.final", qos: .userInitiated)
-    /// 单条缓存（指纹 -> 掩膜，nil=已试过失败）：编辑页
-    /// 反复渲染同一张图不重复分割。只在 finalMaskQueue 访问。
-    private var finalMaskCache: (fingerprint: UInt64, mask: CIImage?)?
+    /// 小 LRU 缓存（指纹 -> 掩膜，nil=已试过失败，容量 4）：
+    /// 编辑页反复渲染/多图交替不重复分割，单槽位旧版会被
+    /// 下一张覆盖。只在 finalMaskQueue 访问。
+    private struct FinalMaskEntry { let mask: CIImage? }
+    private var finalMaskCache =
+        SmallLRU<UInt64, FinalMaskEntry>(capacity: 4)
 
     /// 内容指纹：32x32 量化亮度 FNV-1a，同一照片不同
     /// 缩放/裁切前版本大概率同指纹；碰撞只会复用上一张
@@ -417,12 +459,12 @@ final class FilmProcessor {
     private func finalSubjectMask(for image: CIImage) -> CIImage? {
         finalMaskQueue.sync {
             let fingerprint = contentFingerprint(image)
-            if let cache = finalMaskCache,
-               cache.fingerprint == fingerprint {
+            if let cache = finalMaskCache.get(fingerprint) {
                 return cache.mask
             }
             let mask = computeFinalSubjectMask(image)
-            finalMaskCache = (fingerprint, mask)
+            finalMaskCache.set(FinalMaskEntry(mask: mask),
+                               for: fingerprint)
             return mask
         }
     }
@@ -813,9 +855,11 @@ final class FilmProcessor {
     private func processInput(matching image: CIImage,
                               clear: Bool) -> CIImage? {
         hdrLock.lock(); defer { hdrLock.unlock() }
-        guard let pair = lastProcessPair else { return nil }
-        if clear || pair.output !== image { lastProcessPair = nil }
-        return pair.output === image ? pair.input : nil
+        let key = ObjectIdentifier(image)
+        guard let pair = processPairs.get(key),
+              pair.output === image else { return nil }
+        if clear { processPairs.remove(key) }
+        return pair.input
     }
 
     // MARK: - 主管线
@@ -842,7 +886,8 @@ final class FilmProcessor {
         if !preview, input.extent.width >= 1000,
            input.extent.width.isFinite {
             hdrLock.lock()
-            lastProcessPair = (input: input, output: output)
+            processPairs.set((input: input, output: output),
+                             for: ObjectIdentifier(output))
             hdrLock.unlock()
         }
         return output

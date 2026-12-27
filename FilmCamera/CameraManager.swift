@@ -280,8 +280,16 @@ final class CameraManager: NSObject, ObservableObject {
     /// 下横杆快门，任一手动即 custom 曝光锁定两者
     /// （另一项取当前自动值定格），双击恢复全自动。
     @Published var manualISO: Float? = nil
-    /// 光圈 ƒ 值（ContentView 同步）：<16 时拍照采集深度/抠图
-    var apertureValue: Double = 16
+    /// 光圈 ƒ 值（ContentView 主线程同步、会话队列拍照时读）：
+    /// <16 时拍照采集深度/抠图。锁保护 backing，跨线程读写
+    /// 不竞态（P0 共享状态同步）。
+    private var apertureValueStorage: Double = 16
+    var apertureValue: Double {
+        get { stateLock.lock(); defer { stateLock.unlock() }
+              return apertureValueStorage }
+        set { stateLock.lock(); apertureValueStorage = newValue
+              stateLock.unlock() }
+    }
     @Published var manualShutterSeconds: Double? = nil
     @Published var isoRange: ClosedRange<Float> = 50...3200
     @Published var shutterRange: ClosedRange<Double> = (1.0/8000)...1.0
@@ -328,8 +336,15 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var hasUltraWide = false
     /// 当前是否在用超广角镜头（.5）
     @Published var isUltraWideActive = false
-    /// 当前拍摄画幅（宽/高），UI 顶栏画幅图标设置，拍后编辑页据此裁切
-    var captureAspect: CGFloat? = 3.0 / 4.0
+    /// 当前拍摄画幅（宽/高），UI 顶栏画幅图标设置，拍后编辑页
+    /// 据此裁切。主线程写、会话/Live 队列读，锁保护（P0）。
+    private var captureAspectStorage: CGFloat? = 3.0 / 4.0
+    var captureAspect: CGFloat? {
+        get { stateLock.lock(); defer { stateLock.unlock() }
+              return captureAspectStorage }
+        set { stateLock.lock(); captureAspectStorage = newValue
+              stateLock.unlock() }
+    }
     /// 前置横图模拟（iPhone 17 前置方形传感器式）：开启且前置时，
     /// 竖握取景/成片中心裁 4:3 横构图（内容保持正向，靠裁切不用旋转造假）；
     /// 关闭恢复 captureAspect 画幅。UI 只需调 setFrontLandscapeSim。
@@ -355,6 +370,16 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var videoFormat: VideoFormatOption = .hd30
     /// 当前视频格式是否真正以 HDR（HLG/Dolby Vision）录制，降级 SDR 时为 false
     @Published var videoHDRActive = false
+    /// 纯视频管线就绪标志（懒加载守卫）：点击视频先进入
+    /// 占位态，会话队列完成输出挂载/format/commit 且校验
+    /// 输入、movieOutput 连接齐全后才置 true，UI 此前不
+    /// 绑定原生预览层、录制键明示准备中。防冷启动直点
+    /// 视频时绑定未就绪/重配中的会话句柄闪退或黑屏。
+    @Published var videoPipelineReady = false
+    /// 管线切换代次（主线程独占）：快速连切模式/格式时
+    /// 旧异步完成回调凭代次丢弃，不把已切走的就绪态
+    /// 写回当前模式。
+    private var pipelineGeneration = 0
     /// 原片模式/锐化开关（ContentView 需把 adj.originalMode / adj.sharpeningEnabled
     /// 同步进来，见 setOriginalMode）：决定拍照 qualityPrioritization，
     /// 原片预览也应据此直通原帧（预览管线在 ContentView）。
@@ -465,6 +490,45 @@ final class CameraManager: NSObject, ObservableObject {
     private var liveFilterAdj = FilmAdjustments()
     private var liveFilterCube: CubeLUT?
     private let liveFilterLock = NSLock()
+    /// 跨线程共享状态锁（P0）：帧回调队列读、会话队列写的
+    /// 管线状态走不可变快照；apertureValue/captureAspect
+    /// 的 backing 与 liveRingAudio 亦由此锁保护。
+    private let stateLock = NSLock()
+    /// 帧回调所需管线状态的不可变快照：会话队列在状态
+    /// 变更处 publishFrameState() 整包替换，帧/音频回调
+    /// 一次加锁取整包，永不逐字段跨线程读 queue* 副本
+    /// （旧版帧队列直读会话队列写的 queueVideoHDRActive/
+    /// currentPosition/queueMirrorFront 等，数据竞态）。
+    private struct FrameState {
+        var hdrActive = false
+        var position: AVCaptureDevice.Position = .back
+        var mirrorFront = true
+        var previewMirrored = false
+        var photoMirrored = false
+        var frontLandscapeSim = false
+        var videoMode = false
+        var liveMode = false
+        var videoFormat: VideoFormatOption = .hd30
+    }
+    private var frameStateStorage = FrameState()
+    private var frameStateSnapshot: FrameState {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return frameStateStorage
+    }
+    /// 会话队列调用：把 queue* 副本整包发布为帧回调快照
+    private func publishFrameState() {
+        let snap = FrameState(
+            hdrActive: queueVideoHDRActive,
+            position: currentPosition,
+            mirrorFront: queueMirrorFront,
+            previewMirrored: previewMirroredByConnection,
+            photoMirrored: photoMirroredByConnection,
+            frontLandscapeSim: queueFrontLandscapeSim,
+            videoMode: queueVideoMode,
+            liveMode: queueLiveMode,
+            videoFormat: queueVideoFormat)
+        stateLock.lock(); frameStateStorage = snap; stateLock.unlock()
+    }
 
     private var isConfigured = false
     /// 镜头（超广角/主摄/前后置）切换进行中，防捏合手势反复触发重配
@@ -619,6 +683,7 @@ final class CameraManager: NSObject, ObservableObject {
             conn.automaticallyAdjustsVideoMirroring = false
             if conn.isVideoMirroringSupported { conn.isVideoMirrored = mirror }
         }
+        publishFrameState()
     }
 
     /// 原片/锐化同步入口（ContentView 在 adj 变化时调用）：
@@ -631,6 +696,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.queueOriginalMode = original
             self.queueSharpeningEnabled = sharpen
             self.queueFrontLandscapeSim = frontSim
+            self.publishFrameState()
         }
     }
 
@@ -641,7 +707,10 @@ final class CameraManager: NSObject, ObservableObject {
         guard enabled != frontLandscapeSim else { return }
         frontLandscapeSim = enabled
         BootLog.write("setFrontLandscapeSim \(enabled)")
-        sessionQueue.async { self.queueFrontLandscapeSim = enabled }
+        sessionQueue.async {
+            self.queueFrontLandscapeSim = enabled
+            self.publishFrameState()
+        }
     }
 
     /// 前置扩/收视野：扩大=1× 全幅；收窄=1.31× 中心裁切
@@ -708,22 +777,6 @@ final class CameraManager: NSObject, ObservableObject {
             BootLog.write("camera.start ignored, state=\(state)"); return
         }
         LocationTracker.shared.refresh()   // 定位开关开时请求/启动定位
-        // Live 默认开时也要麦克风输入（Apple: Live 含声音需音频输入）；
-        // 旧逻辑只在开关 off->on 时请求，默认开从未请求、ensureAudio
-        // 因未授权挂不上。授权后重配一次把音频输入挂进会话。
-        if livePhotoEnabled,
-           AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
-                BootLog.write("launch live microphone permission granted=\(granted)")
-                guard granted, let self else { return }
-                self.sessionQueue.async {
-                    guard self.isConfigured, self.queueLiveEnabled,
-                          !self.queueVideoMode else { return }
-                    self.reconcilePhotoFeatures(reason: "launchLiveMicGranted",
-                                                 notify: false, forceSearch: true)
-                }
-            }
-        }
         BootLog.write("camera.start, auth=\(AVCaptureDevice.authorizationStatus(for: .video).rawValue)")
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
@@ -768,6 +821,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.queueOriginalMode = original
             self.queueSharpeningEnabled = sharpen
             self.queueFrontLandscapeSim = frontSim
+            self.publishFrameState()
         }
     }
 
@@ -785,36 +839,14 @@ final class CameraManager: NSObject, ObservableObject {
         return queueLiveStabilization
     }
 
-    /// Live 开关统一入口：不只翻开关。开启时在最终配置下重新探针，
-    /// 不支持则自动搜支持强防抖且支持 Live 的 format（必要时
-    /// 降像素档/降质量优先，绝不降防抖，见 reconcilePhotoFeatures），
-    /// 并明确 toast 实际结果；关闭时恢复用户像素档。
-    /// Live 含声音需麦克风输入（Apple 文档）：首次开启且未决定时
-    /// 请求权限，拒绝则 Live 无声但仍可拍，日志明示。
+    /// 照片档 Live 已取消（Fu 定版，续批二十清死代码）：
+    /// 入口保留防旧调用，恒关不请求麦克风、不探针重配。
+    /// Live 只在独立 Live 相机档（环形缓冲合成）。
     func setLivePhotoEnabled(_ enabled: Bool) {
-        // 照片档 Live 已取消（Fu 定版）：恒关，忽略开启请求
-        let enabled = false
-        guard enabled != livePhotoEnabled else { return }
-        livePhotoEnabled = enabled
-        BootLog.write("setLivePhotoEnabled \(enabled)")
-        if enabled,
-           AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
-                BootLog.write("live microphone permission granted=\(granted)")
-                guard granted, let self else { return }
-                self.sessionQueue.async {
-                    guard self.isConfigured, self.queueLiveEnabled else { return }
-                    self.reconcilePhotoFeatures(reason: "liveMicGranted",
-                                                 notify: false, forceSearch: true)
-                }
-            }
+        if enabled {
+            BootLog.write("setLivePhotoEnabled ignored: photo live removed")
         }
-        sessionQueue.async {
-            self.queueLiveEnabled = enabled
-            guard self.isConfigured else { return }
-            self.reconcilePhotoFeatures(reason: "setLivePhotoEnabled",
-                                         notify: true, forceSearch: true)
-        }
+        livePhotoEnabled = false
     }
 
     // MARK: 配置
@@ -870,7 +902,7 @@ final class CameraManager: NSObject, ObservableObject {
         // 最终探针与降级搜索统一在 commit 后、startRunning 前的
         // reconcilePhotoFeatures 里做（Apple 建议 Live/高分辨率在
         // startRunning 前开启，避免运行中重配打断管线）。
-        Self.applyFormat(to: device, photoOutput: photoOutput, resolution: queueResolution, preferLive: queueLiveEnabled && !queueRawEnabled)
+        Self.applyFormat(to: device, photoOutput: photoOutput, resolution: queueResolution)
         actualPhotoTier = queueResolution
         refreshCapabilities(device: device)
         BootLog.write("configure: format applied maxPhoto=\(photoOutput.maxPhotoDimensions.width)x\(photoOutput.maxPhotoDimensions.height)")
@@ -922,9 +954,20 @@ final class CameraManager: NSObject, ObservableObject {
         BootLog.write("configure: commit done, startRunning")
         session.startRunning()
         BootLog.write("configure: running=\(session.isRunning)")
+        let videoReady = self.queueVideoMode && !self.queueLiveMode
+            && self.session.isRunning && self.device != nil
+            && !self.session.inputs.isEmpty
+            && self.session.outputs.contains(self.movieOutput)
+            && (self.movieOutput.connection(with: .video)?.isEnabled ?? false)
+        BootLog.write("configure videoReady=\(videoReady) video=\(self.queueVideoMode) live=\(self.queueLiveMode) inputs=\(self.session.inputs.count) outputs=\(self.session.outputs.map { String(describing: type(of: $0)) })")
         DispatchQueue.main.async {
             self.isRunning = self.session.isRunning
             self.state = self.session.isRunning ? .running : .failed("相机启动失败")
+            // 冷启动直点视频：configure 时一并完成视频管线，
+            // 就绪态在此发布（仍在纯视频模式才生效）
+            if self.isVideoMode, !self.isLiveMode {
+                self.videoPipelineReady = videoReady
+            }
         }
     }
 
@@ -1055,35 +1098,17 @@ final class CameraManager: NSObject, ObservableObject {
         return true
     }
 
-    /// 按像素档位选 format 并激活（不做 Live 降档搜索，
-    /// 那是 reconcilePhotoFeatures 的职责；这里只保证探针在
-    /// maxPhotoDimensions 之后）。返回实际生效尺寸，nil 表示
-    /// 该设备达不到（调用方负责回退）。
+    /// 按像素档位选 format 并激活（续批二十：照片档 Live
+    /// 死探针已删，不再逐个候选试 Live 支持）。返回实际
+    /// 生效尺寸，nil 表示该设备达不到（调用方负责回退）。
     @discardableResult
     private static func applyFormat(to device: AVCaptureDevice,
                                     photoOutput: AVCapturePhotoOutput,
-                                    resolution: PhotoResolution,
-                                    preferLive: Bool = true)
+                                    resolution: PhotoResolution)
         -> CMVideoDimensions? {
         let scored = formatCandidates(device: device,
                                       resolution: resolution)
-        guard let fallback = scored.first else { return nil }
-        var best = fallback
-        if preferLive {
-            var tried = 0
-            for candidate in scored {
-                guard tried < 12 else { break }
-                tried += 1
-                guard applyCandidate(candidate, to: device,
-                                     photoOutput: photoOutput)
-                else { continue }
-                BootLog.write("applyFormat probe dim=\(candidate.dim.width)x\(candidate.dim.height) liveSupported=\(photoOutput.isLivePhotoCaptureSupported)")
-                if photoOutput.isLivePhotoCaptureSupported {
-                    best = candidate; break
-                }
-            }
-            BootLog.write("applyFormat probe tried=\(tried) liveSupported=\(photoOutput.isLivePhotoCaptureSupported)")
-        }
+        guard let best = scored.first else { return nil }
         guard applyCandidate(best, to: device,
                              photoOutput: photoOutput) else {
             return nil
@@ -1092,84 +1117,28 @@ final class CameraManager: NSObject, ObservableObject {
         return best.dim
     }
 
-    // MARK: Live 最终配置重配
+    // MARK: 照片最终配置（深度交付）
 
-    /// Live 含声音需音频输入（Apple 文档）；已授权才挂，未授权
-    /// 不在此弹窗（setLivePhotoEnabled 负责请求），Live 无声拍摄。
-    private func ensureAudioInputForLive() {
-        guard audioInput == nil else { return }
-        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
-              let mic = AVCaptureDevice.default(for: .audio),
-              let input = try? AVCaptureDeviceInput(device: mic),
-              session.canAddInput(input) else {
-            BootLog.write("live audio input unavailable (auth=\(AVCaptureDevice.authorizationStatus(for: .audio).rawValue)), live will be silent")
-            return
-        }
-        session.addInput(input)
-        audioInput = input
-        BootLog.write("live audio input added")
-    }
-
-    /// 最终配置探针结果：Live 是否真开启 + photoLive 连接
-    /// commit 后实际生效的防抖模式
-    private struct ProbeResult {
-        var liveOK: Bool
-        var activeStabilizationMode: AVCaptureVideoStabilizationMode
-        var ok: Bool { liveOK }
-    }
-
-    /// photoLive 连接当前 active 防抖（无连接/不支持恒 off）
+    /// photoLive 连接当前 active 防抖（无连接/不支持恒 off，
+    /// 仅日志/信息展示；照片档防抖定版关闭）。
     private var photoLiveActiveStabilizationMode: AVCaptureVideoStabilizationMode {
         guard let conn = photoOutput.connection(with: .video),
               conn.isVideoStabilizationSupported else { return .off }
         return conn.activeVideoStabilizationMode
     }
 
-    /// 最终配置探针：连接方向/镜像、防抖、Live 开关全部
-    /// 定版后再读 supported 并复核开启结果。
-    /// 防抖顺序硬约束：preferredVideoStabilizationMode 必须在
-    /// 启用 Live 之前设定（Live 已开时改 preferred 系统可能
-    /// 不采纳，active 恒 off）。resetLive=true（搜索换 format
-    /// 时）或 preferred 档位将变化时，先关 Live 再设 preferred，
-    /// commit 后复核 preferred 未被事务重置（重置了就在开
-    /// Live 前重设），最后才开 Live 并读 active 验证。
-    /// 快速路径 preferred 不变时不关 Live，不打断 Live 预录
-    /// 缓冲、不给快门加延迟。会话队列、已 beginConfiguration
-    /// 时调用；返回时已重新 begin，reconcile 末尾统一 commit。
-    private func probeFinalConfiguration(
-        wantLive: Bool, context: String,
-        resetLive: Bool = false,
-        stabilizationLevel: LiveStabilizationLevel? = nil)
-        -> ProbeResult {
-        let photoConn = photoOutput.connection(with: .video)
-        let probeLevel = stabilizationLevel
-            ?? (wantLive ? effectiveStabilization
-                         : LiveStabilizationLevel.off)
-        let desiredMode = probeLevel.mode
-        let preferredWillChange = photoConn.map {
-            $0.isVideoStabilizationSupported
-                && $0.preferredVideoStabilizationMode != desiredMode
-        } ?? false
-        if wantLive, resetLive || preferredWillChange {
-            photoOutput.isLivePhotoCaptureEnabled = false
-        }
-        // 光圈开（ƒ<16）才交付深度/抠图，关时恒关不占资源；
-        // 支持性逐项查，不支持的静默跳过（成片不虚化）
+    /// 光圈深度/抠图交付配置（会话队列、begin/commit 内调用）：
+    /// ƒ<16 才开，关时恒关不占资源；支持性逐项查，不支持
+    /// 静默降级。语义 matte 只启用 available 的
+    /// hair/skin/teeth/glasses（sky 无关不启用），回调并入
+    /// portrait 保护补边缘；无 portrait 时不单独成掩膜。
+    /// 续批二十从旧 Live 探针抽出保留——删探针不能删深度。
+    private func configureDepthDelivery() {
         let wantDepth = apertureValue < 15.9
         photoOutput.isDepthDataDeliveryEnabled =
             wantDepth && photoOutput.isDepthDataDeliverySupported
         photoOutput.isPortraitEffectsMatteDeliveryEnabled =
             wantDepth && photoOutput.isPortraitEffectsMatteDeliverySupported
-        // AVSemanticSegmentationMatte.MatteType 无 .person
-        // （只有 hair/skin/teeth/glasses/sky）；人物主体抠图
-        // 是 portraitEffectsMatte（上行已开）。语义 matte
-        // 是局部区域，不能单独当主体掩膜（会误虚身体），
-        // 但 hair/skin/teeth/glasses 并入 portrait matte
-        // 可补发丝/皮肤/眼镜边缘保护（回调取最大值合并，
-        // 无 portrait 时只在有深度路径作保护、不单独成掩膜）。
-        // 只启用设备实际 available 的有用类型，sky 与主体
-        // 保护无关不启用；光圈关恒空不占资源。不支持的
-        // 类型自动降级跳过，不影响拍照。
         let usefulSemantic: [AVSemanticSegmentationMatte.MatteType] =
             [.hair, .skin, .teeth, .glasses]
         photoOutput.enabledSemanticSegmentationMatteTypes = wantDepth
@@ -1178,268 +1147,82 @@ final class CameraManager: NSObject, ObservableObject {
                     .contains($0)
             }
             : []
-        applyConnectionSettings()
-        applyStabilization(probeLevel, notify: false, quiet: true)
-        // 关键：supported 反映已提交的管线。旧版在 begin/commit
-        // 事务未提交时逐个探针，format/maxPhotoDimensions 还没
-        // 真正生效，读到的恒是旧/未定配置。先 commit 再探针，
-        // 探完重新 begin，reconcile 末尾统一 commit 配平。
-        session.commitConfiguration()
-        // commit 可能把连接 preferred 重置回系统默认：趁 Live
-        // 还没开重申一次（applyStabilization 只在档位不同时
-        // 才赋值，不打断已生效的管线）
-        applyStabilization(probeLevel, notify: false, quiet: true)
-        photoOutput.isLivePhotoCaptureEnabled =
-            wantLive && photoOutput.isLivePhotoCaptureSupported
-        let liveOK = !wantLive
-            || (photoOutput.isLivePhotoCaptureSupported
-                && photoOutput.isLivePhotoCaptureEnabled)
-        let activeMode = photoLiveActiveStabilizationMode
-        BootLog.write("probe \(context) maxPhoto=\(photoOutput.maxPhotoDimensions.width)x\(photoOutput.maxPhotoDimensions.height) liveSupported=\(photoOutput.isLivePhotoCaptureSupported) liveEnabled=\(photoOutput.isLivePhotoCaptureEnabled) quality=\(photoOutput.maxPhotoQualityPrioritization.rawValue) stabPreferred=\(photoConn?.preferredVideoStabilizationMode.rawValue ?? -1) stabActive=\(activeMode.rawValue) previewStabActive=\(videoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) movieInSession=\(session.outputs.contains(movieOutput)) proRAWEnabled=\(photoOutput.isAppleProRAWEnabled)")
-        session.beginConfiguration()
-        return ProbeResult(liveOK: liveOK,
-                           activeStabilizationMode: activeMode)
     }
 
-    /// Live 统一重配（会话队列调用，自带 begin/commit，
-    /// 调用方不要再包事务）：当前最终配置已满足走快速路径；
-    /// 不满足则有界搜索（像素档从偏好往下、质量优先
-    /// quality/balanced/speed、每档每阶段最多探针 6 个唯一
-    /// 候选、单次最多 54 次）找真支持 Live 的 format；
-    /// 搜索全失败恢复搜索前的可用配置，再无解停在偏好档
-    /// 静态拍摄并 toast 明示。绝不假装支持：结果发布到
-    /// livePhotoSupported，返回值即 Live 是否真开启。
-    /// 模拟光圈景深已砍：不再切虚拟 device、不再为深度
-    /// 降像素/暂停 Live。
+    /// 照片配置定版（会话队列调用，自带 begin/commit）：
+    /// 照片档 Live 已取消（Fu 定版），续批二十删最高 54 次
+    /// Live 探针搜索/麦克风挂载/防抖重申死代码。这里只做
+    /// 仍需要的定版：像素档 format（档位变化或 forceSearch
+    /// 时应用，达不到逐档回退并以 actualPhotoTier 明示）、
+    /// ProRAW 同步、质量优先、Live 恒关、深度交付、连接
+    /// 方向、照片防抖恒关。返回值恒 false（照片不拍 Live，
+    /// 调用方 expectingLive 随之恒 false）。
     @discardableResult
     private func reconcilePhotoFeatures(reason: String, notify: Bool,
                                         forceSearch: Bool) -> Bool {
         guard isConfigured, !queueVideoMode, !isReconciling,
-              let currentDevice = device else {
-            return photoOutput.isLivePhotoCaptureSupported
-                && photoOutput.isLivePhotoCaptureEnabled
+              let currentDevice = device,
+              session.outputs.contains(photoOutput) else {
+            BootLog.write("reconcile skip reason=\(reason) configured=\(isConfigured) video=\(queueVideoMode) photoInSession=\(session.outputs.contains(photoOutput))")
+            return false
         }
         isReconciling = true
         defer { isReconciling = false }
-        let wantLive = queueLiveEnabled && !queueRawEnabled
-        BootLog.write("reconcile begin reason=\(reason) wantLive=\(wantLive) resolution=\(queueResolution.label) actualTier=\(actualPhotoTier.label) raw=\(queueRawEnabled) ultraWide=\(currentUltraWide) device=\(currentDevice.deviceType.rawValue)")
-
+        BootLog.write("reconcile begin reason=\(reason) resolution=\(queueResolution.label) actualTier=\(actualPhotoTier.label) raw=\(queueRawEnabled) device=\(currentDevice.deviceType.rawValue)")
         session.beginConfiguration()
         if session.sessionPreset != .photo {
             session.sessionPreset = .photo
         }
-        // Apple 文档硬约束：会话含 AVCaptureMovieFileOutput 时
-        // isLivePhotoCaptureSupported 恒 false。拍照模式下摘掉它
-        // （旧逻辑进过视频模式/配置时序都可能残留）；
-        // videoDataOutput 与 Live 可共存，不动。
-        if wantLive, session.outputs.contains(movieOutput),
-           !movieOutput.isRecording {
-            session.removeOutput(movieOutput)
-            BootLog.write("reconcile removed movieOutput for live")
-        }
-        if wantLive {
-            ensureAudioInputForLive()
-        } else if let audioInput, !queueVideoMode {
-            // Live 关且非视频模式：摘麦克风，不亮橙点
+        // 照片档不用麦克风：摘掉视频/Live 残留音频输入不亮橙点
+        if let audioInput {
             session.removeInput(audioInput)
             self.audioInput = nil
         }
-        // ProRAW 与 Live 互斥（Apple 支持文档）：RAW 关时确保
-        // ProRAW 输出开关关，免得残留开启翻转 supported；
-        // RAW 开时 Live 已让位。
         if photoOutput.isAppleProRAWSupported {
             photoOutput.isAppleProRAWEnabled = queueRawEnabled
         }
-
-        // 快速路径：当前最终配置已满足且档位已是偏好档（或非
-        // 强制搜索时已降档满足），只探针不重搜——拍照前兜底
-        // 走这里，不给快门加延迟。
-        let current = probeFinalConfiguration(
-            wantLive: wantLive, context: "\(reason)/current")
-        if current.ok,
-           !forceSearch || actualPhotoTier == queueResolution {
-            session.commitConfiguration()
-            reassertStabilizationAfterCommit(
-                level: wantLive ? effectiveStabilization : .off,
-                wantLive: wantLive)
-            publishLiveStabilizationUnavailable(false)
-            publishPhotoFeatureState()
-            applyExposureBiasToDevice()
-            BootLog.write("reconcile fast-path satisfied tier=\(actualPhotoTier.label) stabActive=\(photoLiveActiveStabilizationMode.rawValue)")
-            return wantLive
-        }
-
-        // 当前配置快照：搜索全部失败时恢复它，不把原本能拍的
-        // Live 搜没（当前 format 可能不在候选表/预算内）
-        let fallbackFormat = device?.activeFormat
-        let fallbackDim = photoOutput.maxPhotoDimensions
-        let fallbackQuality = photoOutput.maxPhotoQualityPrioritization
-        let fallbackTier = actualPhotoTier
-        let fallbackWasOK = current.ok
-
-        func search(wantLive: Bool) -> PhotoResolution? {
-            guard let searchDevice = device else { return nil }
-            let tiers = PhotoResolution.allCases
-                .filter { $0.rawValue <= queueResolution.rawValue }
-                .sorted { $0.rawValue > $1.rawValue }
-            let qualities: [AVCapturePhotoOutput.QualityPrioritization] =
-                [.quality, .balanced, .speed]
-            var probeCount = 0
-            var eligibleCount = 0
-            var triedKeys = Set<String>()
-            for tier in tiers {
-                let candidates = Self.formatCandidates(
-                    device: searchDevice, resolution: tier)
-                eligibleCount += candidates.count
-                guard !candidates.isEmpty else {
-                    BootLog.write("reconcile search tier=\(tier.label) no candidates")
-                    continue
-                }
-                for (stage, quality) in qualities.enumerated() {
-                    photoOutput.maxPhotoQualityPrioritization = quality
-                    var triedThisStage = 0
-                    for candidate in candidates {
-                        // 有界：每档每阶段最多 6 个唯一候选、
-                        // 单次搜索最多 54 次探针（每探针都要
-                        // commit 重配管线，无上限会拖死启动）
-                        guard triedThisStage < 6, probeCount < 54 else {
-                            break
-                        }
-                        let key = "\(ObjectIdentifier(candidate.format))|\(candidate.dim.width)x\(candidate.dim.height)|\(stage)"
-                        guard !triedKeys.contains(key) else { continue }
-                        triedKeys.insert(key)
-                        triedThisStage += 1
-                        probeCount += 1
-                        guard Self.applyCandidate(
-                            candidate, to: searchDevice,
-                            photoOutput: photoOutput) else { continue }
-                        let probe = probeFinalConfiguration(
-                            wantLive: wantLive,
-                            context: "\(reason)/tier\(tier.label)/stage\(stage)",
-                            resetLive: wantLive,
-                            stabilizationLevel: .off)
-                        guard probe.ok else { continue }
-                        BootLog.write("reconcile search success tier=\(tier.label) stage=\(stage) dim=\(candidate.dim.width)x\(candidate.dim.height) probes=\(probeCount)")
-                        return tier
+        // 像素档应用：切档（setResolution 靠这里换 format，
+        // 旧快速路径漏应用是续批十九隐患）或强制刷新时才
+        // 动 format，拍照前兜底同档不重配不加延迟。
+        if forceSearch || actualPhotoTier != queueResolution {
+            if Self.applyFormat(to: currentDevice,
+                                photoOutput: photoOutput,
+                                resolution: queueResolution) != nil {
+                actualPhotoTier = queueResolution
+            } else {
+                // 达不到偏好档（超广角/前置）：逐档回退可达
+                // 最高档，偏好不改，切回主摄自动恢复
+                for fallback in [PhotoResolution.mp24, .mp12]
+                where fallback.rawValue < queueResolution.rawValue {
+                    if Self.applyFormat(to: currentDevice,
+                                        photoOutput: photoOutput,
+                                        resolution: fallback) != nil {
+                        actualPhotoTier = fallback
+                        break
                     }
                 }
             }
-            BootLog.write("reconcile search exhausted wantLive=\(wantLive) probes=\(probeCount) eligible=\(eligibleCount)")
-            return nil
         }
-
-        var resultLive = false
-        var message: String?
-        if let tier = search(wantLive: wantLive) {
-            actualPhotoTier = tier
-            resultLive = wantLive
-            if tier != queueResolution {
-                message = "Live 已开启，像素自动降至 \(tier.label)（偏好 \(queueResolution.label)，关 Live 恢复）"
-            } else if notify, wantLive {
-                message = "Live 已开启"
-            }
-        }
-        if !resultLive && fallbackWasOK && wantLive,
-           let fallbackFormat, let device {
-            photoOutput.maxPhotoQualityPrioritization = fallbackQuality
-            if Self.applyCandidate(
-                FormatCandidate(format: fallbackFormat, dim: fallbackDim,
-                                score: 0),
-                to: device, photoOutput: photoOutput) {
-                let probe = probeFinalConfiguration(
-                    wantLive: wantLive,
-                    context: "\(reason)/restoreCurrent",
-                    resetLive: wantLive)
-                if probe.ok {
-                    actualPhotoTier = fallbackTier
-                    resultLive = true
-                    message = "Live 已开启"
-                    BootLog.write("reconcile restored current config tier=\(fallbackTier.label)")
-                }
-            }
-        }
-        if !resultLive && !wantLive {
-            // 无 Live 需求但搜索无候选（极端）：恢复偏好档
-            if let searchDevice = device {
-                Self.applyFormat(to: searchDevice,
-                                 photoOutput: photoOutput,
-                                 resolution: queueResolution,
-                                 preferLive: false)
-            }
-            actualPhotoTier = queueResolution
-            photoOutput.maxPhotoQualityPrioritization = .quality
-            photoOutput.isLivePhotoCaptureEnabled = false
-            applyConnectionSettings()
-            applyStabilization(.off, notify: false, quiet: true)
-        }
-        if !resultLive && wantLive {
-            // 全无解：停在偏好档最佳 format 静态拍摄，诚实提示
-            if let searchDevice = device {
-                Self.applyFormat(to: searchDevice,
-                                 photoOutput: photoOutput,
-                                 resolution: queueResolution,
-                                 preferLive: false)
-            }
-            actualPhotoTier = queueResolution
-            photoOutput.maxPhotoQualityPrioritization = .quality
-            photoOutput.isLivePhotoCaptureEnabled = false
-            applyConnectionSettings()
-            applyStabilization(.off, notify: false, quiet: true)
-            message = "当前配置不支持 Live（已尝试降至 12MP），将拍静态图"
-        }
+        photoOutput.maxPhotoQualityPrioritization = .quality
+        photoOutput.isLivePhotoCaptureEnabled = false
+        configureDepthDelivery()
+        applyConnectionSettings()
+        applyStabilization(.off, notify: false, quiet: true)
         session.commitConfiguration()
-        // commit 后重申防抖（preferred 被重置时先关 Live 再设
-        // 再开，顺序不破）；Live 未真开启时照片连接防抖关
-        reassertStabilizationAfterCommit(
-            level: resultLive
-                && photoLiveActiveStabilizationMode != .off
-                ? effectiveStabilization : .off,
-            wantLive: resultLive)
-        publishLiveStabilizationUnavailable(false)
-        if let device {
-            refreshCapabilities(device: device)
+        DispatchQueue.main.async {
+            self.liveStabilizationUnavailable = false
         }
-        updateMaxPhotoText()
         publishPhotoFeatureState()
         applyExposureBiasToDevice()
-        BootLog.write("reconcile end reason=\(reason) live=\(resultLive) tier=\(actualPhotoTier.label) liveSupported=\(photoOutput.isLivePhotoCaptureSupported) stabPreferred=\(photoOutput.connection(with: .video)?.preferredVideoStabilizationMode.rawValue ?? -1) stabActive=\(photoLiveActiveStabilizationMode.rawValue) previewStabActive=\(videoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) movieStabActive=\(movieOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1)")
-        if notify, let message {
-            DispatchQueue.main.async { self.onVideoMessage?(message) }
-        }
-        return resultLive
-    }
-
-    /// 发布照片 Live 强防抖不可用标志（主线程；UI 据此隐藏
-    /// 照片防抖控制；纯视频无防抖，不看此标志）
-    private func publishLiveStabilizationUnavailable(_ unavailable: Bool) {
-        DispatchQueue.main.async {
-            self.liveStabilizationUnavailable = unavailable
-        }
-    }
-
-    /// commit 后重申防抖且不破顺序：preferred 已是目标档时
-    /// 只发布 actual 不赋值（不打断 Live 预录）；preferred 被
-    /// commit 重置时先关 Live、设 preferred、再开 Live 并
-    /// 记录 active。会话队列、commit 后调用。
-    private func reassertStabilizationAfterCommit(
-        level: LiveStabilizationLevel, wantLive: Bool) {
-        let conn = photoOutput.connection(with: .video)
-        let target = level.mode
-        if wantLive, let conn, conn.isVideoStabilizationSupported,
-           conn.preferredVideoStabilizationMode != target {
-            photoOutput.isLivePhotoCaptureEnabled = false
-            applyStabilization(level, notify: false)
-            if photoOutput.isLivePhotoCaptureSupported {
-                photoOutput.isLivePhotoCaptureEnabled = true
-            }
-            BootLog.write("stabilization reassert after commit preferred=\(conn.preferredVideoStabilizationMode.rawValue) active=\(conn.activeVideoStabilizationMode.rawValue) liveEnabled=\(photoOutput.isLivePhotoCaptureEnabled)")
-        } else {
-            applyStabilization(level, notify: false)
-        }
+        BootLog.write("reconcile end reason=\(reason) tier=\(actualPhotoTier.label) depth=\(photoOutput.isDepthDataDeliveryEnabled) matte=\(photoOutput.isPortraitEffectsMatteDeliveryEnabled) semantic=\(photoOutput.enabledSemanticSegmentationMatteTypes.count)")
+        return false
     }
 
     private func publishPhotoFeatureState() {
-        let live = photoOutput.isLivePhotoCaptureSupported
+        // 纯视频 photoOutput 已卸下：不读卸下输出状态，
+        // Live 支持恒发布 false（回照片 reconcile 重探）
+        let live = session.outputs.contains(photoOutput)
+            && photoOutput.isLivePhotoCaptureSupported
         DispatchQueue.main.async {
             self.livePhotoSupported = live
         }
@@ -1451,9 +1234,14 @@ final class CameraManager: NSObject, ObservableObject {
             .flatMap { $0.supportedMaxPhotoDimensions }
             .map { Double($0.width) * Double($0.height) }
             .max() ?? 0
-        let rawOK = photoOutput.isAppleProRAWSupported
-            || !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
-        BootLog.write("capabilities maxMP=\(maxPixels / 1_000_000) rawSupported=\(rawOK) proRAW=\(photoOutput.isAppleProRAWSupported)")
+        // photoOutput 卸下时（纯视频）不读其能力状态，
+        // RAW 支持保留上次发布值不误报关闭
+        let photoAttached = session.outputs.contains(photoOutput)
+        let rawOK = photoAttached
+            ? photoOutput.isAppleProRAWSupported
+                || !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
+            : rawSupported
+        BootLog.write("capabilities maxMP=\(maxPixels / 1_000_000) rawSupported=\(rawOK) proRAW=\(photoAttached && photoOutput.isAppleProRAWSupported) photoAttached=\(photoAttached)")
         let format = device.activeFormat
         let isoLo = format.minISO, isoHi = format.maxISO
         let shLo = format.minExposureDuration.seconds
@@ -1672,6 +1460,12 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     private func updateMaxPhotoText() {
+        // 纯视频 photoOutput 已卸下：不读卸下输出的
+        // maxPhotoDimensions，保留上次文本（回照片刷新）
+        guard session.outputs.contains(photoOutput) else {
+            BootLog.write("updateMaxPhotoText skip: photoOutput detached")
+            return
+        }
         let d = photoOutput.maxPhotoDimensions
         let mp = Double(d.width) * Double(d.height) / 1_000_000
         DispatchQueue.main.async {
@@ -1706,9 +1500,15 @@ final class CameraManager: NSObject, ObservableObject {
         session.addInput(newInput)
         device = newDevice
         currentPosition = newPosition
-        if Self.applyFormat(to: newDevice, photoOutput: photoOutput,
-                            resolution: queueResolution,
-                            preferLive: queueLiveEnabled && !queueRawEnabled) == nil {
+        // 纯视频 photoOutput 已卸下：不跑拍照 format 探针
+        // （会写卸下输出的 maxPhotoDimensions 并读 Live
+        // 支持，且随后 applyVideoFormat 立刻覆盖 format，
+        // 纯属隐患+浪费）；视频 format 在下方统一恢复，
+        // 回照片时 reconcile 重新探针定版。
+        if !session.outputs.contains(photoOutput) {
+            BootLog.write("replaceInput skip photo format probe: photoOutput detached videoMode=\(queueVideoMode)")
+        } else if Self.applyFormat(to: newDevice, photoOutput: photoOutput,
+                            resolution: queueResolution) == nil {
             for fallback in [PhotoResolution.mp24, .mp12]
             where Self.applyFormat(to: newDevice, photoOutput: photoOutput,
                                    resolution: fallback) != nil {
@@ -1760,6 +1560,7 @@ final class CameraManager: NSObject, ObservableObject {
         mirrorFront = enabled
         sessionQueue.async {
             self.queueMirrorFront = enabled
+            self.publishFrameState()
             guard self.isConfigured else { return }
             self.session.beginConfiguration()
             self.applyConnectionSettings()
@@ -2347,23 +2148,31 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
                        didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         if output === audioOutput {
-            guard queueLiveMode else { return }
+            guard frameStateSnapshot.liveMode else { return }
             let t = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+            // liveRingAudio 锁保护（P0）：音频回调 append/
+            // removeAll 与 captureLivePhoto 的 filter 快照、
+            // clearLiveRing 的 removeAll 并发时数组不竞态
+            stateLock.lock()
             liveRingAudio.append((t, sampleBuffer))
             liveRingAudio.removeAll { t - $0.time > 3.5 }
+            stateLock.unlock()
             return
         }
+        // 管线状态整包快照（P0）：帧队列只读快照，不逐
+        // 字段跨线程读会话队列写的 queue* 副本
+        let snap = frameStateSnapshot
         // 视频模式原生管线：预览走 AVCaptureVideoPreviewLayer
         // 直连会话，帧回调不做任何处理（不建 CIImage），
         // 帧率由 device 帧时长决定与录制档位天然一致。
-        if queueVideoMode, !queueLiveMode { return }
+        if snap.videoMode, !snap.liveMode { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         // 输入色彩空间按管线状态判定，不逐帧拷贝附件字典
         // （120fps 下 CVBufferCopyAttachments 是纯浪费）：
         // applyVideoFormat 定版 HLG 时 queueVideoHDRActive
         // 同步置位，帧必为 HLG 10-bit；其余路径恒 sRGB。
         // 首帧仍读一次附件记日志核对状态与帧一致。
-        let isHLG = queueVideoHDRActive
+        let isHLG = snap.hdrActive
         let frameColorSpace = isHLG
             ? Self.hlgColorSpace : FilmProcessor.sRGBSpace
         var image = CIImage(cvPixelBuffer: pixelBuffer, options: [
@@ -2375,13 +2184,13 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
             BootLog.write("first frame pixelFormat=\(CVPixelBufferGetPixelFormatType(pixelBuffer)) hlg=\(isHLG) attachments=\(String(describing: attachments))")
         }
         // 前置镜像已在连接层做时帧已镜像，不再手动翻（防双重镜像）；不支持时才手动
-        if currentPosition == .front && queueMirrorFront && !previewMirroredByConnection {
+        if snap.position == .front && snap.mirrorFront && !snap.previewMirrored {
             image = image.transformed(by: CGAffineTransform(scaleX: -1, y: 1)
                 .translatedBy(x: -image.extent.width, y: 0))
         }
         // 前置横图模拟取景：中心裁 4:3 横构图，竖握所见即横图成片构图。
         // 仅拍照模式（视频 movie 不裁，避免取景与录制不一致）。
-        if queueFrontLandscapeSim && currentPosition == .front && !queueVideoMode {
+        if snap.frontLandscapeSim && snap.position == .front && !snap.videoMode {
             image = Self.centerCropped(image, aspect: 4.0 / 3.0)
         }
         frameLock.lock()
@@ -2402,15 +2211,15 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
         // 即按新参数处理，立即生效。
         let frameTime = CMSampleBufferGetPresentationTimeStamp(
             sampleBuffer).seconds
-        let previewFPS = queueVideoMode && !queueLiveMode
-            ? queueVideoFormat.fps : 60
+        let previewFPS = snap.videoMode && !snap.liveMode
+            ? snap.videoFormat.fps : 60
         let minInterval = 0.9 / max(previewFPS, 1)
         if frameTime - lastPreviewCallbackTime >= minInterval
             || frameTime < lastPreviewCallbackTime {
             lastPreviewCallbackTime = frameTime
             onFrame?(image)
         }
-        if queueLiveMode {
+        if snap.liveMode {
             appendLiveRingFrame(image, time: frameTime)
         }
     }
@@ -2495,9 +2304,10 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             oriented = oriented.oriented(forExifOrientation: fresh == 90 ? 6 : 8)
             BootLog.write("orientation fallback rotate freshAngle=\(fresh) exif=\(String(describing: exifOrientation))")
         }
-        BootLog.write("photo oriented exif=\(String(describing: exifOrientation)) size=\(Int(oriented.extent.width))x\(Int(oriented.extent.height)) freshAngle=\(String(describing: pendingFreshCaptureAngle)) front=\(currentPosition == .front) mirroredByConnection=\(photoMirroredByConnection)")
-        let manualMirror = currentPosition == .front && queueMirrorFront
-            && !photoMirroredByConnection
+        let snap = frameStateSnapshot
+        BootLog.write("photo oriented exif=\(String(describing: exifOrientation)) size=\(Int(oriented.extent.width))x\(Int(oriented.extent.height)) freshAngle=\(String(describing: pendingFreshCaptureAngle)) front=\(snap.position == .front) mirroredByConnection=\(snap.photoMirrored)")
+        let manualMirror = snap.position == .front && snap.mirrorFront
+            && !snap.photoMirrored
         // 原文件可否直通：手动镜像/方向兜底改过像素时不可
         pendingOriginalDisplayReady = !manualMirror
             && !((exifOrientation == nil || exifOrientation == 1)
@@ -2683,6 +2493,10 @@ extension CameraManager {
         guard !isRecording, !isLiveSynthesizing else { return }
         guard video != isVideoMode || live != isLiveMode else { return }
         let wasVideoPipeline = isVideoMode
+        pipelineGeneration += 1
+        let generation = pipelineGeneration
+        // 先占位后准备：就绪校验通过前 UI 不绑定预览层
+        videoPipelineReady = false
         isVideoMode = video
         isLiveMode = live
         if !video && torchOn { setTorch(false) }
@@ -2693,10 +2507,25 @@ extension CameraManager {
             self.queueVideoMode = video
             self.queueLiveMode = live
             self.queueVideoFormat = format
+            self.publishFrameState()
             if !live { self.clearLiveRing() }
-            guard self.isConfigured else { return }
+            guard self.isConfigured else {
+                // 冷启动直点视频：相机尚未 configure，先占位
+                // 并触发异步准备，configure 完成时按
+                // queueVideoMode 一并挂 movie 输出并发布就绪
+                BootLog.write("setPipelineMode deferred notConfigured video=\(video) live=\(live) gen=\(generation)")
+                if video {
+                    DispatchQueue.main.async { self.start() }
+                }
+                return
+            }
+            BootLog.write("setPipelineMode apply video=\(video) live=\(live) format=\(format.label) outputs=\(self.session.outputs.map { String(describing: type(of: $0)) }) preset=\(self.session.sessionPreset.rawValue)")
             self.session.beginConfiguration()
-            self.session.sessionPreset = video ? .inputPriority : .photo
+            let targetPreset: AVCaptureSession.Preset =
+                video ? .inputPriority : .photo
+            if self.session.sessionPreset != targetPreset {
+                self.session.sessionPreset = targetPreset
+            }
             // 纯视频原生管线（AVCam）：只留 movie+预览层，
             // 拍照/帧输出整组卸下——48MP photoOutput 与
             // 4K60 movie 同会话超管线带宽是闪退来源。
@@ -2719,11 +2548,21 @@ extension CameraManager {
             }
             // Live 全尺寸帧（静图 4K）；照片/视频预览小帧省管线。
             // 顺序硬约束：先关 automatically 再改 delivers。
-            self.videoOutput.automaticallyConfiguresOutputBufferDimensions = false
-            self.videoOutput.deliversPreviewSizedOutputBuffers = !live
+            // 纯视频已卸下 videoOutput：卸下的输出不再触碰其
+            // 配置（与 applyVideoFormat 写 videoSettings 同类
+            // 隐患，真机打开视频即闪退嫌疑），回照片/Live
+            // 重新挂上时本行自然补设。
+            if self.session.outputs.contains(self.videoOutput) {
+                self.videoOutput.automaticallyConfiguresOutputBufferDimensions = false
+                self.videoOutput.deliversPreviewSizedOutputBuffers = !live
+            }
             if video {
-                if !live, self.session.canAddOutput(self.movieOutput) {
-                    self.session.addOutput(self.movieOutput)
+                if !live, !self.session.outputs.contains(self.movieOutput) {
+                    if self.session.canAddOutput(self.movieOutput) {
+                        self.session.addOutput(self.movieOutput)
+                    } else {
+                        BootLog.write("setPipelineMode movieOutput canAdd=false outputs=\(self.session.outputs.map { String(describing: type(of: $0)) })")
+                    }
                 }
                 if live, self.session.outputs.contains(self.movieOutput) {
                     self.session.removeOutput(self.movieOutput)
@@ -2746,9 +2585,7 @@ extension CameraManager {
                 DispatchQueue.main.async { self.videoHDRActive = false }
                 // 退视频回拍照：预览帧回 32BGRA（HLG 10-bit
                 // 只在视频 HDR 期间用，拍照管线按 sRGB BGRA）
-                self.videoOutput.videoSettings = [
-                    kCVPixelBufferPixelFormatTypeKey as String:
-                        kCVPixelFormatType_32BGRA]
+                self.setPreviewPixelFormat(kCVPixelFormatType_32BGRA)
                 if self.session.outputs.contains(self.movieOutput) {
                     self.session.removeOutput(self.movieOutput)
                 }
@@ -2758,21 +2595,44 @@ extension CameraManager {
                 }
                 if let device = self.device {
                     Self.applyFormat(to: device, photoOutput: self.photoOutput,
-                                     resolution: self.queueResolution,
-                                     preferLive: self.queueLiveEnabled && !self.queueRawEnabled)
+                                     resolution: self.queueResolution)
                     self.refreshCapabilities(device: device)
                 }
                 self.applyConnectionSettings()
             }
-            self.photoOutput.isLivePhotoCaptureEnabled = false
+            // 纯视频已卸下 photoOutput：卸下的输出不触碰
+            // （同 videoOutput 隐患）；回照片重新挂上时
+            // reconcile 探针会按最终配置重设 Live 开关。
+            if self.session.outputs.contains(self.photoOutput) {
+                self.photoOutput.isLivePhotoCaptureEnabled = false
+            }
             self.applyStabilization(self.effectiveStabilization,
                                     notify: live)
+            BootLog.write("setPipelineMode commit video=\(video) live=\(live) outputs=\(self.session.outputs.map { String(describing: type(of: $0)) }) supported=\(self.queueVideoFormatSupported)")
             self.session.commitConfiguration()
+            BootLog.write("setPipelineMode committed running=\(self.session.isRunning)")
+            if video, !live {
+                // 守卫校验：输入、movieOutput 及其视频连接
+                // 齐全才发布就绪，任一缺失保持占位并记日志
+                // 定位卡在建输入/挂输出/连接哪一步
+                let ready = self.device != nil
+                    && !self.session.inputs.isEmpty
+                    && self.session.outputs.contains(self.movieOutput)
+                    && (self.movieOutput.connection(with: .video)?.isEnabled ?? false)
+                BootLog.write("videoPipeline ready=\(ready) gen=\(generation) inputs=\(self.session.inputs.count) movieInSession=\(self.session.outputs.contains(self.movieOutput)) movieConnEnabled=\(self.movieOutput.connection(with: .video)?.isEnabled ?? false)")
+                DispatchQueue.main.async {
+                    guard generation == self.pipelineGeneration,
+                          self.isVideoMode, !self.isLiveMode else { return }
+                    self.videoPipelineReady = ready
+                }
+            }
             if video {
                 self.publishPhotoFeatureState()
             } else if wasVideoPipeline {
+                // 点击路径收敛：不强制搜索（wantLive 恒
+                // false 时 reconcile 走快速定版，见其内注释）
                 self.reconcilePhotoFeatures(reason: "exitVideoMode",
-                                             notify: true, forceSearch: true)
+                                             notify: true, forceSearch: false)
             }
             self.updateMaxPhotoText()
         }
@@ -2805,8 +2665,12 @@ extension CameraManager {
             onVideoMessage?("视频格式 \(option.label)")
             return
         }
+        pipelineGeneration += 1
+        let generation = pipelineGeneration
+        if !isLiveMode { videoPipelineReady = false }
         sessionQueue.async {
             self.queueVideoFormat = option
+            self.publishFrameState()
             self.session.beginConfiguration()
             let result = self.applyVideoFormat(option, hdrAllowed: !self.queueLiveMode)
             self.applyConnectionSettings()
@@ -2814,7 +2678,16 @@ extension CameraManager {
             self.applyStabilization(self.effectiveStabilization,
                                     notify: self.queueLiveMode)
             self.session.commitConfiguration()
+            let ready = !self.queueLiveMode && self.device != nil
+                && !self.session.inputs.isEmpty
+                && self.session.outputs.contains(self.movieOutput)
+                && (self.movieOutput.connection(with: .video)?.isEnabled ?? false)
+            BootLog.write("videoFormat committed ready=\(ready) gen=\(generation) format=\(option.label) supported=\(result.supported)")
             DispatchQueue.main.async {
+                if generation == self.pipelineGeneration,
+                   self.isVideoMode, !self.isLiveMode {
+                    self.videoPipelineReady = ready
+                }
                 let hdrText = self.queueLiveMode ? " · 滤镜烘入" : result.hdr ? " · HDR" : " · SDR（当前镜头不支持 HDR）"
                 self.onVideoMessage?(!result.supported
                     ? "当前镜头不支持 \(option.label)，请换档位或镜头"
@@ -2876,6 +2749,36 @@ extension CameraManager {
             $0.minFrameRate <= fps + 0.01
                 && $0.maxFrameRate >= fps - 0.5
         }
+    }
+
+    /// 安全下发预览帧像素格式（会话队列调用）：videoOutput
+    /// 不在会话内（纯视频原生管线已卸下）或目标格式不在
+    /// availableVideoPixelFormatTypes 内时跳过并记日志，
+    /// 绝不硬设——卸下状态/不支持的像素格式硬设
+    /// videoSettings 会抛 NSInvalidArgumentException，
+    /// 是真机「打开视频就闪退」头号嫌疑（HDR 选中后
+    /// 10-bit 格式与卸下输出叠加才触发，SDR 时恒 BGRA
+    /// 无变化不下发所以此前不崩）。纯视频预览走
+    /// AVCaptureVideoPreviewLayer 不消费帧，跳过无损；
+    /// 回照片/Live 重新挂上后由退出分支/applyVideoFormat
+    /// 补设。只在变化时赋值，避免无谓重配打断预览。
+    private func setPreviewPixelFormat(_ pixelFormat: OSType) {
+        guard session.outputs.contains(videoOutput) else {
+            BootLog.write("preview pixelFormat skip: videoOutput detached target=\(pixelFormat)")
+            return
+        }
+        let current = (videoOutput.videoSettings[
+            kCVPixelBufferPixelFormatTypeKey as String] as? NSNumber)?
+            .uint32Value
+        guard current != pixelFormat else { return }
+        guard videoOutput.availableVideoPixelFormatTypes
+            .contains(pixelFormat) else {
+            BootLog.write("preview pixelFormat skip: unavailable target=\(pixelFormat) available=\(videoOutput.availableVideoPixelFormatTypes)")
+            return
+        }
+        videoOutput.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: pixelFormat]
+        BootLog.write("preview pixelFormat -> \(pixelFormat)")
     }
 
     /// 按视频格式选 device format（会话队列调用，调用方已
@@ -2975,12 +2878,56 @@ extension CameraManager {
             }
             return best
         }
-        let chosen = bestCandidate().map {
+        var chosen = bestCandidate().map {
             (format: $0.format, hdr: $0.hdr, mode: $0.mode)
+        }
+        // 帧率硬筛选无合格者：supported=false 明示且录制
+        // 拦截（定版不变），但绝不能把拍照 format 留在
+        // 会话里与 movieOutput 一起 commit——48MP 拍照
+        // format + movie 输出的组合提交即可能抛异常
+        // （打开视频闪退嫌疑之二）。选一个安全预览
+        // format（420、尺寸最接近、sRGB 优先）把会话
+        // 置于合法状态，预览层有画面，录制仍被
+        // queueVideoFormatSupported=false 拦住不冒充。
+        let formatSupported = chosen != nil
+        if chosen == nil {
+            let fallback = device.formats
+                .filter { format in
+                    guard Self.is420Format(format),
+                          !format.videoSupportedFrameRateRanges
+                            .isEmpty else { return false }
+                    let d = CMVideoFormatDescriptionGetDimensions(
+                        format.formatDescription)
+                    return d.width > 0 && d.height > 0
+                }
+                .min { a, b in
+                    func penalty(_ f: AVCaptureDevice.Format)
+                        -> Double {
+                        let d = CMVideoFormatDescriptionGetDimensions(
+                            f.formatDescription)
+                        var p = abs(Double(d.width - option.width))
+                            + abs(Double(d.height - option.height))
+                        if !f.supportedColorSpaces.contains(.sRGB) {
+                            p += 100000
+                        }
+                        return p
+                    }
+                    return penalty(a) < penalty(b)
+                }
+            if let fallback {
+                chosen = (format: fallback, hdr: false, mode: .sdr)
+                let d = CMVideoFormatDescriptionGetDimensions(
+                    fallback.formatDescription)
+                BootLog.write("videoFormat \(option.label) unsupported fps=\(option.fps) device=\(device.deviceType.rawValue) safePreviewFallback=\(d.width)x\(d.height) ranges=\(fallback.videoSupportedFrameRateRanges.map { "\($0.minFrameRate)-\($0.maxFrameRate)" })")
+            }
         }
         guard let chosen else {
             queueVideoFormatSupported = false
-            BootLog.write("videoFormat \(option.label) unsupported fps=\(option.fps) device=\(device.deviceType.rawValue)")
+            queueVideoHDRActive = false
+            queueVideoHDRMode = .sdr
+            DispatchQueue.main.async { self.videoHDRActive = false }
+            BootLog.write("videoFormat \(option.label) unsupported fps=\(option.fps) device=\(device.deviceType.rawValue) noSafeFallback")
+            publishFrameState()
             return VideoFormatResult(supported: false, exact: false,
                                      hdr: false)
         }
@@ -3011,7 +2958,25 @@ extension CameraManager {
             device.activeVideoMaxFrameDuration = .invalid
             device.activeVideoMaxFrameDuration = duration
             device.activeVideoMinFrameDuration = duration
-            device.automaticallyAdjustsVideoHDREnabled = false
+            // 变焦钳进新 format 上限：拍照档大变焦（如 10×）
+            // 切到 maxZoom 更低的视频 format（4K120 等）时
+            // 残留 zoom 越界可能抛异常，钳制并记日志，
+            // UI 倍数同步回落不显示假倍数
+            let maxZoom = chosen.format.videoMaxZoomFactor
+            if maxZoom >= 1, device.videoZoomFactor > maxZoom {
+                BootLog.write("videoFormat zoom clamp \(device.videoZoomFactor) -> \(maxZoom)")
+                device.videoZoomFactor = maxZoom
+                let display = self.currentUltraWide
+                    ? maxZoom * 0.5 : maxZoom
+                self.queueDisplayZoom = display
+                self.lastZoomApplied = maxZoom
+                DispatchQueue.main.async { self.zoom = display }
+            }
+            // HDR 属性只在 format 真支持 HDR 时触碰，
+            // 不支持的 format 硬设自动调整开关无必要
+            if chosen.format.isVideoHDRSupported {
+                device.automaticallyAdjustsVideoHDREnabled = false
+            }
             if chosen.hdr {
                 // HLG 在 supportedColorSpaces 里才切 HLG
                 // （硬切不支持的空间抛异常）；EDR 型 format
@@ -3019,11 +2984,17 @@ extension CameraManager {
                 // automaticallyAdjusts 已关，HDR 不被系统改回
                 let spaces = chosen.format.supportedColorSpaces
                 if spaces.contains(.HLG_BT2020) {
-                    device.activeColorSpace = .HLG_BT2020
+                    if device.activeColorSpace != .HLG_BT2020 {
+                        device.activeColorSpace = .HLG_BT2020
+                    }
                 } else if spaces.contains(.P3_D65) {
-                    device.activeColorSpace = .P3_D65
+                    if device.activeColorSpace != .P3_D65 {
+                        device.activeColorSpace = .P3_D65
+                    }
                 } else if spaces.contains(.sRGB) {
-                    device.activeColorSpace = .sRGB
+                    if device.activeColorSpace != .sRGB {
+                        device.activeColorSpace = .sRGB
+                    }
                 }
                 if chosen.format.isVideoHDRSupported {
                     device.isVideoHDREnabled = true
@@ -3036,10 +3007,15 @@ extension CameraManager {
                 // 的空间抛 ObjC 异常（切视频闪退根源之一）
                 let spaces = chosen.format.supportedColorSpaces
                 if spaces.contains(.sRGB) {
-                    device.activeColorSpace = .sRGB
+                    if device.activeColorSpace != .sRGB {
+                        device.activeColorSpace = .sRGB
+                    }
                 } else if spaces.contains(.P3_D65) {
-                    device.activeColorSpace = .P3_D65
-                } else if let first = spaces.first {
+                    if device.activeColorSpace != .P3_D65 {
+                        device.activeColorSpace = .P3_D65
+                    }
+                } else if let first = spaces.first,
+                          device.activeColorSpace != first {
                     device.activeColorSpace = first
                 }
             }
@@ -3047,6 +3023,7 @@ extension CameraManager {
         } catch {
             queueVideoFormatSupported = false
             BootLog.write("applyVideoFormat lock failed: \(error)")
+            publishFrameState()
             return VideoFormatResult(supported: false, exact: false,
                                      hdr: false)
         }
@@ -3056,16 +3033,11 @@ extension CameraManager {
         let pixelFormat: OSType = chosen.hdr
             ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             : kCVPixelFormatType_32BGRA
-        let currentFormat = (videoOutput.videoSettings[
-            kCVPixelBufferPixelFormatTypeKey as String] as? NSNumber)?
-            .uint32Value
-        if currentFormat != pixelFormat {
-            videoOutput.videoSettings = [
-                kCVPixelBufferPixelFormatTypeKey as String: pixelFormat]
-        }
+        setPreviewPixelFormat(pixelFormat)
         queueVideoHDRActive = chosen.hdr
         queueVideoHDRMode = chosen.mode
-        queueVideoFormatSupported = true
+        // 安全预览 fallback 时恒 false：录制拦截不冒充
+        queueVideoFormatSupported = formatSupported
         DispatchQueue.main.async { self.videoHDRActive = chosen.hdr }
         // 编码设置不在此处下发：applyVideoFormat 恒在
         // begin/commit 事务内调用，事务内 setOutputSettings
@@ -3079,8 +3051,10 @@ extension CameraManager {
             && dims.height == option.height
             && Self.frameRateRange(of: chosen.format,
                                    fps: option.fps) != nil
-        BootLog.write("videoFormat \(option.label) actual \(dims.width)x\(dims.height) fps=\(option.fps) exact=\(exact) hdr=\(chosen.hdr) mode=\(chosen.mode) colorSpace=\(device.activeColorSpace.rawValue) subtype=\(CMFormatDescriptionGetMediaSubType(chosen.format.formatDescription)) spaces=\(chosen.format.supportedColorSpaces.map(\.rawValue)) hdrSupported=\(chosen.format.isVideoHDRSupported) ranges=\(chosen.format.videoSupportedFrameRateRanges.map { "\($0.minFrameRate)-\($0.maxFrameRate)" }) minDur=\(device.activeVideoMinFrameDuration.seconds)")
-        return VideoFormatResult(supported: true, exact: exact,
+        BootLog.write("videoFormat \(option.label) actual \(dims.width)x\(dims.height) fps=\(option.fps) supported=\(formatSupported) exact=\(exact) hdr=\(chosen.hdr) mode=\(chosen.mode) colorSpace=\(device.activeColorSpace.rawValue) subtype=\(CMFormatDescriptionGetMediaSubType(chosen.format.formatDescription)) spaces=\(chosen.format.supportedColorSpaces.map(\.rawValue)) hdrSupported=\(chosen.format.isVideoHDRSupported) ranges=\(chosen.format.videoSupportedFrameRateRanges.map { "\($0.minFrameRate)-\($0.maxFrameRate)" }) minDur=\(device.activeVideoMinFrameDuration.seconds)")
+        publishFrameState()
+        return VideoFormatResult(supported: formatSupported,
+                                 exact: exact && formatSupported,
                                  hdr: chosen.hdr)
     }
 
@@ -3332,10 +3306,22 @@ extension CameraManager {
     /// 开始/停止录制。首次录制请求麦克风权限；拒绝则无声录制不崩。
     func toggleRecording() {
         if isRecording {
-            movieOutput.stopRecording()
+            // 停录派发会话队列（P0）：movieOutput 与录制
+            // 状态的其余操作都在会话队列，主线程直调
+            // stopRecording 与之竞态
+            sessionQueue.async {
+                if self.movieOutput.isRecording {
+                    self.movieOutput.stopRecording()
+                }
+            }
             return
         }
-        guard isVideoMode, !isLiveMode else { return } // 不查 state：状态发布滞后会误拦录制，会话队列内再保底启动
+        guard isVideoMode, !isLiveMode else { return }
+        guard videoPipelineReady else {
+            BootLog.write("record blocked pipeline not ready")
+            onVideoMessage?("视频准备中，请稍候")
+            return
+        }
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
             startRecording(withAudio: true)
@@ -3387,6 +3373,8 @@ extension CameraManager {
             // 下发，只下发 codec 不带 profile；不拦截不降档，
             // available 不含 hevc 时走系统默认并记日志。
             if let conn = self.movieOutput.connection(with: .video),
+               conn.isEnabled,
+               self.session.outputs.contains(self.movieOutput),
                self.movieOutput.availableVideoCodecTypes
                    .contains(.hevc) {
                 // HDR 时按 Apple Dolby Vision 文档下发全套：
@@ -3400,7 +3388,12 @@ extension CameraManager {
                 if self.queueVideoHDRActive {
                     let supported = Set(self.movieOutput
                         .supportedOutputSettingsKeys(for: conn))
-                    if supported.contains(AVVideoProfileLevelKey) {
+                    // Main10 只给杜比 8.4（HLG+10bit 已严格
+                    // 判定）；纯 HLG 8-bit format 硬下发
+                    // Main10 profile 会抛异常，只下发色彩
+                    // 属性走 HLG 编码不冒充杜比
+                    if self.queueVideoHDRMode == .dolbyVision84,
+                       supported.contains(AVVideoProfileLevelKey) {
                         settings[AVVideoProfileLevelKey] =
                             kVTProfileLevel_HEVC_Main10_AutoLevel
                             as String
@@ -3440,8 +3433,10 @@ extension CameraManager {
                 self.session.startRunning()
             }
             guard self.session.isRunning,
-                  self.session.outputs.contains(self.movieOutput) else {
-                BootLog.write("record aborted session not running")
+                  self.device != nil, !self.session.inputs.isEmpty,
+                  self.session.outputs.contains(self.movieOutput),
+                  self.movieOutput.connection(with: .video)?.isEnabled ?? false else {
+                BootLog.write("record aborted notReady running=\(self.session.isRunning) inputs=\(self.session.inputs.count) movieInSession=\(self.session.outputs.contains(self.movieOutput)) movieConnEnabled=\(self.movieOutput.connection(with: .video)?.isEnabled ?? false)")
                 DispatchQueue.main.async {
                     self.isRecording = false
                     self.onVideoMessage?("相机未就绪，请重试")
@@ -3495,7 +3490,9 @@ extension CameraManager {
     private func clearLiveRing() {
         liveQueue.async {
             self.liveRingFrames.removeAll()
+            self.stateLock.lock()
             self.liveRingAudio.removeAll()
+            self.stateLock.unlock()
         }
     }
 
@@ -3599,9 +3596,11 @@ extension CameraManager {
             let frames = self.liveRingFrames.filter {
                 $0.time >= pressTime - 1.55 && $0.time <= pressTime + 1.55
             }
+            self.stateLock.lock()
             let audio = self.liveRingAudio.filter {
                 $0.time >= pressTime - 1.55 && $0.time <= pressTime + 1.55
             }
+            self.stateLock.unlock()
             self.liveRingGateLock.lock()
             self.liveSynthesizingGate = true
             self.liveRingGateLock.unlock()
@@ -3967,6 +3966,7 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
         // 等情况系统给 0 字节文件，存进去只会多一个坏资产
         let fileSize = (try? outputFileURL.resourceValues(
             forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        BootLog.write("movie didFinish size=\(fileSize) error=\(String(describing: error)) file=\(outputFileURL.lastPathComponent)")
         if fileSize <= 0 {
             BootLog.write("movie record empty file error=\(String(describing: error))")
             try? FileManager.default.removeItem(at: outputFileURL)

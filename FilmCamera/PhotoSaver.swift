@@ -327,8 +327,27 @@ enum PhotoSaver {
     /// 从图片数据解析拍摄信息（相册文件直读，不经注册表副作用）。
     static func shootingInfo(from data: Data) -> ShootingInfo {
         guard let source = CGImageSourceCreateWithData(
-                data as CFData, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(
+                data as CFData, nil)
+        else { return ShootingInfo() }
+        return shootingInfo(from: source)
+    }
+
+    /// 从文件 URL 解析拍摄信息（续批二十）：CGImageSource
+    /// 按需读元数据，不把 24/48MP 原图整张读入内存；
+    /// 相册信息卡左右滑走这里，与数据版同一解析口径。
+    static func shootingInfo(fromURL url: URL) -> ShootingInfo {
+        guard let source = CGImageSourceCreateWithURL(
+                url as CFURL, nil)
+        else { return ShootingInfo() }
+        return shootingInfo(from: source)
+    }
+
+    /// 从已打开的 CGImageSource 解析（URL/数据两路共用，
+    /// 调用方已持有 source 时免重复打开，如信息卡查
+    /// gain map 与参数同读一份 properties）。
+    static func shootingInfo(
+        from source: CGImageSource) -> ShootingInfo {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(
                 source, 0, nil) as? [CFString: Any]
         else { return ShootingInfo() }
         var metadata: [String: Any] = [:]
@@ -481,9 +500,17 @@ enum PhotoSaver {
         }
         var captureMetadata = captureMetadata
         if captureMetadata != nil {
+            // 短路条件须全项齐（P0）：旧版只查 model/
+            // lensModel/iso 三项就整包跳过，缺光圈/快门/
+            // MakerApple 时永远补不齐。现要求相机/镜头/
+            // ISO/光圈/快门全有且 MakerApple 存在才跳过，
+            // 缺任一项走下方只补缺失项的合并（不覆盖已有）
             let existing = shootingInfo(from: data)
+            let hasMakerApple = imageProperties(from: data)?[
+                kCGImagePropertyMakerAppleDictionary as String] != nil
             if existing.model != nil, existing.lensModel != nil,
-               existing.iso != nil {
+               existing.iso != nil, existing.fNumber != nil,
+               existing.exposureTimeSeconds != nil, hasMakerApple {
                 captureMetadata = nil
             }
         }
@@ -906,7 +933,8 @@ enum PhotoSaver {
         }
     }
 
-    /// 清除缓存：临时 Live/导出文件（设置页「清除缓存」），返回清理字节数
+    /// 清除缓存：临时 Live/导出文件（设置页「清除缓存」），
+    /// 含编辑页 live-edit- 临时配对视频，返回清理字节数
     @discardableResult
     static func clearCache() -> Int64 {
         var freed: Int64 = 0
@@ -914,6 +942,7 @@ enum PhotoSaver {
         let items = (try? FileManager.default.contentsOfDirectory(
             at: tmp, includingPropertiesForKeys: [.fileSizeKey])) ?? []
         for url in items where url.lastPathComponent.hasPrefix("live-")
+            || url.lastPathComponent.hasPrefix("live-edit-")
             || url.lastPathComponent.hasPrefix("live-film-")
             || url.lastPathComponent.hasPrefix("video-") {
             freed += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
@@ -1271,7 +1300,48 @@ private enum AppAlbumCore {
     /// 可见）并重新嵌入导出文件（归一化重编码会剥 EXIF）；RAW 资产
     /// 同地点；.MOV 读其 location metadata、.DNG 读其 EXIF GPS。
     /// 保留 IMG_XXXX 原文件名；无相册权限时抛错。
+    /// 导出与删除互斥（P0）：exportToSystem 是 async，
+    /// 不能整段持 NSLock 跨 await（阻塞删除/保存且有
+    /// 死锁面）。改为锁内先把主图+配对文件快照复制到
+    /// 临时目录，释放锁后全程用快照导出——并发删除/
+    /// 批量导出互不踩文件。快照目录导出结束清理。
+    private static func snapshotForExport(url: URL) throws -> URL {
+        lock.lock(); defer { lock.unlock() }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw NSError(domain: "FilmCamera", code: 10,
+                          userInfo: [NSLocalizedDescriptionKey: "文件不存在：\(url.lastPathComponent)"])
+        }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("export-\(UUID().uuidString)",
+                                    isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        do {
+            let base = url.deletingPathExtension()
+            // 去重：url 本身是 MOV/DNG 时不重复复制同名文件
+            for ext in Set([url.pathExtension, "MOV", "DNG"]) {
+                let src = base.appendingPathExtension(ext)
+                if FileManager.default.fileExists(atPath: src.path) {
+                    try FileManager.default.copyItem(
+                        at: src,
+                        to: dir.appendingPathComponent(
+                            src.lastPathComponent))
+                }
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: dir)
+            throw error
+        }
+        return dir.appendingPathComponent(url.lastPathComponent)
+    }
+
     static func exportToSystem(url: URL) async throws {
+        // 先锁内快照（与 delete/save 互斥），后续只读快照
+        let url = try snapshotForExport(url: url)
+        defer {
+            try? FileManager.default.removeItem(
+                at: url.deletingLastPathComponent())
+        }
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw NSError(domain: "FilmCamera", code: 10,
                           userInfo: [NSLocalizedDescriptionKey: "文件不存在：\(url.lastPathComponent)"])
@@ -1489,14 +1559,16 @@ enum AppAlbum {
                           location: CLLocation? = nil,
                           filterName: String? = nil,
                           metadata: [String: Any]? = nil,
-                          liveContentIdentifier: String? = nil)
+                          liveContentIdentifier: String? = nil,
+                          depthSidecar: Data? = nil)
         async throws -> URL {
         try await Task.detached(priority: .userInitiated) {
             try AppAlbumCore.save(
                 jpeg: jpeg, rawData: rawData,
                 liveMovieURL: liveMovieURL, location: location,
                 filterName: filterName, metadata: metadata,
-                liveContentIdentifier: liveContentIdentifier)
+                liveContentIdentifier: liveContentIdentifier,
+                depthSidecar: depthSidecar)
         }.value
     }
     static func listItems() -> [URL] { AppAlbumCore.listItems() }
@@ -1531,7 +1603,8 @@ extension PhotoSaver {
                               location: CLLocation? = nil,
                               filterName: String? = nil,
                               metadata: [String: Any]? = nil,
-                              liveContentIdentifier: String? = nil)
+                              liveContentIdentifier: String? = nil,
+                              depthSidecar: Data? = nil)
             async throws -> URL {
             // 直调 AppAlbumCore：此处 AppAlbum 指嵌套枚举
             // 自身，写 AppAlbum.saveAsync 会无限递归
@@ -1540,7 +1613,8 @@ extension PhotoSaver {
                     jpeg: jpeg, rawData: rawData,
                     liveMovieURL: liveMovieURL, location: location,
                     filterName: filterName, metadata: metadata,
-                    liveContentIdentifier: liveContentIdentifier)
+                    liveContentIdentifier: liveContentIdentifier,
+                    depthSidecar: depthSidecar)
             }.value
         }
         static func listItems() -> [URL] { AppAlbumCore.listItems() }

@@ -186,6 +186,12 @@ struct EditView: View {
         .appAppearance()
         .buttonStyle(TapPressButtonStyle())
         .onAppear { scheduleRender() }
+        .onDisappear {
+            // 取消/退出清理 live-edit- 临时配对视频（P0）；
+            // 保存进行中不删（后台保存还在复制它），
+            // 保存成功路径会自行清理
+            if !isSaving { cleanupLiveEditTemp() }
+        }
         .onChange(of: stock) { _, _ in
             // 原片照片进编辑选滤镜即套用：关原片模式让模拟生效
             if adj.originalMode { adj.originalMode = false }
@@ -248,6 +254,7 @@ struct EditView: View {
             }
         }
         .frame(height: 46)
+        .liquidGlassContainer(spacing: 8)
         // 标题/保存态平滑过渡，按钮位置不动
         .animation(.tapSelect, value: showsPalette)
         .animation(.tapSelect, value: panelTab)
@@ -574,6 +581,18 @@ struct EditView: View {
         }
     }
 
+    /// 清理相册进编辑时复制的 live-edit- 临时配对视频
+    /// （P0 泄漏修复）：只删临时目录的 live-edit- 前缀
+    /// 文件，拍摄直达编辑的 liveURL（live- 合成临时/
+    /// 系统 Live）不在此删——其生命周期归拍摄管线。
+    /// 重复调用无害（try?）。
+    private func cleanupLiveEditTemp() {
+        guard let url = capture.liveURL,
+              url.lastPathComponent.hasPrefix("live-edit-")
+        else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
     /// 编辑保存与拍摄一致：先存 APP 内相册（RAW/Live 一并），
     /// 不自动进系统相册；导出在相册查看页点「保存到系统相册」。
     /// 导出 JPEG 像素 = 编辑底图（裁切后原图）尺寸，水印绘制
@@ -590,8 +609,10 @@ struct EditView: View {
         let rawData = capture.rawData
         Task.detached(priority: .userInitiated) {
             // 编辑页原生无修改（未选滤镜/水印、未裁切、
-            // 无 RAW 底图差异）直通原文件，不重编码掉画质
-            if currentAdj.originalMode, currentAdj.sharpeningEnabled,
+            // 无 RAW 底图差异）直通原文件，不重编码掉画质；
+            // 锐化开关不作直通条件（续批二十：关过锐化再
+            // 切回原片不触发无谓重编码）
+            if currentAdj.originalMode,
                currentAdj.aperture >= 15.9,
                currentAdj.markStyle == .off,
                capture.rawData == nil,
@@ -609,6 +630,7 @@ struct EditView: View {
                         liveContentIdentifier: capture.liveContentIdentifier)
                     await MainActor.run {
                         isSaving = false
+                        cleanupLiveEditTemp()
                         Haptics.success()
                         NotificationCenter.default.post(
                             name: .albumContentsChanged, object: nil)
@@ -666,6 +688,7 @@ struct EditView: View {
                             ?? capture.originalData))
                 await MainActor.run {
                     isSaving = false
+                    cleanupLiveEditTemp()
                     Haptics.success()
                     NotificationCenter.default.post(
                         name: .albumContentsChanged, object: nil)
@@ -1166,6 +1189,7 @@ struct AlbumView: View {
         }
         .frame(height: 38)
         .padding(.horizontal, 16)
+        .liquidGlassContainer(spacing: 8)
     }
 
     /// 多选底栏：导出到系统相册（黄色胶囊，导出中显示进度），
@@ -1212,6 +1236,7 @@ struct AlbumView: View {
         .accessibilityLabel("导出所选照片到系统相册")
         }
         .padding(.horizontal, 16)
+        .liquidGlassContainer(spacing: 8)
     }
 
     private var allSelected: Bool {
@@ -1245,6 +1270,10 @@ struct AlbumView: View {
     /// .MOV 作为 Live 配对、.DNG 作为 RAW 独立资产已由它一并
     /// 导出），逐张更新进度；全部成功退出多选，部分失败只保留
     /// 失败项选中留在多选模式可重试，toast 报清成功/失败数。
+    /// @MainActor：toast/exportDone/selectedPaths 全在主线程
+    /// 更新；Task 继承主 actor，await 导出挂起不阻塞 UI，
+    /// 每张完成回主线程更新进度（续批二十）。
+    @MainActor
     private func exportSelectedToSystem() {
         guard !isExportingBatch else { return }
         let targets = items.filter { selectedPaths.contains($0.path) }
@@ -1568,6 +1597,11 @@ struct AlbumView: View {
                 guard let data,
                       let ci = CIImage(data: data,
                                        options: [.applyOrientationProperty: true]) else {
+                    // 读图失败：live-edit- 临时副本即刻清理，
+                    // 不等 clearCache（P0 临时文件泄漏）
+                    if let liveCopy {
+                        try? FileManager.default.removeItem(at: liveCopy)
+                    }
                     toast = "这张照片无法读取，请重试"
                     return
                 }
@@ -2065,6 +2099,7 @@ private struct PhotoViewerView: View {
             .opacity(dismissOffset > 8 ? 0.25 : 1)
         }
         .padding(.horizontal, 18).padding(.vertical, 14)
+        .liquidGlassContainer(spacing: 8)
     }
 
     /// 导出当前滑到的那张（同名 Live/RAW 配对由 exportToSystem 一并处理）
@@ -2247,9 +2282,12 @@ private struct PhotoViewerPage: View, Equatable {
     /// 停止并移除 player（不只 pause 留层）：静图手势/分页/
     /// 下滑立即恢复，下次长按新建 player 从头播
     private func stopLive() {
+        // 销毁顺序：先 pause、解绑 item，再置空 player，
+        // 最后撤播放层——不留残留句柄/观察目标二次崩溃
         livePlayer?.pause()
-        livePlayer = nil
+        livePlayer?.replaceCurrentItem(with: nil)
         livePlaying = false
+        livePlayer = nil
     }
 
     private func resetZoom() {
@@ -2432,8 +2470,12 @@ struct PhotoInfo {
         if isVideo {
             await fillVideo(&info, url: url, fileSize: fileSize)
         } else {
-            guard let data = try? Data(contentsOf: url) else { return nil }
-            fillPhoto(&info, data: data)
+            // 按需读元数据（续批二十）：CGImageSourceCreateWithURL
+            // 只读 EXIF/gain map 存在性，不把 24/48MP 原图
+            // 整张读入内存，左右滑信息卡内存不抖。
+            guard let source = CGImageSourceCreateWithURL(
+                    url as CFURL, nil) else { return nil }
+            fillPhoto(&info, source: source, fileSize: fileSize)
             if hasLive {
                 info.movieText = await movieSummary(url: liveURL)
             }
@@ -2447,82 +2489,34 @@ struct PhotoInfo {
 
     // MARK: 照片（EXIF）
 
-    private static func fillPhoto(_ info: inout PhotoInfo, data: Data) {
-        info.filterName = PhotoSaver.userComment(from: data)
-        let sizeMB = Double(data.count) / 1_000_000
+    /// 参数/设备/时间/位置/滤镜统一走 PhotoSaver.ShootingInfo
+    /// 解析（续批二十），信息卡不再自 parse EXIF 字典，
+    /// 与编辑页/水印/导出同一口径不漂移。
+    private static func fillPhoto(_ info: inout PhotoInfo,
+                                  source: CGImageSource,
+                                  fileSize: Int) {
+        info.hasHDR = PhotoSaver.hasGainMap(source)
+        let shot = PhotoSaver.shootingInfo(from: source)
+        info.filterName = shot.filterName
         var sizeParts: [String] = []
-        var props: [CFString: Any] = [:]
-        if let source = CGImageSourceCreateWithData(data as CFData, nil) {
-            info.hasHDR = PhotoSaver.hasGainMap(source)
-            if let dict = CGImageSourceCopyPropertiesAtIndex(
-                source, 0, nil) as? [CFString: Any] {
-                props = dict
-            }
-        }
-        if let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-           let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+        if let w = shot.pixelWidth, let h = shot.pixelHeight,
            w > 0, h > 0 {
             sizeParts.append("\(w) × \(h)")
             sizeParts.append(String(format: "%.0f MP",
                                     Double(w * h) / 1_000_000))
         }
-        sizeParts.append(String(format: "%.1f MB", sizeMB))
+        sizeParts.append(String(format: "%.1f MB",
+                                Double(fileSize) / 1_000_000))
         info.sizeText = sizeParts.joined(separator: " · ")
-
-        let exif = (props[kCGImagePropertyExifDictionary]
-                        as? [CFString: Any]) ?? [:]
-        let tiff = (props[kCGImagePropertyTIFFDictionary]
-                        as? [CFString: Any]) ?? [:]
-        if let dt = exif[kCGImagePropertyExifDateTimeOriginal] as? String {
-            // EXIF "yyyy:MM:dd HH:mm:ss" -> 易读
-            let parser = DateFormatter()
-            parser.locale = Locale(identifier: "en_US_POSIX")
-            parser.dateFormat = "yyyy:MM:dd HH:mm:ss"
-            if let date = parser.date(from: dt) {
-                info.dateText = formatDate(date)
-            } else {
-                info.dateText = dt
-            }
+        if let date = shot.dateTimeOriginal {
+            info.dateText = formatDate(date)
         }
-        var params: [String] = []
-        if let iso = (exif[kCGImagePropertyExifISOSpeedRatings]
-                        as? [NSNumber])?.first {
-            params.append("ISO \(iso.intValue)")
-        }
-        // 等效焦距优先（系统相册口径），无则实际焦距
-        if let focal35 = (exif[kCGImagePropertyExifFocalLenIn35mmFilm]
-                            as? NSNumber)?.doubleValue, focal35 > 0 {
-            params.append(String(format: "%.0f mm", focal35))
-        } else if let focal = (exif[kCGImagePropertyExifFocalLength]
-                            as? NSNumber)?.doubleValue, focal > 0 {
-            params.append(String(format: "%.0f mm", focal))
-        }
-        if let ev = (exif[kCGImagePropertyExifExposureBiasValue]
-                        as? NSNumber)?.doubleValue, ev != 0 {
-            params.append(String(format: "%+.1f ev", ev))
-        }
-        if let f = (exif[kCGImagePropertyExifFNumber]
-                        as? NSNumber)?.doubleValue, f > 0 {
-            params.append(String(format: "ƒ%.2g", f))
-        }
-        if let t = (exif[kCGImagePropertyExifExposureTime]
-                        as? NSNumber)?.doubleValue, t > 0 {
-            params.append(t >= 1
-                ? String(format: "%.1f s", t)
-                : "1/\(Int((1 / t).rounded())) s")
-        }
-        info.paramsText = params.isEmpty ? nil
-            : params.joined(separator: " · ")
-        let make = tiff[kCGImagePropertyTIFFMake] as? String
-        let model = tiff[kCGImagePropertyTIFFModel] as? String
-        let lens = exif[kCGImagePropertyExifLensModel] as? String
-        info.deviceText = [make, model, lens].compactMap { $0 }
-            .filter { !$0.isEmpty }.joined(separator: " ")
-        if info.deviceText?.isEmpty == true { info.deviceText = nil }
-        if let loc = PhotoSaver.gpsLocation(from: data) {
-            info.gpsText = String(
-                format: "%.5f, %.5f",
-                loc.coordinate.latitude, loc.coordinate.longitude)
+        info.paramsText = shot.summaryLine.isEmpty
+            ? nil : shot.summaryLine
+        info.deviceText = shot.cameraLine.isEmpty
+            ? nil : shot.cameraLine
+        if let lat = shot.latitude, let lon = shot.longitude {
+            info.gpsText = String(format: "%.5f, %.5f", lat, lon)
         }
     }
 

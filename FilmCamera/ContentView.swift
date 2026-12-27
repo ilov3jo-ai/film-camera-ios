@@ -133,8 +133,10 @@ struct SharpeningToggle: View {
 //
 // iOS 26 走原生 glassEffect(.regular.interactive())（可交互玻璃带
 // 触摸形变高光）；呼出用 glassEffectID 做按钮 -> 面板的液态形变
-// 动画。不用 GlassEffectContainer 包裹融合（会拉变形控件）。
-// 旧系统统一降级 ultraThinMaterial 磨玻璃 + 高光描边 + 阴影。
+// 动画。续批二十：顶栏/底栏/浮层按钮组用 GlassEffectContainer
+// 分组（spacing 小、只包按钮组不包主界面/取景/快门/相册网格，
+// 防相邻玻璃大面积融合拉变形）；旧系统降级 ultraThinMaterial
+// 磨玻璃 + 高光描边 + 阴影，容器退化为普通分组无视觉差。
 
 struct LiquidGlassModifier: ViewModifier {
     var cornerRadius: CGFloat = 24
@@ -162,9 +164,29 @@ struct LiquidGlassModifier: ViewModifier {
     }
 }
 
-// 注意：不用 GlassEffectContainer 包主界面/面板——相邻玻璃融合会把
-// 胶囊和圆钮拉变形（真机反馈）。每个按钮/菜单/胶囊各自
-// glassEffect(.regular.interactive())，点选自带形变高光，互不融合。
+/// 液态玻璃按钮组容器：iOS 26 GlassEffectContainer 让组内
+/// 玻璃共享采样/形变过渡；只用于顶栏、底栏、相册/编辑
+/// 顶底栏与浮层按钮组。spacing 取小值控制融合距离，
+/// 不包主界面、取景、快门（原生环不变形）与相册网格
+/// 角标（每格套玻璃性能红线）。旧系统原样透传。
+struct LiquidGlassContainer<Content: View>: View {
+    var spacing: CGFloat = 8
+    @ViewBuilder var content: Content
+    var body: some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) { content }
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    /// 把已排好的按钮组收进液态玻璃容器（见上）。
+    func liquidGlassContainer(spacing: CGFloat = 8) -> some View {
+        LiquidGlassContainer(spacing: spacing) { self }
+    }
+}
 
 /// 玻璃形变标识：同一 id 的按钮与面板之间呼出/收起时液态形变过渡。
 /// id 为 nil 时不参与形变（避免按钮与面板同屏时 id 重复）。
@@ -2341,8 +2363,9 @@ struct ContentView: View {
 
     /// 主场景（取景 + 面板 + 提示），独立子视图便于类型检查
     private var mainScene: some View {
-        // 不用 GlassEffectContainer 包主界面：相邻玻璃融合会把
-        // 倍数/模式胶囊和圆钮拉变形、快门外圈缺一块（真机反馈）
+        // GlassEffectContainer 只包顶/底按钮组（见 topBar/
+        // bottomControls），不包主界面：整屏融合会把倍数/
+        // 模式胶囊和圆钮拉变形、快门外圈缺一块（真机反馈）
         ZStack {
                 Color.appBackground.ignoresSafeArea()
                 // 极淡光晕给底部玻璃一点折射底色，不抢取景
@@ -3181,6 +3204,7 @@ struct ContentView: View {
         .animation(.tapSelect, value: camera.hdrEnabled)
         .animation(.tapSelect, value: camera.flashMode)
         .animation(.tapSelect, value: captureMode)
+        .liquidGlassContainer(spacing: 6)
     }
 
     /// Live 防抖按钮：点开二级菜单选 关闭/一级/二级/三级。
@@ -3207,6 +3231,7 @@ struct ContentView: View {
             .foregroundStyle(level != .off ? Color.sunset : .gray)
             .frame(width: 42, height: 48)
             .background(topButtonBackground(.stabilization))
+            .liquidGlass(cornerRadius: 14, interactive: true)
             .contentShape(Rectangle())
         }
         .accessibilityLabel("防抖 \(level.label)，点开选择")
@@ -3220,6 +3245,7 @@ struct ContentView: View {
                 .foregroundStyle(camera.torchOn ? Color.sunset : .gray)
                 .frame(width: 42, height: 48)
                 .background(topButtonBackground(.torch))
+            .liquidGlass(cornerRadius: 14, interactive: true)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("常亮灯，点开选择")
@@ -3234,6 +3260,7 @@ struct ContentView: View {
                 .foregroundStyle(Color.appPrimaryText)
                 .frame(width: 84, height: 48)
                 .background(topButtonBackground(.videoFormat))
+            .liquidGlass(cornerRadius: 14, interactive: true)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("视频格式 \(camera.videoFormat.label)，点开选择")
@@ -3251,6 +3278,7 @@ struct ContentView: View {
             Image(systemName: "gearshape.fill")
                 .foregroundStyle(Color.appPrimaryText.opacity(0.85))
                 .frame(width: 38, height: 48)
+                .liquidGlass(cornerRadius: 14, interactive: true)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("设置")
@@ -3273,6 +3301,7 @@ struct ContentView: View {
             }
             .frame(width: 42, height: 48)
             .background(topButtonBackground(.flash))
+            .liquidGlass(cornerRadius: 14, interactive: true)
             .contentShape(Rectangle())
         }
         .accessibilityLabel("闪光灯，点开选择")
@@ -3351,6 +3380,7 @@ struct ContentView: View {
             .foregroundStyle(frontLandscapeActive ? Color.sunset : Color.appPrimaryText)
             .frame(width: 44, height: 48)
             .background(topButtonBackground(.aspect))
+            .liquidGlass(cornerRadius: 14, interactive: true)
             .contentShape(Rectangle())
         }
         .accessibilityLabel(frontLandscapeActive
@@ -3371,6 +3401,7 @@ struct ContentView: View {
             .foregroundStyle(camera.rawEnabled ? Color.sunset : Color.appPrimaryText)
             .frame(width: 50, height: 48)
             .background(topButtonBackground(.format))
+            .liquidGlass(cornerRadius: 14, interactive: true)
             .contentShape(Rectangle())
         }
         .accessibilityLabel("格式与像素，点开选择")
@@ -3392,6 +3423,7 @@ struct ContentView: View {
             .foregroundStyle(camera.hdrEnabled ? Color.sunset : .gray)
             .frame(width: 42, height: 48)
             .background(topButtonBackground(.hdr))
+            .liquidGlass(cornerRadius: 14, interactive: true)
             .contentShape(Rectangle())
         }
         .accessibilityLabel(camera.hdrEnabled ? "HDR 开，点开选择" : "HDR 关，点开选择")
@@ -3490,7 +3522,21 @@ struct ContentView: View {
           VStack(spacing: 0) {
             Spacer(minLength: 0)
             ZStack {
-            if camera.state == .running, captureMode == .video {
+            if captureMode == .video, !camera.videoPipelineReady {
+                // 懒加载占位：管线就绪校验通过前不绑定原生
+                // 预览层（冷启动直点视频/切档重配期间），
+                // 不拿未就绪会话句柄硬绑防闪退黑屏
+                ZStack {
+                    Color.black.opacity(0.55)
+                    VStack(spacing: 14) {
+                        ProgressView().tint(Color.appPrimaryText)
+                        Text("视频准备中…")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.appPrimaryText.opacity(0.8))
+                    }
+                }
+                .transition(.opacity)
+            } else if camera.state == .running, captureMode == .video {
                 // 视频原生管线：预览层直连会话，不套帧处理
                 NativeVideoPreviewView(session: camera.captureSession)
                     .transition(.opacity)
@@ -3885,6 +3931,7 @@ struct ContentView: View {
         .fixedSize()
         .disabled(camera.state != .running)
         .opacity(camera.state == .running ? 1 : 0.45)
+        .liquidGlassContainer(spacing: 6)
     }
 
     // MARK: 底部（曝光补偿 / 大快门 / 六点面板 + 相册 / 模式胶囊 / 翻转）
@@ -3895,6 +3942,7 @@ struct ContentView: View {
             modeRow
         }
         .padding(.top, 14).padding(.bottom, 8)
+        .liquidGlassContainer(spacing: 8)
     }
 
     private var shutterRow: some View {
@@ -4986,17 +5034,30 @@ struct NativeVideoPreviewView: UIViewRepresentable {
         view.backgroundColor = .black
         view.previewLayer.session = session
         view.previewLayer.videoGravity = .resizeAspectFill
+        Self.applyRotation(view.previewLayer)
         return view
     }
     func updateUIView(_ view: PreviewUIView, context: Context) {
         if view.previewLayer.session !== session {
             view.previewLayer.session = session
         }
-        if let conn = view.previewLayer.connection,
-           conn.isVideoRotationAngleSupported(90),
-           conn.videoRotationAngle != 90 {
-            conn.videoRotationAngle = 90
-        }
+        Self.applyRotation(view.previewLayer)
+    }
+    /// 销毁顺序：切出视频先解绑预览层与会话，再让系统
+    /// 回收视图——不留指向重配中会话的残留句柄
+    static func dismantleUIView(_ view: PreviewUIView,
+                                coordinator: ()) {
+        view.previewLayer.session = nil
+    }
+    /// 预览层方向恒竖屏 90：连接不存在/未启用/不支持
+    /// 时跳过不硬设（切视频瞬间会话正在重配，连接可能
+    /// 暂缺，updateUIView 会在重配后再次调用补设）
+    private static func applyRotation(
+        _ layer: AVCaptureVideoPreviewLayer) {
+        guard let conn = layer.connection, conn.isEnabled,
+              conn.videoRotationAngle != 90,
+              conn.isVideoRotationAngleSupported(90) else { return }
+        conn.videoRotationAngle = 90
     }
 }
 
@@ -5426,7 +5487,7 @@ struct SettingsView: View {
     }
 
     private var versionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.1"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.2"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return "版本 \(version)（\(build)）"
     }
@@ -5741,11 +5802,34 @@ struct VersionNotesView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     private var primaryText: Color { colorScheme == .dark ? .white : .black }
-    @State private var expanded101 = true
+    @State private var expanded102 = true
+    @State private var expanded101 = false
     @State private var expanded100 = false
 
-    /// 1.0.1：本批 18 项（+ 光圈按钮图标居中）
-    private let sections101: [(String, [String])] = [
+    /// 1.0.2：续批十一至二十合并（光圈景深、视频修复、稳定性、液态玻璃）
+    private let sections102: [(String, [String])] = [
+        ("续批二十", [
+            "性能：处理缓存升级小 LRU，并发渲染/保存不串图",
+            "相册信息按需读元数据，左右滑不整图进内存；参数口径统一",
+            "批量导出主线程隔离；原片直通放宽不无谓重编码",
+            "液态玻璃：顶/底/浮层按钮组 iOS 26 玻璃容器分组",
+        ]),
+        ("续批十九", [
+            "视频懒加载守卫：管线就绪前占位，不绑未就绪会话",
+            "退出视频不再跑探针搜索，切档预览更快稳定",
+            "播放器与预览层销毁顺序收紧，临时文件用完即清",
+        ]),
+        ("续批十八", [
+            "稳定性：Live 音频与管线状态加锁/快照，跨线程不再竞态",
+            "编辑临时文件用完即清，反复编辑不占空间",
+            "异步保存不丢深度数据；导出与删除互斥不踩文件",
+            "照片参数补全更完整：光圈/快门缺失也能补回",
+        ]),
+        ("续批十七", [
+            "视频打开闪退修复：卸下的预览输出不再硬设 HDR 像素格式",
+            "格式不支持给安全预览画面，录制明示拦截不冒充",
+            "大变焦切视频自动钳制，录制设置只下发支持的键",
+        ]),
         ("续批十六", [
             "无深度/抠图时成片 Vision 主体兜底：静物宠物也能有限虚化",
             "估计遮罩不冒充真实深度，强度半径封顶，失败保留原图",
@@ -5775,6 +5859,10 @@ struct VersionNotesView: View {
             "4K120 帧率硬筛选，不支持明示不静默降级；HDR 分 SDR/HLG/杜比严格判定",
             "Live 震动双路触发：按下即震",
         ]),
+    ]
+
+    /// 1.0.1：本批 18 项（+ 光圈按钮图标居中）及续批至续批十
+    private let sections101: [(String, [String])] = [
         ("续批十", [
             "视频 HDR 杜比视界：Main10+HLG 全套录制设置，格式评分帧率优先",
             "4K120 正常速度录制，不再慢动作",
@@ -5940,6 +6028,8 @@ struct VersionNotesView: View {
 
                 ScrollView {
                     VStack(spacing: 16) {
+                        versionGroup(title: "1.0.2 · 2026-12-28 光圈景深与视频修复批",
+                                     sections: sections102, expanded: $expanded102)
                         versionGroup(title: "1.0.1 · 2026-12-27 打磨批",
                                      sections: sections101, expanded: $expanded101)
                         versionGroup(title: "1.0.0 · 初版（此前全部修改合并）",
