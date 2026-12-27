@@ -119,6 +119,10 @@ struct CapturedPhoto: Identifiable {
     /// 否则系统相册显示「无相机信息/无镜头信息」。相册图进编辑时
     /// 由 PhotoSaver.imageProperties 读回填充。
     var metadata: [String: Any] = [:]
+    /// HDR gain map（Smart HDR HEIF 辅助图，已与 orientedImage 同方向/镜像）：
+    /// 默认解码只得 SDR 基底，高亮靠它重建；保存时随 HEIF 写回，
+    /// 否则屏幕不高亮。HDR 关/无 gain map 时 nil。
+    var hdrGainMapImage: CIImage? = nil
 }
 
 /// 定位跟踪：开关读 UserDefaults "setLocation"（默认开，设置页写该 key）。
@@ -320,6 +324,8 @@ final class CameraManager: NSObject, ObservableObject {
     private var device: AVCaptureDevice?
     private var pendingStill: (data: Data, size: CGSize, image: CIImage, metadata: [String: Any])?
     private var pendingDepthImage: CIImage?
+    private var pendingGainMapImage: CIImage?
+    private var pendingCaptureHDR = true
     private var pendingPortraitMatteImage: CIImage?
     private var pendingRawData: Data?
     private var pendingLiveURL: URL?
@@ -1861,6 +1867,8 @@ final class CameraManager: NSObject, ObservableObject {
             }
             self.currentCaptureID = settings.uniqueID
             self.pendingStill = nil
+            self.pendingGainMapImage = nil
+            self.pendingCaptureHDR = hdr
             self.pendingDepthImage = nil
             self.pendingPortraitMatteImage = nil
             self.pendingRawData = nil
@@ -1949,8 +1957,10 @@ final class CameraManager: NSObject, ObservableObject {
                                     location: pendingLocation,
                                     depthImage: pendingDepthImage,
                                     portraitMatteImage: pendingPortraitMatteImage,
-                                    metadata: still.metadata)
+                                    metadata: still.metadata,
+                                    hdrGainMapImage: pendingGainMapImage)
         pendingStill = nil; pendingDepthImage = nil; pendingPortraitMatteImage = nil
+        pendingGainMapImage = nil
         pendingRawData = nil; pendingLiveURL = nil
         pendingLocation = nil; pendingCropAspect = nil
         pendingFreshCaptureAngle = nil
@@ -2150,6 +2160,31 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             }
             pendingPortraitMatteImage = matteImage
             BootLog.write("portrait matte received size=\(Int(matteImage.extent.width))x\(Int(matteImage.extent.height))")
+        }
+        // HDR gain map 提取：HEIF 默认解码只给 SDR 基底（ci），
+        // 高亮信息在辅助 gain map 里，旧管线 renderJPEG 直接丢掉，
+        // 故 HDR 开了屏幕也不高亮。提取后做与成片相同的方向兜底/
+        // 镜像变换，保存时随 HEIF 写回（FilmProcessor.renderHEIF）。
+        pendingGainMapImage = nil
+        if pendingCaptureHDR,
+           var gain = CIImage(data: data, options: [
+               .applyOrientationProperty: true,
+               .auxiliaryHDRGainMap: true]),
+           gain.extent.width > 0, gain.extent.height > 0 {
+            if (exifOrientation == nil || exifOrientation == 1),
+               ci.extent.width > ci.extent.height,
+               let fresh = pendingFreshCaptureAngle, fresh == 90 || fresh == 270 {
+                gain = gain.oriented(forExifOrientation: fresh == 90 ? 6 : 8)
+            }
+            if manualMirror {
+                gain = gain.transformed(
+                    by: CGAffineTransform(scaleX: -1, y: 1)
+                        .translatedBy(x: -gain.extent.width, y: 0))
+            }
+            pendingGainMapImage = gain
+            BootLog.write("hdr gain map \(Int(gain.extent.width))x\(Int(gain.extent.height)) base=\(Int(oriented.extent.width))x\(Int(oriented.extent.height))")
+        } else {
+            BootLog.write("hdr gain map absent hdrOn=\(pendingCaptureHDR)")
         }
         pendingStill = (data, oriented.extent.size, oriented, photo.metadata)
         finishIfReady()

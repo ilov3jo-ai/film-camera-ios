@@ -652,6 +652,19 @@ final class StyleThumbnailCache {
             var itemAdj = thumbAdj
             itemAdj.strength = item.defaultStrength
             let lut = item.cubeName.flatMap { cubeCache[$0] }
+            // gain map 按基底裁切比例同步裁切，保持与成片对齐
+            var gainMap = capture.hdrGainMapImage
+            if let gain = gainMap, base.extent != capture.orientedImage.extent {
+                let sx = gain.extent.width / capture.orientedImage.extent.width
+                let sy = gain.extent.height / capture.orientedImage.extent.height
+                let e = base.extent
+                gainMap = gain.cropped(to: CGRect(
+                    x: (e.origin.x - capture.orientedImage.extent.origin.x) * sx
+                        + gain.extent.origin.x,
+                    y: (e.origin.y - capture.orientedImage.extent.origin.y) * sy
+                        + gain.extent.origin.y,
+                    width: e.width * sx, height: e.height * sy))
+            }
             let processed = FilmProcessor.shared.process(
                 image, stock: item, adj: itemAdj, cubeLUT: lut, seed: 7)
             if let cg = FilmProcessor.shared.context.createCGImage(
@@ -2182,8 +2195,11 @@ struct ContentView: View {
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
                 seed: CGFloat.random(in: 0...100), depth: capture.depthImage, portraitMatte: capture.portraitMatteImage)
             // 导出像素 = 裁切后原图尺寸（水印绘制 scale=1，见 MarkExportRenderer）
-            guard let jpeg = MarkExportRenderer.jpeg(processed: processed,
-                                                     adj: currentAdj)
+            // HDR 优先 HEIF+gain map（屏幕高亮），失败回退 JPEG
+            guard let jpeg = FilmProcessor.shared.renderHEIF(
+                    processed, gainMap: gainMap, adj: currentAdj)
+                ?? MarkExportRenderer.jpeg(processed: processed,
+                                           adj: currentAdj)
             else {
                 await MainActor.run { showToast("保存失败，请重试") }
                 return
@@ -4108,7 +4124,13 @@ struct FilmPreviewView: UIViewRepresentable {
         view.framebufferOnly = false
         // bgra8Unorm（非 _srgb）：CIContext 以显式 sRGB 渲染写入，
         // 数值即 sRGB 编码原样显示；用 _srgb 会二次 gamma 洗淡色彩。
-        view.colorPixelFormat = .bgra8Unorm
+        // rgba16Float + EDR layer：视频 HLG 帧高亮能冲出 SDR 白，
+        // 旧 bgra8Unorm 把预览钳在 SDR，屏幕不高亮（录制文件本身
+        // 是 Dolby Vision）。拍照/胶片预览仍按 sRGB 渲染不变。
+        view.colorPixelFormat = .rgba16Float
+        if let metalLayer = view.layer as? CAMetalLayer {
+            metalLayer.wantsExtendedDynamicRangeContent = true
+        }
         view.depthStencilPixelFormat = .invalid
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         view.isPaused = false
@@ -4130,6 +4152,12 @@ struct FilmPreviewView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UIView, context: Context) {
+        // 视频直通走 extended linear P3 显示 HLG 高亮；拍照走 sRGB
+        if let metalLayer = view.layer as? CAMetalLayer {
+            metalLayer.colorspace = rawPreview
+                ? CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+                : FilmProcessor.sRGBSpace
+        }
         if let mtk = view as? MTKView, mtk.preferredFramesPerSecond != 60 {
             mtk.preferredFramesPerSecond = 60
         }
@@ -4239,7 +4267,11 @@ struct FilmPreviewView: UIViewRepresentable {
             guard scale.isFinite, scale > 0 else { return }
             FilmProcessor.shared.context.render(
                 placed, to: drawable.texture, commandBuffer: commandBuffer,
-                bounds: target, colorSpace: FilmProcessor.sRGBSpace)
+                bounds: target,
+                colorSpace: rawPreview
+                    ? (CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+                        ?? FilmProcessor.sRGBSpace)
+                    : FilmProcessor.sRGBSpace)
             if n <= 3 {
                 commandBuffer.addCompletedHandler { buffer in
                     BootLog.write("draw #\(n) GPU completed status=\(buffer.status.rawValue) error=\(String(describing: buffer.error))")

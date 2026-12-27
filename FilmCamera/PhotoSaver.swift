@@ -42,6 +42,8 @@ enum PhotoSaver {
             maker["17"] = id
             props[kCGImagePropertyMakerAppleDictionary] = maker
             props[kCGImageDestinationLossyCompressionQuality] = 0.92
+            // 重编码默认丢 gain map（HDR 高亮随之消失），显式保留
+            props[kCGImageDestinationPreserveGainMap] = true
             CGImageDestinationAddImageFromSource(dest, source, index,
                                                  props as CFDictionary)
         }
@@ -287,6 +289,8 @@ enum PhotoSaver {
                 props[kCGImagePropertyGPSDictionary] = gps
             }
             props[kCGImageDestinationLossyCompressionQuality] = 0.92
+            // 重编码默认丢 gain map（HDR 高亮随之消失），显式保留
+            props[kCGImageDestinationPreserveGainMap] = true
             CGImageDestinationAddImageFromSource(dest, source, index,
                                                  props as CFDictionary)
         }

@@ -618,6 +618,40 @@ final class FilmProcessor {
         }
     }
 
+    /// 渲染 Adaptive HDR HEIF：SDR 基底（胶片处理后）+ 原始 gain map
+    /// 写回同一 HEIF，系统相册按 gain map 重建高亮（屏幕高亮）。
+    /// gain map 缺失/水印开启（绘制走 UIImage 会丢辅助图）/系统
+    /// 不支持时返回 nil，调用方回退 renderJPEG。
+    func renderHEIF(_ image: CIImage, gainMap: CIImage?,
+                    quality: CGFloat = 0.92,
+                    adj: FilmAdjustments) -> Data? {
+        guard let gainMap, adj.originalMode || adj.markStyle == .off else {
+            return nil
+        }
+        let extent = image.extent
+        guard extent.width > 0, extent.height > 0,
+              gainMap.extent.width > 0, gainMap.extent.height > 0
+        else { return nil }
+        // gain map 约为基底半分辨率，几何已在拍摄回调对齐；
+        // 这里只把原点归零，避免裁切后 origin 偏移错位
+        let gain = gainMap.transformed(by: CGAffineTransform(
+            translationX: -gainMap.extent.origin.x,
+            y: -gainMap.extent.origin.y))
+        var options: [CIImageRepresentationOption: Any] = [
+            CIImageRepresentationOption(
+                rawValue: kCGImageDestinationLossyCompressionQuality as String):
+                quality]
+        if #available(iOS 18.0, *) {
+            options[.hdrGainMapImage] = gain
+        } else {
+            return nil
+        }
+        let data = try? context.heifRepresentation(
+            of: image.cropped(to: extent), format: .RGBA8,
+            colorSpace: Self.sRGBSpace, options: options)
+        return (data?.isEmpty == false) ? data : nil
+    }
+
     /// 渲染为 JPEG Data（旧签名兼容：日期右下、水印左下，位置与旧版
     /// 一致；新 UI 请改用 renderJPEG(_:quality:adj:)）。
     func renderJPEG(_ image: CIImage, quality: CGFloat = 0.92,
