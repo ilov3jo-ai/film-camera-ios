@@ -269,6 +269,9 @@ final class FilmProcessor {
     private var previewMask: CIImage?
     private var previewMaskAt: TimeInterval = 0
     private var previewMaskBusy = false
+    /// 预览分割错误只记一次（成功后重置），防 8fps 刷日志；
+    /// 只在 previewMaskQueue 串行访问，无需额外锁。
+    private var previewMaskErrorLogged = false
     private let previewMaskQueue = DispatchQueue(
         label: "film.aperture.preview", qos: .userInitiated)
 
@@ -285,11 +288,14 @@ final class FilmProcessor {
         previewMaskLock.unlock()
         previewMaskQueue.async { [weak self] in
             defer {
-                // defer 内不许 return；self 已释放则无需清 busy
+                // defer 内不许 return，只做状态恢复；嵌套
+                // defer 保证 unlock 必执行、不重复解锁，
+                // 所有退出路径（guard 失败/无掩膜/成功）
+                // 都清 busy，previewMaskBusy 只在锁内改。
                 if let self {
                     self.previewMaskLock.lock()
+                    defer { self.previewMaskLock.unlock() }
                     self.previewMaskBusy = false
-                    self.previewMaskLock.unlock()
                 }
             }
             guard let self else { return }
@@ -304,25 +310,47 @@ final class FilmProcessor {
                     small, from: small.extent) else { return }
             let handler = VNImageRequestHandler(cgImage: cg, options: [:])
             var maskBuffer: CVPixelBuffer?
+            // 静物/通用主体：前景实例分割（iOS 17+，部署
+            // 目标 17.0）。错误与无实例分开处理：抛错记
+            // 日志（只记一次防刷屏）后降级人物分割；无
+            // 实例是正常无主体，同样降级、不记错误。
             if #available(iOS 17.0, *) {
                 let request = VNGenerateForegroundInstanceMaskRequest()
-                if (try? handler.perform([request])) != nil,
-                   let obs = request.results?.first,
-                   !obs.allInstances.isEmpty {
-                    maskBuffer = try? obs.generateScaledMaskForImage(
-                        forInstances: obs.allInstances, from: handler)
+                do {
+                    try handler.perform([request])
+                    if let obs = request.results?.first,
+                       !obs.allInstances.isEmpty {
+                        maskBuffer =
+                            try obs.generateScaledMaskForImage(
+                                forInstances: obs.allInstances,
+                                from: handler)
+                    }
+                } catch {
+                    if !self.previewMaskErrorLogged {
+                        self.previewMaskErrorLogged = true
+                        BootLog.write("preview foreground mask failed: \(error)")
+                    }
                 }
             }
             if maskBuffer == nil {
+                // 人物分割兜底（与前景实例分割是两套 API，
+                // 不混用）：前景无结果/失败时保人像预览。
                 let request = VNGeneratePersonSegmentationRequest()
                 request.qualityLevel = .balanced
                 request.outputPixelFormat =
                     kCVPixelFormatType_OneComponent8
-                if (try? handler.perform([request])) != nil {
+                do {
+                    try handler.perform([request])
                     maskBuffer = request.results?.first?.pixelBuffer
+                } catch {
+                    if !self.previewMaskErrorLogged {
+                        self.previewMaskErrorLogged = true
+                        BootLog.write("preview person mask failed: \(error)")
+                    }
                 }
             }
             guard let maskBuffer else { return }
+            self.previewMaskErrorLogged = false
             let mask = CIImage(cvPixelBuffer: maskBuffer)
             self.previewMaskLock.lock()
             self.previewMask = mask
@@ -452,10 +480,30 @@ final class FilmProcessor {
     }
 
     /// 掩膜/深度对齐成片 extent（原点归零 -> 缩放 -> 平移）。
+    /// 宽高比与成片不一致时先居中裁到成片宽高比再缩放，
+    /// 不非等比拉伸（拉伸会让主体保护/深度层整体错位）；
+    /// 正常同宽高比（深度/matte 与照片同画幅）不裁。
     private func alignedToExtent(_ img: CIImage,
                                  _ extent: CGRect) -> CIImage? {
-        let e = img.extent
-        guard e.width > 0, e.height > 0 else { return nil }
+        var img = img
+        var e = img.extent
+        guard e.width > 0, e.height > 0,
+              extent.width > 0, extent.height > 0 else { return nil }
+        let imgAspect = e.width / e.height
+        let targetAspect = extent.width / extent.height
+        if abs(imgAspect - targetAspect) / targetAspect > 0.02 {
+            let cropSize = imgAspect > targetAspect
+                ? CGSize(width: e.height * targetAspect,
+                         height: e.height)
+                : CGSize(width: e.width,
+                         height: e.width / targetAspect)
+            img = img.cropped(to: CGRect(
+                x: e.midX - cropSize.width / 2,
+                y: e.midY - cropSize.height / 2,
+                width: cropSize.width, height: cropSize.height))
+            e = img.extent
+            guard e.width > 0, e.height > 0 else { return nil }
+        }
         return img.transformed(by: CGAffineTransform(
             translationX: -e.origin.x, y: -e.origin.y))
             .transformed(by: CGAffineTransform(

@@ -427,6 +427,9 @@ final class CameraManager: NSObject, ObservableObject {
     /// 8.4 分开判定，不再一个 Bool 包打天下。DV 只在
     /// HLG 色彩空间 + 10-bit format 同时满足时声明，
     /// isVideoHDRSupported 单独为真不声明 HLG/DV。
+    /// 本项目自定义枚举（AVFoundation 无 VideoHDRMode
+    /// 类型，勿与系统类型混淆）；声明、bestCandidate
+    /// 返回值与全部调用处统一用此类型，不做强转。
     enum VideoHDRMode { case sdr, hlg, dolbyVision84 }
     private var queueVideoHDRMode: VideoHDRMode = .sdr
     /// 当前档位 format 是否真支持（帧率硬筛选结果）：
@@ -1160,9 +1163,21 @@ final class CameraManager: NSObject, ObservableObject {
         // AVSemanticSegmentationMatte.MatteType 无 .person
         // （只有 hair/skin/teeth/glasses/sky）；人物主体抠图
         // 是 portraitEffectsMatte（上行已开）。语义 matte
-        // 只是局部区域，拿来当主体保护会误虚脸/身体，
-        // 故不启用、不兜底。
-        photoOutput.enabledSemanticSegmentationMatteTypes = []
+        // 是局部区域，不能单独当主体掩膜（会误虚身体），
+        // 但 hair/skin/teeth/glasses 并入 portrait matte
+        // 可补发丝/皮肤/眼镜边缘保护（回调取最大值合并，
+        // 无 portrait 时只在有深度路径作保护、不单独成掩膜）。
+        // 只启用设备实际 available 的有用类型，sky 与主体
+        // 保护无关不启用；光圈关恒空不占资源。不支持的
+        // 类型自动降级跳过，不影响拍照。
+        let usefulSemantic: [AVSemanticSegmentationMatte.MatteType] =
+            [.hair, .skin, .teeth, .glasses]
+        photoOutput.enabledSemanticSegmentationMatteTypes = wantDepth
+            ? usefulSemantic.filter {
+                photoOutput.availableSemanticSegmentationMatteTypes
+                    .contains($0)
+            }
+            : []
         applyConnectionSettings()
         applyStabilization(probeLevel, notify: false, quiet: true)
         // 关键：supported 反映已提交的管线。旧版在 begin/commit
@@ -2225,9 +2240,24 @@ final class CameraManager: NSObject, ObservableObject {
             settings.isPortraitEffectsMatteDeliveryEnabled =
                 wantDepth
                 && self.photoOutput.isPortraitEffectsMatteDeliveryEnabled
+            // matte 只取来虚化、不嵌入文件：embeds 恒关。
+            // 尤其 portrait matte 嵌入要求深度也嵌入，深度
+            // embeds 已关时若此处默认开，系统校验可能把
+            // portrait 交付一并自动关掉（matte 拿不到）。
+            settings.embedsPortraitEffectsMatteInPhoto = false
+            settings.embedsSemanticSegmentationMattesInPhoto = false
+            // settings 语义类型恒为 output 已启用 ∩ available
+            // 的子集（超集会被系统校验拒绝/自动清空）；
+            // 光圈关恒空。output 层已按 available 过滤，
+            // 这里再交一次防 format 切换后 available 变化。
             settings.enabledSemanticSegmentationMatteTypes =
                 wantDepth
                 ? self.photoOutput.enabledSemanticSegmentationMatteTypes
+                    .filter {
+                        self.photoOutput
+                            .availableSemanticSegmentationMatteTypes
+                            .contains($0)
+                    }
                 : [AVSemanticSegmentationMatte.MatteType]()
             BootLog.write("capture aperture=\(self.apertureValue) depth=\(settings.isDepthDataDeliveryEnabled) matte=\(settings.isPortraitEffectsMatteDeliveryEnabled) semantic=\(settings.enabledSemanticSegmentationMatteTypes.count)")
             if self.expectingLive {
@@ -2518,10 +2548,20 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         FilmProcessor.shared.registerHDRGainMap(
             pendingGainMapImage, baseExtent: oriented.extent,
             headroom: pendingHDRHeadroom)
-        // 光圈深度/抠图提取：与 gain map 同方向兜底/镜像变换。
-        // 深度转视差 Float32；抠图只用 portraitEffectsMatte
-        // （语义 MatteType 无 person，见 probe 处注释）。
+        // 光圈深度/抠图提取：辅助图与照片像素同为存储方向，
+        // 照片已按 EXIF 转正（applyOrientationProperty），
+        // 深度/portrait/语义 matte 必须同样 applyingExif-
+        // Orientation 转正才对齐（Apple AVCam 同款做法；
+        // 旧版只做方向兜底，EXIF=6/8 时 matte 横置被拉伸
+        // 到竖图 extent，主体保护整体错位）。EXIF=1/缺失
+        // （连接已旋转像素）时不转，再走下方兜底/镜像，
+        // 与 oriented 的变换链保持一致、不双转。
         pendingDepthImage = nil; pendingMatteImage = nil
+        let auxOrientation = exifOrientation.flatMap {
+            (1...8).contains($0)
+                ? CGImagePropertyOrientation(rawValue: UInt32($0))
+                : nil
+        }
         func orientAux(_ aux: CIImage) -> CIImage {
             var a = aux
             if (exifOrientation == nil || exifOrientation == 1),
@@ -2538,16 +2578,72 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             return a
         }
         if let depth = photo.depthData {
-            let disparity = depth.converting(
+            var disparity = depth.converting(
                 toDepthDataType: kCVPixelFormatType_DisparityFloat32)
+            if let auxOrientation, auxOrientation != .up {
+                disparity = disparity.applyingExifOrientation(
+                    auxOrientation)
+            }
             pendingDepthImage = orientAux(
                 CIImage(cvPixelBuffer: disparity.depthDataMap))
         }
-        if let matte = photo.portraitEffectsMatte {
+        if var matte = photo.portraitEffectsMatte {
+            if let auxOrientation, auxOrientation != .up {
+                matte = matte.applyingExifOrientation(auxOrientation)
+            }
             pendingMatteImage = orientAux(
                 CIImage(cvPixelBuffer: matte.mattingImage))
         }
-        BootLog.write("aperture aux depth=\(pendingDepthImage != nil) matte=\(pendingMatteImage != nil)")
+        // 语义 matte（hair/skin/teeth/glasses）逐像素取
+        // 最大值并入主体保护：补 portrait matte 发丝/皮肤
+        // 边缘。无 portrait 时仅深度路径可用（只压 CoC
+        // 保护局部，不单独生成伪 CoC 掩膜误虚身体）；
+        // 无深度又无 portrait 时不用，静物走预览 Vision
+        // 前景分割、成片深度路径，不混为一谈。
+        var semanticMerged = 0
+        if pendingMatteImage != nil || pendingDepthImage != nil {
+            for type in [AVSemanticSegmentationMatte.MatteType.hair,
+                         .skin, .teeth, .glasses] {
+                guard var semantic =
+                        photo.semanticSegmentationMatte(for: type)
+                else { continue }
+                if let auxOrientation, auxOrientation != .up {
+                    semantic = semantic.applyingExifOrientation(
+                        auxOrientation)
+                }
+                var semImage = orientAux(
+                    CIImage(cvPixelBuffer: semantic.mattingImage))
+                if let base = pendingMatteImage {
+                    // 尺寸不一致时先等比对齐 base extent 再
+                    // 取最大值，防合成 extent 漂移/错位
+                    if semImage.extent != base.extent,
+                       semImage.extent.width > 0,
+                       semImage.extent.height > 0 {
+                        semImage = semImage.transformed(
+                            by: CGAffineTransform(
+                                translationX: -semImage.extent.origin.x,
+                                y: -semImage.extent.origin.y))
+                            .transformed(by: CGAffineTransform(
+                                scaleX: base.extent.width
+                                    / semImage.extent.width,
+                                y: base.extent.height
+                                    / semImage.extent.height))
+                            .transformed(by: CGAffineTransform(
+                                translationX: base.extent.origin.x,
+                                y: base.extent.origin.y))
+                            .cropped(to: base.extent)
+                    }
+                    pendingMatteImage = semImage.applyingFilter(
+                        "CIMaximumCompositing",
+                        parameters: [kCIInputBackgroundImageKey: base])
+                        .cropped(to: base.extent)
+                } else {
+                    pendingMatteImage = semImage
+                }
+                semanticMerged += 1
+            }
+        }
+        BootLog.write("aperture aux depth=\(pendingDepthImage != nil) matte=\(pendingMatteImage != nil) semanticMerged=\(semanticMerged) exif=\(String(describing: exifOrientation)) depthSize=\(pendingDepthImage.map { "\(Int($0.extent.width))x\(Int($0.extent.height))" } ?? "-") matteSize=\(pendingMatteImage.map { "\(Int($0.extent.width))x\(Int($0.extent.height))" } ?? "-") photoSize=\(Int(oriented.extent.width))x\(Int(oriented.extent.height))")
         pendingStill = (data, oriented.extent.size, oriented, photo.metadata)
         finishIfReady()
     }
