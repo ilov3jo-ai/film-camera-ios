@@ -145,6 +145,7 @@ struct EditView: View {
                 VStack(spacing: spacing) {
                     // 取消/保存独立行，与图片错开不压图
                     topBar
+                        .zIndex(20)
                         .frame(height: 46)
                         .padding(.horizontal, 4)
                         .padding(.top, imageTopOffset)
@@ -170,6 +171,9 @@ struct EditView: View {
             scheduleRender()
         }
         .onChange(of: adj) { _, _ in scheduleRender() }
+        .onChange(of: panelTab) { _, tab in
+            if tab != .style { showsPalette = false }
+        }
         .onChange(of: adj.grain) { _, newValue in
             let linked = 0.3 + 0.5 * min(max(newValue, 0), 1)
             if abs(adj.grainSize - linked) > 0.001 { adj.grainSize = linked }
@@ -197,7 +201,8 @@ struct EditView: View {
                         dismiss()
                     }
                 } label: {
-                    Text("取消").font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
+                    Text(showsPalette && panelTab == .style ? "返回" : "取消")
+                        .font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
                         .lineLimit(1)
                         .frame(width: 68, height: 38)
                         .contentShape(Capsule())
@@ -240,6 +245,25 @@ struct EditView: View {
                 PalettePadView(adj: $adj, compact: true)
                     .frame(maxWidth: .infinity)
                     .frame(height: height)
+                    .overlay(alignment: .topTrailing) {
+                        Button {
+                            withAnimation(.tapSelect) { showsPalette = false }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(Color.appPrimaryText)
+                                .frame(width: 32, height: 32)
+                                .liquidGlass(cornerRadius: 999, interactive: true)
+                        }
+                        .padding(8)
+                        .accessibilityLabel("返回风格列表")
+                    }
+                    .gesture(DragGesture(minimumDistance: 30).onEnded { value in
+                        if value.translation.height > 50,
+                           value.translation.height > abs(value.translation.width) {
+                            withAnimation(.tapSelect) { showsPalette = false }
+                        }
+                    })
                     .transition(.opacity.combined(
                         with: .move(edge: .bottom)))
             } else {
@@ -1369,16 +1393,16 @@ private struct AlbumThumbnailView: View {
             .task(id: url.path) {
                 let target = url
                 if let cached = AlbumImageCache.image(url: target,
-                                                      maxPixelSize: 420) {
+                                                      maxPixelSize: 360) {
                     image = cached
                 } else if image == nil {
                     let loaded = await Task.detached(priority: .utility) {
                         ExportImageNormalizer.downsampledImage(
-                            url: target, maxPixelSize: 420)
+                            url: target, maxPixelSize: 360)
                     }.value
                     if let loaded {
                         AlbumImageCache.store(loaded, url: target,
-                                              maxPixelSize: 420)
+                                              maxPixelSize: 360)
                     }
                     image = loaded
                 }
@@ -1618,6 +1642,17 @@ private struct PhotoViewerView: View {
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
                 .accessibilityLabel("照片信息（也可上滑打开）")
+                Button(role: .destructive) {
+                    showDeleteConfirm = true
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.red)
+                        .frame(width: 40, height: 40)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .disabled(currentURL == nil)
+                .accessibilityLabel("删除这张照片")
                 if urls.count > 1 {
                     Text("\(currentIndex + 1) / \(urls.count)")
                         .font(.caption.bold().monospacedDigit())
@@ -1636,7 +1671,7 @@ private struct PhotoViewerView: View {
                     .liquidGlass(cornerRadius: 999)
                     .padding(.bottom, 10)
             }
-            HStack(spacing: 12) {
+            HStack {
                 Button {
                     exportToSystem()
                 } label: {
@@ -1654,17 +1689,7 @@ private struct PhotoViewerView: View {
                 }
                 .disabled(isExporting || currentURL == nil)
                 .accessibilityLabel("保存")
-                Button(role: .destructive) {
-                    showDeleteConfirm = true
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(.red)
-                        .frame(width: 50, height: 50)
-                        .liquidGlass(cornerRadius: 999, interactive: true)
-                }
-                .disabled(currentURL == nil)
-                .accessibilityLabel("删除这张照片")
+                Spacer()
                 Button {
                     if let currentURL { onEdit(currentURL) }
                 } label: {

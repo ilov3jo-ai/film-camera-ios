@@ -23,16 +23,16 @@ extension Color {
 extension Animation {
     /// 点选选中态过渡：短弹簧，落定干脆不拖泥带水
     static var tapSelect: Animation {
-        .spring(response: 0.32, dampingFraction: 0.86)
+        .spring(response: 0.26, dampingFraction: 0.88)
     }
     /// 面板/菜单呼出收起（与玻璃形变同一节奏）
     static var panelSpring: Animation {
-        .spring(response: 0.45, dampingFraction: 0.82)
+        .spring(response: 0.34, dampingFraction: 0.86)
     }
     /// 整页呈现（相册/编辑/设置/样片）：系统呈现动画之上再叠一层
     /// 淡入+轻微上浮落定，页面内容不再硬切出现
     static var pageSpring: Animation {
-        .spring(response: 0.52, dampingFraction: 0.88)
+        .spring(response: 0.38, dampingFraction: 0.9)
     }
 }
 
@@ -1810,9 +1810,9 @@ enum CaptureAspect: CaseIterable, Equatable {
     }
 }
 
-/// 拍摄模式：视频（原始录制）/ 照片（胶片）/ 人像（占位）
+/// 拍摄模式：视频（原始录制）/ 照片（胶片）/ Live（防抖+滤镜）
 enum CaptureMode: String, CaseIterable {
-    case video = "视频", photo = "照片", portrait = "人像"
+    case video = "视频", photo = "照片", live = "Live"
 }
 
 /// 取景框顶部按钮的二级菜单（防抖/闪光/Live/画幅/格式像素/HDR/常亮灯/视频格式）：
@@ -1865,18 +1865,10 @@ struct ContentView: View {
     @State private var controlExpanded = false
     /// 顶栏二级菜单（一次只开一个，见 TopMenu）
     @State private var topMenu: TopMenu?
-    /// 拍摄模式（视频=原始录制不套胶片；照片=胶片；人像占位）
+    /// 拍摄模式（视频=原始录制；照片=胶片；Live=防抖滤镜相机）
     @State private var captureMode: CaptureMode = .photo
     /// ƒ 光圈滑杆面板
     @State private var showAperturePanel = false
-
-    /// 照片 Live 防抖不可用（CameraManager 穷尽 format 搜索后发布）：
-    /// 隐藏顶栏防抖图标/控制，不拿 actualStabilization==.off 猜测
-    /// ——关档与不可用是两回事。只管照片模式：视频防抖在视频
-    /// 格式菜单内，不受此标记影响、照常显示可选。
-    private var photoLiveStabilizationUnavailable: Bool {
-        captureMode != .video && camera.liveStabilizationUnavailable
-    }
 
     /// 任一菜单/面板打开：底部主界面控件整体隐藏，防透底重合（Fu 反馈）
     private var anyPanelOpen: Bool {
@@ -1947,6 +1939,8 @@ struct ContentView: View {
     /// 倒计时剩余秒数（nil=未在倒计时）
     @State private var countdownRemaining: Int?
     @State private var countdownTask: Task<Void, Never>?
+    @State private var livePressTask: Task<Void, Never>?
+    @State private var livePressTriggered = false
     /// 收藏状态源（与风格条共用同一实例，星标一改相机条立即置顶刷新）
     @ObservedObject private var favorites = FavoriteStocksStore.shared
 
@@ -1985,6 +1979,7 @@ struct ContentView: View {
             .onAppear { handleAppear() }
             .onChange(of: stock.id) { _, _ in
                 adj.strength = stock.defaultStrength
+                camera.setLiveFilter(stock: stock, adj: adj, cubeLUT: cubeLUT)
                 // 颗粒只认质感「颗粒」按钮：切风格不自动开颗粒
                 showToast("\(stock.cameraName) · \(stock.name)")
             }
@@ -2006,6 +2001,12 @@ struct ContentView: View {
             }
             .onChange(of: adj.sharpeningEnabled) { _, v in
                 camera.setOriginalMode(adj.originalMode, sharpeningEnabled: v)
+            }
+            .onChange(of: adj) { _, _ in
+                camera.setLiveFilter(stock: stock, adj: adj, cubeLUT: cubeLUT)
+            }
+            .onChange(of: cubeCache.count) { _, _ in
+                camera.setLiveFilter(stock: stock, adj: adj, cubeLUT: cubeLUT)
             }
             .onChange(of: adj.aperture) { _, v in
                 camera.setAperture(v)
@@ -2572,8 +2573,8 @@ struct ContentView: View {
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
                 seed: CGFloat.random(in: 0...100), depth: capture.depthImage, portraitMatte: capture.portraitMatteImage, hairMatte: capture.hairMatteImage, glassesMatte: capture.glassesMatteImage,
                 focusPoint: capture.focusPoint)
-            // gain map 按基底裁切比例同步裁切，保持与成片对齐
-            var gainMap = capture.hdrGainMapImage
+            // gain map 同步裁切；HDR 关不写、开必保留
+            var gainMap = hdrOn ? capture.hdrGainMapImage : nil
             if let gain = gainMap, base.extent != capture.orientedImage.extent,
                capture.orientedImage.extent.width > 0,
                capture.orientedImage.extent.height > 0 {
@@ -2720,21 +2721,17 @@ struct ContentView: View {
     }
 
     private var stabilizationMenuCard: some View {
-        let liveGate = captureMode != .video && !camera.livePhotoEnabled
-        return menuCard(.stabilization, title: "防抖",
-                        note: liveGate ? "照片模式 Live 开启后防抖生效"
-                            : captureMode == .video ? "视频防抖恒生效，4K 60 最高二级"
-                            : "Live 开启中，防抖生效") {
+        menuCard(.stabilization, title: "防抖",
+                 note: captureMode == .live
+                    ? "Live 相机防抖恒生效，片段与静图同滤镜"
+                    : "视频防抖恒生效，4K 60 最高二级，4K 120 关闭") {
             menuSegments {
                 ForEach(LiveStabilizationLevel.allCases) { level in
                     segmentButton(level.label,
-                                  selected: !liveGate && camera.stabilization == level) {
+                                  selected: camera.stabilization == level) {
                         camera.setStabilization(level)
-                        showToast("防抖 \(level.label)")
                         closeTopMenu()
                     }
-                    .disabled(liveGate)
-                    .opacity(liveGate ? 0.35 : 1)
                 }
             }
         }
@@ -2761,7 +2758,7 @@ struct ContentView: View {
 
     private var liveMenuCard: some View {
         menuCard(.live, title: "Live Photo",
-                 note: "开启后照片防抖才生效") {
+                 note: "照片 Live；带防抖去 Live 模式拍") {
             menuSegments {
                 segmentButton("关闭", selected: !camera.livePhotoEnabled) {
                     camera.setLivePhotoEnabled(false)
@@ -2841,8 +2838,11 @@ struct ContentView: View {
     }
 
     private var videoFormatMenuCard: some View {
-        menuCard(.videoFormat, title: "视频格式",
-                 note: "原始相机录制，不套胶片滤镜和颗粒；视频防抖恒生效，4K 60 最高二级") {
+        menuCard(.videoFormat,
+                 title: captureMode == .live ? "Live 格式" : "视频格式",
+                 note: captureMode == .live
+                    ? "防抖恒生效，滤镜烘入片段；点按照片，长按 Live"
+                    : "原始相机录制，不套滤镜；4K 60 防抖最高二级，4K 120 防抖关闭") {
             VStack(alignment: .leading, spacing: 10) {
                 menuSegments {
                     ForEach([VideoFormatOption.hd30, .hd60]) { option in
@@ -2854,12 +2854,14 @@ struct ContentView: View {
                     }
                 }
                 menuSegments {
-                    ForEach([VideoFormatOption.uhd30, .uhd60]) { option in
+                    ForEach([VideoFormatOption.uhd30, .uhd60, .uhd120]) { option in
                         segmentButton(option.label,
                                       selected: camera.videoFormat == option) {
                             camera.setVideoFormat(option)
                             closeTopMenu()
                         }
+                        .disabled(captureMode == .live && option == .uhd120)
+                        .opacity(captureMode == .live && option == .uhd120 ? 0.35 : 1)
                     }
                 }
                 // 视频防抖收进视频格式菜单（顶栏不再单放防抖按钮）；
@@ -2868,11 +2870,16 @@ struct ContentView: View {
                     .foregroundStyle(Color.appPrimaryText.opacity(0.65))
                 menuSegments {
                     ForEach(LiveStabilizationLevel.allCases) { level in
+                        let greyed = captureMode == .video
+                            && camera.videoFormat == .uhd120
                         segmentButton(level.label,
-                                      selected: camera.stabilization == level) {
+                                      selected: greyed
+                                        ? level == .off
+                                        : camera.stabilization == level) {
                             camera.setStabilization(level)
-                            showToast("防抖 \(level.label)")
                         }
+                        .disabled(greyed)
+                        .opacity(greyed ? 0.35 : 1)
                     }
                 }
             }
@@ -2889,7 +2896,19 @@ struct ContentView: View {
 
     private var topBar: some View {
         HStack(spacing: 0) {
-            if captureMode == .video {
+            if captureMode == .live {
+                // Live 顶栏只留防抖 / 格式 / 设置（Fu 构思）
+                stabilizationTopButton
+                    .transition(.opacity)
+                Spacer()
+                if camera.isLiveSynthesizing {
+                    Text("合成中").font(.caption.bold())
+                        .foregroundStyle(Color.sunset)
+                        .transition(.opacity)
+                }
+                videoFormatTopButton
+                    .transition(.opacity)
+            } else if captureMode == .video {
                 // 视频顶栏：闪光灯常亮 + 视频格式；不显示拍照的 Live/画幅/HEIF/HDR
                 torchTopButton
                     .transition(.opacity)
@@ -2912,14 +2931,7 @@ struct ContentView: View {
                 // HDR 图标紧跟闪光灯后边（Fu 2026-12-27）
                 hdrTopButton
                 liveTopButton
-                // 防抖紧跟 Live 图标后边（Fu 2026-12-27）：Live 开
-                // 才显示，Live 关防抖关且隐藏，隐藏处不留空位、
-                // 后边按钮自动补位（HStack 条件视图不占宽）
-                if camera.livePhotoEnabled && !photoLiveStabilizationUnavailable {
-                    stabilizationTopButton
-                        .layoutPriority(1)
-                        .transition(.scale(scale: 0.6).combined(with: .opacity))
-                }
+                // 照片模式防抖不开、图标隐藏（Fu 定版）
                 aspectTopButton
                 formatTopButton
             }
@@ -2943,10 +2955,8 @@ struct ContentView: View {
     /// 防抖按钮：点开二级菜单选 关闭/一级/二级/三级。
     /// 照片模式 Live 开才生效（Live 关显示关闭，菜单内说明）；视频恒生效。
     private var stabilizationTopButton: some View {
-        let liveGate = captureMode != .video && !camera.livePhotoEnabled
         // 图标显示实际生效档（封顶/降级后如实显示，不拿偏好档冒充）
-        let level = liveGate ? LiveStabilizationLevel.off
-            : camera.actualStabilization
+        let level = camera.actualStabilization
         return Button {
             toggleTopMenu(.stabilization)
         } label: {
@@ -3330,14 +3340,18 @@ struct ContentView: View {
             if camera.state == .running {
                 FilmPreviewView(camera: camera, stock: stock,
                                 adj: previewAdj, cubeLUT: cubeLUT,
-                                zebra: showZebra && captureMode != .video
+                                zebra: showZebra && captureMode == .photo
                                     && !adj.originalMode && !holdOriginal,
                                 // 取景框原生：视频直通原帧；原片直通，但光圈
                                 // 虚化开启时走管线，取景实时看出虚化变化；
                                 // 按住看原图时长按直通，松手恢复模拟
                                 rawPreview: captureMode == .video || holdOriginal
-                                    || (adj.originalMode && adj.aperture >= 7.9),
-                                focusPoint: focusImagePoint)
+                                    || (captureMode == .photo && adj.originalMode
+                                        && adj.aperture >= 7.9),
+                                focusPoint: focusImagePoint,
+                                hdrPreview: camera.hdrEnabled
+                                    && captureMode != .video,
+                                reducedPreview: anyPanelOpen)
                 // Equatable：参数没变时 SwiftUI 整棵跳过，
                 // 不再因无关状态发布反复 updateUIView
                 .equatable()
@@ -3493,7 +3507,7 @@ struct ContentView: View {
             .onEnded { _ in pinchBaseZoom = nil })
         .simultaneousGesture(DragGesture(minimumDistance: 40)
             .onEnded { value in
-                if value.translation.height < -60 && !showFilmDrawer && captureMode == .photo {
+                if value.translation.height < -60 && !showFilmDrawer && captureMode != .video {
                     openFilmDrawer()
                     Haptics.impact(.light)
                 }
@@ -3634,8 +3648,10 @@ struct ContentView: View {
 
     private var shutterRow: some View {
         HStack {
-            // ƒ 光圈按钮（仿原生景深）：图标缩小居中，点按呼出光圈滑杆。
-            // 胶片风格改由取景上滑 / 六点菜单进入，不与菜单内容重复。
+            // ƒ 光圈只在照片档（Live/视频占位保快门居中）
+            if captureMode != .photo {
+                Color.clear.frame(width: 58, height: 58)
+            } else {
             Button {
                 withAnimation(glassSpring) {
                     showFilmDrawer = false
@@ -3656,11 +3672,14 @@ struct ContentView: View {
                     .liquidGlass(cornerRadius: 999, interactive: true)
             }
             .accessibilityLabel("光圈 \(String(format: "ƒ/%.1f", adj.aperture))")
+            }
 
             Spacer()
             // 大快门：照片=白圆，视频=红圆录制键（录制中变方块）
             Button {
-                if captureMode == .video {
+                if captureMode == .live {
+                    // 点按/长按由下方手势区分，Button 本身不触发
+                } else if captureMode == .video {
                     camera.toggleRecording()
                 } else if countdownRemaining != nil {
                     // 倒计时中再点快门 = 取消定时
@@ -3684,6 +3703,12 @@ struct ContentView: View {
                         } else {
                             Circle().fill(.red).frame(width: 62, height: 62)
                         }
+                    } else if captureMode == .live {
+                        // Live 橙圈快门（Fu 构思）：点按照片长按 Live
+                        Circle().fill(.white).frame(width: 64, height: 64)
+                            .overlay(Circle().strokeBorder(
+                                Color.sunset, lineWidth: 5)
+                                .frame(width: 64, height: 64))
                     } else {
                         Circle().fill(.white).frame(width: 64, height: 64)
                     }
@@ -3696,7 +3721,35 @@ struct ContentView: View {
             .opacity(camera.state == .running && !camera.isCapturing ? 1 : 0.45)
             .accessibilityLabel(captureMode == .video
                                 ? (camera.isRecording ? "停止录制" : "开始录制")
-                                : "快门")
+                                : captureMode == .live
+                                ? "Live 快门，点按照片长按 Live" : "快门")
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        guard captureMode == .live,
+                              livePressTask == nil,
+                              !camera.isCapturing else { return }
+                        livePressTriggered = false
+                        livePressTask = Task {
+                            try? await Task.sleep(nanoseconds: 400_000_000)
+                            guard !Task.isCancelled else { return }
+                            await MainActor.run {
+                                livePressTriggered = true
+                                Haptics.impact(.medium)
+                                camera.captureLivePhoto()
+                            }
+                        }
+                    }
+                    .onEnded { _ in
+                        guard captureMode == .live else { return }
+                        livePressTask?.cancel()
+                        livePressTask = nil
+                        if !livePressTriggered, !camera.isCapturing {
+                            Haptics.impact(.medium)
+                            camera.captureLiveStill()
+                        }
+                        livePressTriggered = false
+                    })
 
             Spacer()
             // 六点按钮：胶片/质感面板。视频模式原始录制不套滤镜，隐藏此钮占位
@@ -3769,7 +3822,7 @@ struct ContentView: View {
             }
             .accessibilityLabel("相册")
 
-            // 模式胶囊：视频=原始录制，照片=胶片，人像占位
+            // 模式胶囊：视频 / 照片 / Live
             HStack(spacing: 2) {
                 ForEach(CaptureMode.allCases, id: \.self) { mode in
                     Button {
@@ -3786,7 +3839,7 @@ struct ContentView: View {
                             .scaleEffect(captureMode == mode ? 1.04 : 1)
                     }
                     .animation(.tapSelect, value: captureMode)
-                    .disabled(camera.isRecording && mode != .video)
+                    .disabled((camera.isRecording && mode != .video) || camera.isLiveSynthesizing)
                 }
             }
             .padding(4)
@@ -3813,12 +3866,7 @@ struct ContentView: View {
 
     private func switchMode(_ mode: CaptureMode) {
         guard mode != captureMode else { return }
-        if mode == .portrait {
-            Haptics.impact(.light)
-            showToast("人像模式即将推出，先用照片拍胶片")
-            return
-        }
-        guard !camera.isRecording else {
+        guard !camera.isRecording, !camera.isLiveSynthesizing else {
             showToast("录制中，先停止录制再切换")
             return
         }
@@ -3831,8 +3879,12 @@ struct ContentView: View {
             topMenu = nil
             showAperturePanel = false
         }
-        camera.setVideoMode(mode == .video)
-        showToast(mode == .video ? "视频模式：原始录制，不套模拟" : "照片模式：相机模拟")
+        camera.setLiveFilter(stock: stock, adj: adj, cubeLUT: cubeLUT)
+        switch mode {
+        case .video: camera.setVideoMode(true)
+        case .live: camera.setLiveMode(true)
+        case .photo: camera.setVideoMode(false)
+        }
     }
 
     private var placeholder: some View {
@@ -4618,16 +4670,19 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
     var rawPreview: Bool = false
     /// 点按对焦点（成片归一化）：光圈预览虚化焦点平面
     var focusPoint: CGPoint? = nil
+    var hdrPreview: Bool = false
+    var reducedPreview: Bool = false
 
     static func == (lhs: FilmPreviewView, rhs: FilmPreviewView) -> Bool {
         lhs.camera === rhs.camera
             && lhs.stock == rhs.stock
             && lhs.adj == rhs.adj
-            && lhs.cubeLUT?.dimension == rhs.cubeLUT?.dimension
-            && lhs.cubeLUT?.data.count == rhs.cubeLUT?.data.count
+            && lhs.cubeLUT?.id == rhs.cubeLUT?.id
             && lhs.zebra == rhs.zebra
             && lhs.rawPreview == rhs.rawPreview
             && lhs.focusPoint == rhs.focusPoint
+            && lhs.hdrPreview == rhs.hdrPreview
+            && lhs.reducedPreview == rhs.reducedPreview
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -4661,7 +4716,9 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
         view.preferredFramesPerSecond = 60
         context.coordinator.apply(stock: stock, adj: adj, cubeLUT: cubeLUT,
                                   zebra: zebra, rawPreview: rawPreview,
-                                  focusPoint: focusPoint)
+                                  focusPoint: focusPoint,
+                                  hdrPreview: hdrPreview,
+                                  reducedPreview: reducedPreview)
         // 初始 colorspace 在这里设好：updateUIView 只在 rawPreview
         // 变化时重设，若以视频直通状态重建预览也不能漏设
         if let metalLayer = view.layer as? CAMetalLayer {
@@ -4683,7 +4740,8 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
         // colorspace 只在直通/胶片切换时重设，不逐次重渲染重建
         let rawChanged = context.coordinator.apply(
             stock: stock, adj: adj, cubeLUT: cubeLUT, zebra: zebra,
-            rawPreview: rawPreview, focusPoint: focusPoint)
+            rawPreview: rawPreview, focusPoint: focusPoint,
+            hdrPreview: hdrPreview, reducedPreview: reducedPreview)
         if rawChanged, let metalLayer = view.layer as? CAMetalLayer {
             // 视频直通走 extended linear P3 显示 HLG 高亮；拍照走 sRGB
             metalLayer.colorspace = rawPreview
@@ -4714,6 +4772,8 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
         private var zebra = false
         private var rawPreview = false
         private var focusPoint: CGPoint?
+        private var hdrPreview = false
+        private var reducedPreview = false
         /// 参数版本：任一预览参数真变时 +1，draw 据此判断
         /// 「同一帧是否需要重绘」（参数变了哪怕帧没变也要重绘）
         private var paramsVersion = 0
@@ -4730,6 +4790,8 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             let zebra: Bool
             let rawPreview: Bool
             let focusPoint: CGPoint?
+            let hdrPreview: Bool
+            let reducedPreview: Bool
             let frameCounter: Int
             let paramsVersion: Int
         }
@@ -4759,13 +4821,13 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
         @discardableResult
         func apply(stock: FilmStock, adj: FilmAdjustments, cubeLUT: CubeLUT?,
                    zebra: Bool, rawPreview: Bool,
-                   focusPoint: CGPoint?) -> Bool {
+                   focusPoint: CGPoint?, hdrPreview: Bool = false,
+                   reducedPreview: Bool = false) -> Bool {
             lock.lock()
             var changed = false
             if self.stock != stock { self.stock = stock; changed = true }
             if self.adj != adj { self.adj = adj; changed = true }
-            if self.cubeLUT?.dimension != cubeLUT?.dimension
-                || self.cubeLUT?.data.count != cubeLUT?.data.count {
+            if self.cubeLUT?.id != cubeLUT?.id {
                 self.cubeLUT = cubeLUT; changed = true
             }
             if self.zebra != zebra { self.zebra = zebra; changed = true }
@@ -4773,6 +4835,12 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             if rawChanged { self.rawPreview = rawPreview; changed = true }
             if self.focusPoint != focusPoint {
                 self.focusPoint = focusPoint; changed = true
+            }
+            if self.hdrPreview != hdrPreview {
+                self.hdrPreview = hdrPreview; changed = true
+            }
+            if self.reducedPreview != reducedPreview {
+                self.reducedPreview = reducedPreview; changed = true
             }
             if changed { paramsVersion += 1 }
             lock.unlock()
@@ -4786,6 +4854,8 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             return Snapshot(image: latestImage, stock: stock, adj: adj,
                             cubeLUT: cubeLUT, zebra: zebra,
                             rawPreview: rawPreview, focusPoint: focusPoint,
+                            hdrPreview: hdrPreview,
+                            reducedPreview: reducedPreview,
                             frameCounter: frameCounter,
                             paramsVersion: paramsVersion)
         }
@@ -4840,7 +4910,7 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             }
             // 预览降采样：全分辨率逐帧跑胶片管线会爆内存被系统杀掉，
             // 预览只需约 1280px 宽，成片仍走原图全分辨率
-            let maxPreviewWidth: CGFloat = snap.rawPreview ? 854 : 960
+            let maxPreviewWidth: CGFloat = snap.reducedPreview ? 640 : snap.rawPreview ? 720 : 854
             if image.extent.width > maxPreviewWidth {
                 let scale = maxPreviewWidth / image.extent.width
                 image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -4854,10 +4924,15 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             }
             // 首帧先直通渲染验证 drawable 通路，第二帧起才跑完整胶片管线；
             // 若仍崩，日志能区分是渲染通路还是管线滤镜的问题
-            let processed = (n == 1 || snap.rawPreview) ? image : FilmProcessor.shared.process(
+            var processed = (n == 1 || snap.rawPreview) ? image : FilmProcessor.shared.process(
                 image, stock: currentStock, adj: snap.adj, cubeLUT: snap.cubeLUT,
                 seed: frameSeed, zebra: snap.zebra, preview: true,
                 focusPoint: snap.focusPoint)
+            if snap.hdrPreview, !snap.rawPreview, n > 1 {
+                processed = processed.applyingFilter(
+                    "CIExposureAdjust",
+                    parameters: [kCIInputEVKey: 0.28])
+            }
             guard processed.extent.width > 0, processed.extent.height > 0,
                   processed.extent.width.isFinite, processed.extent.height.isFinite
             else { return }
@@ -5284,6 +5359,15 @@ struct VersionNotesView: View {
 
     /// 1.0.1：本批 18 项（+ 光圈按钮图标居中）
     private let sections101: [(String, [String])] = [
+        ("Live 相机", [
+            "底部模式改视频 / 照片 / Live：人像档换 Live 相机，光圈留照片档",
+            "Live 相机走视频管线防抖真生效，滤镜烘入片段，点按照片、长按合成前后各 1.5 秒 Live，默认 4K30，顶栏只留防抖/格式/设置",
+            "照片模式防抖不开、图标隐藏；视频预览原色不着色、无滤镜行",
+            "视频加 4K 120：格式菜单 1080 两档、4K 三档，120 防抖默认关闭变灰，切回恢复",
+            "HDR 预览点亮贴近视频界面，成片 gain map 补偿保留，不为 HDR 牺牲色彩",
+            "流畅度再优化：弹簧缩短、预览降宽、菜单打开降载、LUT 滤镜缓存；参数变化立即生效不缓存旧值",
+            "编辑自定义调色盘可返回/关闭/下滑收起；大图删除移右上角，保存与编辑拉开",
+        ]),
         ("界面", [
             "点选按钮统一过渡动画：选中态/菜单/预设/风格平滑切换，按下轻缩回弹，不再生硬",
             "App 图标图形缩小一点，留白更协调（浅色/深色两张同步）",

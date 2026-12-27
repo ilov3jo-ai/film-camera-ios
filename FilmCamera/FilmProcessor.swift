@@ -1321,16 +1321,32 @@ final class FilmProcessor {
 /// 许可证：RawTherapee 胶片集 CC BY-SA 4.0（需署名、相同方式共享）；
 /// t3mujinpack MIT。详见 README。
 struct CubeLUT {
+    var id: String = ""
     let dimension: Int
     let data: Data
 
+    /// CIColorCube 滤镜模板缓存（按 LUT id 键）：每帧新建
+    /// CIFilter+传 575KB cube 数据是预览热点。模板只存
+    /// cube 参数，每次 copy 后设输入图，线程互不干扰；
+    /// 换滤镜 id 变立即用新模板，绝不缓存旧色彩。
+    private static var filterCache: [String: CIFilter] = [:]
+    private static let filterCacheLock = NSLock()
+
     func apply(to image: CIImage) -> CIImage? {
-        let filter = CIFilter(name: "CIColorCubeWithColorSpace", parameters: [
-            kCIInputImageKey: image,
-            "inputCubeDimension": dimension,
-            "inputCubeData": data,
-            "inputColorSpace": FilmProcessor.sRGBSpace])
-        return filter?.outputImage
+        let key = id.isEmpty ? "\(dimension)-\(data.count)" : id
+        Self.filterCacheLock.lock()
+        var template = Self.filterCache[key]
+        if template == nil {
+            template = CIFilter(name: "CIColorCubeWithColorSpace", parameters: [
+                "inputCubeDimension": dimension,
+                "inputCubeData": data,
+                "inputColorSpace": FilmProcessor.sRGBSpace])
+            if let template { Self.filterCache[key] = template }
+        }
+        Self.filterCacheLock.unlock()
+        guard let filter = template?.copy() as? CIFilter else { return nil }
+        filter.setValue(image, forKey: kCIInputImageKey)
+        return filter.outputImage
     }
 
     static func load(named name: String) -> CubeLUT? {
@@ -1369,7 +1385,7 @@ struct CubeLUT {
         for i in stride(from: 0, to: values.count, by: 3) {
             rgba.append(values[i]); rgba.append(values[i + 1]); rgba.append(values[i + 2]); rgba.append(1)
         }
-        return CubeLUT(dimension: size, data: Data(bytes: rgba, count: rgba.count * 4))
+        return CubeLUT(id: url.deletingPathExtension().lastPathComponent, dimension: size, data: Data(bytes: rgba, count: rgba.count * 4))
     }
 }
 
