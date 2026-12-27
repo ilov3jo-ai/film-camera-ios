@@ -1311,14 +1311,10 @@ private struct AlbumThumbnailView: View {
     @State private var hasLive = false
 
     var body: some View {
-        Color.appFill.opacity(0.08)
+        Rectangle().fill(Color.appFill.opacity(0.08))
             .aspectRatio(1, contentMode: .fit)
             .overlay {
-                if livePlaying, let livePlayer {
-                    VideoPlayer(player: livePlayer)
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .allowsHitTesting(false)
-                } else if let image {
+                if let image {
                     Image(uiImage: image)
                         .resizable().scaledToFill()
                 } else {
