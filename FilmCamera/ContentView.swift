@@ -297,7 +297,7 @@ struct LiquidDragBubble: View {
                 .strokeBorder(
                     AngularGradient(
                         colors: [Color.cyan.opacity(0.55),
-                                 Color.magenta.opacity(0.35),
+                                 Color(red:1,green:0,blue:1).opacity(0.35),
                                  Color.yellow.opacity(0.45),
                                  Color.cyan.opacity(0.55)],
                         center: .center),
