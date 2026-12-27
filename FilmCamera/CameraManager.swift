@@ -141,6 +141,8 @@ struct CapturedPhoto: Identifiable {
     /// 点按对焦点（成片归一化坐标，x 右 y 下，0...1）：
     /// 光圈虚化焦点平面/焦点框据此，不再默认画面中心。
     var focusPoint: CGPoint? = nil
+    /// 成片标注（如「油润 2.0 · 多帧合成」），相册信息/EXIF 用
+    var captureLabel: String? = nil
 }
 
 /// 定位跟踪：开关读 UserDefaults "setLocation"（默认开，设置页写该 key）。
@@ -307,6 +309,9 @@ final class CameraManager: NSObject, ObservableObject {
     /// 快门声音（设置页）
     var shutterSound = true
     @Published var isCapturing = false
+    /// 油润 2.0 多帧合成（ContentView 互斥管理后同步进来）
+    @Published var oily2Enabled = false
+    @Published var multiFrameProgress: String?
     @Published var maxPhotoSizeText = "—"
     @Published var lastCaptureInfo = ""
     @Published var errorMessage: String?
@@ -393,6 +398,11 @@ final class CameraManager: NSObject, ObservableObject {
     /// 不认 queueCaptureRotationAngle 的旧值，防平放/换握后误转 90°。
     private var pendingFreshCaptureAngle: CGFloat?
     private var pendingOriginalDisplayReady = false
+    private var queueOily2 = false
+    private var multiFrames: [(data: Data, image: CIImage, metadata: [String: Any])] = []
+    private var multiTargetCount = 0
+    private var pendingCaptureLabel: String?
+    private var multiInterrupted = false
     /// 最近点按对焦点（成片归一化坐标）与恢复连续对焦的计时令牌
     private var lastFocusPoint: CGPoint?
     private var focusRestoreToken = 0
@@ -535,10 +545,12 @@ final class CameraManager: NSObject, ObservableObject {
         originalMode = original
         sharpeningEnabled = sharpen
         let frontSim = frontLandscapeSim
+        let oily2 = oily2Enabled
         sessionQueue.async {
             self.queueOriginalMode = original
             self.queueSharpeningEnabled = sharpen
             self.queueFrontLandscapeSim = frontSim
+            self.queueOily2 = oily2
         }
     }
 
@@ -730,6 +742,12 @@ final class CameraManager: NSObject, ObservableObject {
     /// <7.9 优先切支持深度的 device/format 并开启深度交付，
     /// >=7.9 切回普通镜头恢复像素档/Live。阈值内滑动只更新数值，
     /// 不反复重配会话。
+    func setOily2Enabled(_ enabled: Bool) {
+        oily2Enabled = enabled
+        BootLog.write("setOily2Enabled \(enabled)")
+        sessionQueue.async { self.queueOily2 = enabled }
+    }
+
     func setAperture(_ value: Double) {
         let clamped = min(max(value, 1.4), 16)
         let crossed = (clamped < 7.9) != (aperture < 7.9)
@@ -749,6 +767,20 @@ final class CameraManager: NSObject, ObservableObject {
         guard !isConfigured else { return }
         isConfigured = true
         BootLog.write("configure begin")
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil, queue: nil) { [weak self] _ in
+            guard let self else { return }
+            self.sessionQueue.async {
+                if self.multiTargetCount > 0 {
+                    self.multiInterrupted = true
+                    if !self.multiFrames.isEmpty, self.pendingStill == nil {
+                        self.finishMultiFrame(reason: "background")
+                        self.finishIfReady()
+                    }
+                }
+            }
+        }
         session.beginConfiguration()
         // Apple AVCam 官方路径：拍照 .photo、视频 .high。旧版恒
         // .inputPriority 再手动挑大视频流 format，Live/深度在
@@ -1254,6 +1286,10 @@ final class CameraManager: NSObject, ObservableObject {
         if satisfiedNow, !swappedDevice,
            !forceSearch || actualPhotoTier == queueResolution {
             session.commitConfiguration()
+            // 重配/换 format 后连接档位会被系统重置，必须在
+            // commit 后重申防抖——旧版只在探针事务内设，commit
+            // 后实际档回落，Live 开了防抖不生效（Fu 反馈根源）
+            applyStabilization(effectiveStabilization, notify: false)
             publishPhotoFeatureState()
             BootLog.write("reconcile fast-path satisfied tier=\(actualPhotoTier.label)")
             return (wantLive, wantDepth)
@@ -1371,6 +1407,7 @@ final class CameraManager: NSObject, ObservableObject {
             message = "超广角不支持系统深度，虚化用人像分割"
         }
         session.commitConfiguration()
+        applyStabilization(effectiveStabilization, notify: false)
         if let device, !usingDepthDevice {
             refreshCapabilities(device: device)
         }
@@ -1939,7 +1976,8 @@ final class CameraManager: NSObject, ObservableObject {
         // Live 录音会把自播咔嚓声录进去（Fu 真机反馈）：Live
         // 开时不播快门声，环境声照常录；非 Live 照常咔嚓。
         if shutterSound && !wantLive { AudioServicesPlaySystemSound(1108) }
-        let wantDepth = aperture < 7.9 && !wantRaw
+        let wantMulti = oily2Enabled && position == .back && !wantRaw
+        let wantDepth = aperture < 7.9 && !wantRaw && !wantMulti
         let hdr = hdrEnabled, flash = flashMode
         let original = originalMode, sharpen = sharpeningEnabled
         // 拍摄瞬间方向/位置/画幅在主线程定格：横拍时画幅宽高互换
@@ -1964,6 +2002,29 @@ final class CameraManager: NSObject, ObservableObject {
                 return
             }
             if let captureAngle { self.queueCaptureRotationAngle = captureAngle }
+            // 油润 2.0：帧数按光线/温度/焦段自适应，锁定
+            // AE/AF/WB 连拍，合成失败退回单帧不丢照片
+            self.multiFrames = []
+            self.multiInterrupted = false
+            self.pendingCaptureLabel = nil
+            if wantMulti {
+                let iso = self.device?.iso ?? 200
+                var count = iso < 200 ? 8 : iso < 800 ? 12 : 16
+                if self.zoom > 2.5 { count = min(count, 8) }
+                switch ProcessInfo.processInfo.thermalState {
+                case .serious: count = min(count, 6)
+                case .critical: count = 4
+                default: break
+                }
+                self.multiTargetCount = count
+                self.lockExposureFocusWhiteBalance()
+                DispatchQueue.main.async {
+                    self.multiFrameProgress = "油润 2.0 合成中 0/\(count)，请保持稳定"
+                }
+                BootLog.write("oily2 begin frames=\(count) iso=\(iso) zoom=\(self.zoom) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
+            } else {
+                self.multiTargetCount = 0
+            }
             self.pendingFreshCaptureAngle = captureAngle
             // 拍照前兜底重配一次：最终配置探针 Live/深度，已满足
             // 走快速路径不加延迟；被其他路径（换镜头/视频模式/
@@ -2024,7 +2085,7 @@ final class CameraManager: NSObject, ObservableObject {
             // 闪光灯与 Live 互斥（系统行为）：开闪时不期待 Live
             // 配对视频，避免等满 10 秒超时
             let flashBlocksLive = flash != .off
-            self.expectingLive = wantLive && features.live && !flashBlocksLive
+            self.expectingLive = !wantMulti && wantLive && features.live && !flashBlocksLive
                 && self.photoOutput.isLivePhotoCaptureSupported
                 && self.photoOutput.isLivePhotoCaptureEnabled
             BootLog.write("capture live want=\(wantLive) supported=\(self.photoOutput.isLivePhotoCaptureSupported) enabled=\(self.photoOutput.isLivePhotoCaptureEnabled) expecting=\(self.expectingLive) flashBlocksLive=\(flashBlocksLive)")
@@ -2066,6 +2127,10 @@ final class CameraManager: NSObject, ObservableObject {
                 BootLog.write("capture timeout, finishing with partial result")
                 self.expectingLive = false
                 self.expectingRaw = false
+                if self.multiTargetCount > 0, !self.multiFrames.isEmpty,
+                   self.pendingStill == nil {
+                    self.finishMultiFrame(reason: "timeout")
+                }
                 let hadStill = self.pendingStill != nil
                 self.finishIfReady()
                 if !hadStill {
@@ -2088,9 +2153,75 @@ final class CameraManager: NSObject, ObservableObject {
                 }
             }
             self.captureTimeout = timeout
-            self.sessionQueue.asyncAfter(deadline: .now() + 10, execute: timeout)
+            self.sessionQueue.asyncAfter(
+                deadline: .now() + (wantMulti ? 25 : 10), execute: timeout)
             self.photoOutput.capturePhoto(with: settings, delegate: self)
         }
+    }
+
+    private func lockExposureFocusWhiteBalance() {
+        guard let device else { return }
+        do {
+            try device.lockForConfiguration()
+            if device.isExposureModeSupported(.locked) {
+                device.exposureMode = .locked
+            }
+            if device.isFocusModeSupported(.locked) {
+                device.focusMode = .locked
+            }
+            if device.isWhiteBalanceModeSupported(.locked) {
+                device.whiteBalanceMode = .locked
+            }
+            device.unlockForConfiguration()
+        } catch {}
+    }
+
+    private func unlockExposureFocusWhiteBalance() {
+        guard let device else { return }
+        do {
+            try device.lockForConfiguration()
+            if device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
+            }
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
+            if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                device.whiteBalanceMode = .continuousAutoWhiteBalance
+            }
+            device.unlockForConfiguration()
+        } catch {}
+    }
+
+    /// 多帧收尾：对齐融合，失败/运动过大退回第一帧单帧
+    private func finishMultiFrame(reason: String) {
+        let frames = multiFrames
+        multiTargetCount = 0
+        unlockExposureFocusWhiteBalance()
+        guard let first = frames.first else { return }
+        let merged = frames.count >= 3
+            ? FilmProcessor.shared.mergeMultiFrame(frames.map(\.image))
+            : nil
+        if let merged {
+            pendingStill = (first.data, merged.extent.size, merged,
+                            first.metadata)
+            pendingCaptureLabel = "油润 2.0 · 多帧合成（\(frames.count) 帧）"
+            pendingOriginalDisplayReady = false
+            pendingGainMapImage = nil; pendingHDRHeadroom = 0
+            FilmProcessor.shared.registerHDRGainMap(
+                nil, baseExtent: merged.extent, headroom: 0)
+            BootLog.write("oily2 merged frames=\(frames.count) reason=\(reason)")
+        } else {
+            pendingStill = (first.data, first.image.extent.size,
+                            first.image, first.metadata)
+            pendingCaptureLabel = "油润 2.0 · 单帧退回"
+            pendingGainMapImage = nil; pendingHDRHeadroom = 0
+            BootLog.write("oily2 fallback single frames=\(frames.count) reason=\(reason)")
+            DispatchQueue.main.async {
+                self.onVideoMessage?("油润 2.0 合成未成，已存单帧")
+            }
+        }
+        multiFrames = []
     }
 
     private func finishIfReady() {
@@ -2115,16 +2246,19 @@ final class CameraManager: NSObject, ObservableObject {
                                     hdrHeadroom: pendingHDRHeadroom,
                                     originalData: still.data,
                                     originalDataIsDisplayReady: pendingOriginalDisplayReady,
-                                    focusPoint: lastFocusPoint)
+                                    focusPoint: lastFocusPoint,
+                                    captureLabel: pendingCaptureLabel)
         pendingStill = nil; pendingDepthImage = nil; pendingPortraitMatteImage = nil
         pendingHairMatteImage = nil; pendingGlassesMatteImage = nil
         pendingGainMapImage = nil; pendingHDRHeadroom = 0
         pendingRawData = nil; pendingLiveURL = nil
         pendingLocation = nil; pendingCropAspect = nil
+        pendingCaptureLabel = nil; multiTargetCount = 0; multiFrames = []
         pendingFreshCaptureAngle = nil
         expectingLive = false; expectingRaw = false
         DispatchQueue.main.async {
             self.isCapturing = false
+            self.multiFrameProgress = nil
             self.lastCaptureInfo = String(format: "成片 %d×%d\(capture.isRAW ? " · RAW" : "")",
                                           Int(still.size.width), Int(still.size.height))
             self.onCapture?(capture)
@@ -2359,6 +2493,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             else { pendingGlassesMatteImage = matteImage }
             BootLog.write("semantic matte \(type.rawValue) size=\(Int(matteImage.extent.width))x\(Int(matteImage.extent.height))")
         }
+        BootLog.write("matte depth=\(pendingDepthImage.map { "\(Int($0.extent.width))x\(Int($0.extent.height))" } ?? "nil") portrait=\(pendingPortraitMatteImage.map { "\(Int($0.extent.width))x\(Int($0.extent.height))" } ?? "nil") hair=\(pendingHairMatteImage != nil) glasses=\(pendingGlassesMatteImage != nil) aperture=\(queueAperture)")
         // HDR gain map 提取：HEIF 默认解码只给 SDR 基底（ci），
         // 高亮信息在辅助 gain map 里，旧管线 renderJPEG 直接丢掉，
         // 故 HDR 开了屏幕也不高亮。提取后做与成片相同的方向兜底/
@@ -2398,6 +2533,29 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         FilmProcessor.shared.registerHDRGainMap(
             pendingGainMapImage, baseExtent: oriented.extent,
             headroom: pendingHDRHeadroom)
+        if multiTargetCount > 0 {
+            multiFrames.append((data, oriented, photo.metadata))
+            let done = multiFrames.count
+            DispatchQueue.main.async {
+                self.multiFrameProgress =
+                    "油润 2.0 合成中 \(done)/\(self.multiTargetCount)，请保持稳定"
+            }
+            if done < multiTargetCount, !multiInterrupted {
+                let next = photoOutput.availablePhotoCodecTypes.contains(.hevc)
+                    ? AVCapturePhotoSettings(
+                        format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+                    : AVCapturePhotoSettings()
+                next.maxPhotoDimensions = photoOutput.maxPhotoDimensions
+                next.photoQualityPrioritization =
+                    photoOutput.maxPhotoQualityPrioritization
+                currentCaptureID = next.uniqueID
+                photoOutput.capturePhoto(with: next, delegate: self)
+                return
+            }
+            finishMultiFrame(reason: multiInterrupted ? "interrupted" : "complete")
+            finishIfReady()
+            return
+        }
         pendingStill = (data, oriented.extent.size, oriented, photo.metadata)
         finishIfReady()
     }

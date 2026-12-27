@@ -3,6 +3,7 @@ import CoreImage
 import CoreLocation
 import ImageIO
 import UIKit
+import PhotosUI
 
 /// 拍后编辑页：RAW/JPEG/APP 相册选图统一入口，保存回 APP 内相册。
 /// 布局固定（整体收缩协调）：图片下移、取消/保存/风格标题下移不压
@@ -107,28 +108,25 @@ struct EditView: View {
             // 面板固定高度（风格/质感/调整/调色盘共用，内部滚动），
             // 滤镜框收缩后图片区吃掉其余全部高度，不留空档
             let panelHeight = max(112, min(176, contentHeight * 0.218))
+            // 顶栏独立一行（46），图片在剩余区内按实际宽高比
+            // 拟合居中并整体下移 imageTopOffset：旧版图框占满
+            // 剩余高度、4:3 图在高框里上下留黑，下移量被黑边
+            // 吃掉看不见（Fu：没下移不居中）。
             let previewHeight = max(160, contentHeight - panelHeight
-                                        - tabHeight - spacing * 2 - bottomGap
-                                        - imageTopOffset - 6)
+                                        - tabHeight - spacing * 3 - bottomGap
+                                        - 46 - imageTopOffset)
             ZStack {
                 LinearGradient(colors: [Color.appBackground,
                                         Color.appPanel],
                                startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea()
                 VStack(spacing: spacing) {
+                    // 取消/保存独立行，与图片错开不压图
+                    topBar
+                        .frame(height: 46)
+                        .padding(.horizontal, 4)
+                        .padding(.top, imageTopOffset)
                     preview(height: previewHeight)
-                        .padding(.top, imageTopOffset)   // 图片下移
-                        .overlay(alignment: .top) {
-                            // 顶栏固定锚在预览顶部并整体下移：取消/
-                            // 保存/风格标题都不压状态栏，切换面板/
-                            // 调色盘/滚动不参与布局、永不移动
-                            // 图片下移后取消/保存相对图框上错 6pt，
-                            // 与图片错开不压图、位置仍协调好点
-                            topBar
-                                .frame(height: 46)
-                                .padding(.horizontal, 4)
-                                .padding(.top, 34)
-                        }
                         .zIndex(10)
                     panel(height: panelHeight)
                     NativeEditTabBar(selection: $panelTab)
@@ -304,6 +302,20 @@ struct EditView: View {
     /// 图片区占满安全区顶部到面板之间的全部高度（由 body 传入），完整 scaledToFit
     /// 显示、不被面板遮挡；提示语以浮层叠在图上，不占布局高度、不挤压任何控件
     private func preview(height: CGFloat) -> some View {
+        // 图框按底图宽高比拟合可用宽高并居中，不再满高黑边
+        GeometryReader { geo in
+            let aspect = baseImage.extent.height > 0
+                ? baseImage.extent.width / baseImage.extent.height : 0.75
+            let fittedW = min(geo.size.width, height * aspect)
+            let fittedH = fittedW / max(aspect, 0.01)
+            previewFrame
+                .frame(width: fittedW, height: fittedH)
+                .position(x: geo.size.width / 2, y: height / 2)
+        }
+        .frame(height: height)
+    }
+
+    private var previewFrame: some View {
         ZStack {
             Color.black.opacity(0.5)
             if let previewImage {
@@ -330,8 +342,6 @@ struct EditView: View {
                 .allowsHitTesting(false)
             }
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: height)
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -354,7 +364,7 @@ struct EditView: View {
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .liquidGlass(cornerRadius: 999)
                     // 提示语在固定顶栏下方，不遮挡取消/保存
-                .padding(.horizontal, 16).padding(.top, 104)
+                .padding(.horizontal, 16).padding(.top, 12)
             }
         }
     }
@@ -622,6 +632,9 @@ struct AlbumView: View {
     @State private var selectedPaths: Set<String> = []
     @State private var isExportingBatch = false
     /// 批量导出进度（已处理/总数），导出中显示在导出按钮与 toast
+    @State private var showDeleteConfirm = false
+    @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var isImporting = false
     @State private var exportDone = 0
     @State private var exportTotal = 0
     /// 网格滚动偏移（顶端约 0，下滑内容时为负）与下拉返回跟随量：
@@ -679,6 +692,22 @@ struct AlbumView: View {
                     open(url)
                 }
             }
+        }
+        .onChange(of: pickerItems) { _, items in
+            if !items.isEmpty { importPicked(items) }
+        }
+        .confirmationDialog(
+            "删除所选 \(selectedPaths.count) 张照片？",
+            isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+            Button("删除（含 Live/RAW 配对）", role: .destructive) {
+                deleteSelected()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只删 APP 相册里的副本，系统相册不受影响")
+        }
+        .onChange(of: viewing?.id) { _, newID in
+            if newID == nil { Task { await load() } }
         }
         .onChange(of: editingCapture?.id) { _, newID in
             // 编辑保存返回后刷新网格，新照片出现在最前面
@@ -740,6 +769,22 @@ struct AlbumView: View {
                         .lineLimit(1).minimumScaleFactor(0.8)
                 }
                 Spacer()
+                PhotosPicker(selection: $pickerItems, maxSelectionCount: 20,
+                             matching: .images) {
+                    Group {
+                        if isImporting {
+                            ProgressView().tint(Color.appPrimaryText)
+                        } else {
+                            Image(systemName: "square.and.arrow.down")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(Color.appPrimaryText)
+                        }
+                    }
+                    .frame(width: 38, height: 38)
+                    .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .disabled(isImporting)
+                .accessibilityLabel("导入系统照片到 APP 相册加滤镜")
                 Button {
                     isSelecting = true
                     toast = nil
@@ -751,7 +796,7 @@ struct AlbumView: View {
                 }
                 .disabled(isLoading || items.isEmpty)
                 .opacity(isLoading || items.isEmpty ? 0.4 : 1)
-                .accessibilityLabel("选择多张照片批量导出")
+                .accessibilityLabel("选择多张照片批量导出或删除")
             }
         }
         .frame(height: 38)
@@ -761,6 +806,18 @@ struct AlbumView: View {
     /// 多选底栏：导出到系统相册（黄色胶囊，导出中显示进度），
     /// 未选任何照片时禁用置灰
     private var selectionBar: some View {
+        HStack(spacing: 10) {
+        Button(role: .destructive) {
+            showDeleteConfirm = true
+        } label: {
+            Label("删除", systemImage: "trash")
+                .font(.headline).foregroundStyle(.red)
+                .frame(width: 104, height: 50)
+                .liquidGlass(cornerRadius: 999, interactive: true)
+        }
+        .disabled(isExportingBatch || selectedPaths.isEmpty)
+        .opacity(selectedPaths.isEmpty ? 0.4 : 1)
+        .accessibilityLabel("删除所选照片")
         Button {
             exportSelectedToSystem()
         } label: {
@@ -787,8 +844,9 @@ struct AlbumView: View {
         }
         .disabled(isExportingBatch || selectedPaths.isEmpty)
         .opacity(selectedPaths.isEmpty && !isExportingBatch ? 0.4 : 1)
-        .padding(.horizontal, 16)
         .accessibilityLabel("导出所选照片到系统相册")
+        }
+        .padding(.horizontal, 16)
     }
 
     private var allSelected: Bool {
@@ -956,6 +1014,36 @@ struct AlbumView: View {
                 else { return }
                 dismiss()
             }
+    }
+
+    private func deleteSelected() {
+        let targets = items.filter { selectedPaths.contains($0.path) }
+        guard !targets.isEmpty else { return }
+        let deleted = PhotoSaver.AppAlbum.delete(urls: targets)
+        exitSelection()
+        toast = "已删除 \(deleted) 张"
+        Haptics.success()
+        Task { await load() }
+    }
+
+    /// 导入系统照片：原数据落盘保 EXIF/HDR，导入后点图编辑加滤镜
+    private func importPicked(_ picked: [PhotosPickerItem]) {
+        isImporting = true
+        toast = "正在导入…"
+        Task {
+            var ok = 0
+            for item in picked {
+                if let data = try? await item.loadTransferable(type: Data.self),
+                   (try? PhotoSaver.AppAlbum.importData(data)) != nil {
+                    ok += 1
+                }
+            }
+            pickerItems = []
+            isImporting = false
+            toast = ok > 0 ? "已导入 \(ok) 张，点图可编辑加滤镜" : "导入失败，请重试"
+            if ok > 0 { Haptics.success() }
+            await load()
+        }
     }
 
     private func load() async {
@@ -1155,6 +1243,7 @@ private struct PhotoViewerView: View {
     /// 未放大下滑关闭的跟随位移（当前页上报，驱动背景变淡/控件淡出）
     @State private var dismissOffset: CGFloat = 0
     @State private var isExporting = false
+    @State private var showDeleteConfirm = false
     @State private var toast: String?
     /// 上滑信息卡（仿系统相册）：滤镜名 + 拍摄参数，快速对比
     @State private var showInfo = false
@@ -1373,6 +1462,17 @@ private struct PhotoViewerView: View {
                 }
                 .disabled(isExporting || currentURL == nil)
                 .accessibilityLabel("保存到系统相册")
+                Button(role: .destructive) {
+                    showDeleteConfirm = true
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.red)
+                        .frame(width: 50, height: 50)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .disabled(currentURL == nil)
+                .accessibilityLabel("删除这张照片")
                 Button {
                     if let currentURL { onEdit(currentURL) }
                 } label: {
@@ -1387,6 +1487,19 @@ private struct PhotoViewerView: View {
             .opacity(dismissOffset > 8 ? 0.25 : 1)
         }
         .padding(.horizontal, 18).padding(.vertical, 14)
+        .confirmationDialog("删除这张照片？",
+                            isPresented: $showDeleteConfirm,
+                            titleVisibility: .visible) {
+            Button("删除（含 Live/RAW 配对）", role: .destructive) {
+                if let currentURL {
+                    PhotoSaver.AppAlbum.delete(urls: [currentURL])
+                }
+                dismiss()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只删 APP 相册里的副本，系统相册不受影响")
+        }
     }
 
     /// 导出当前滑到的那张（同名 Live/RAW 配对由 exportToSystem 一并处理）

@@ -755,6 +755,36 @@ private enum AppAlbumCore {
             }
     }
 
+    /// 删除主图及同名 Live(.MOV)/RAW(.DNG) 配对，不留孤儿。
+    /// 返回成功删除的主图数。
+    @discardableResult
+    static func delete(urls: [URL]) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        var deleted = 0
+        for url in urls {
+            let base = url.deletingPathExtension()
+            var ok = (try? FileManager.default.removeItem(at: url)) != nil
+            for ext in ["MOV", "DNG"] {
+                let companion = base.appendingPathExtension(ext)
+                if FileManager.default.fileExists(atPath: companion.path) {
+                    ok = (try? FileManager.default.removeItem(at: companion)) != nil && ok
+                }
+            }
+            if ok { deleted += 1 }
+        }
+        return deleted
+    }
+
+    /// 导入系统照片原数据：HEIF/JPEG 原样落盘（EXIF/HDR gain
+    /// map/P3 全保留）；PNG 等走 normalizedStill 转 HEIF。
+    /// 不写滤镜名/位置，进编辑页即可套模拟。
+    static func importData(_ data: Data) throws -> URL {
+        let still = PhotoSaver.normalizedStill(data)
+        return try save(jpeg: still.data, rawData: nil,
+                        liveMovieURL: nil, location: nil,
+                        filterName: nil, metadata: nil)
+    }
+
     /// 导出到系统相册：主图走方向归一化 + HEIF 优先（同 PhotoSaver
     /// 既有逻辑），同名 .MOV 自动作为 Live 配对、同名 .DNG 作为独立
     /// RAW 资产一并导出；直接传 .MOV/.DNG 则只导出该文件本身。
@@ -919,6 +949,11 @@ enum AppAlbum {
                               filterName: filterName, metadata: metadata)
     }
     static func listItems() -> [URL] { AppAlbumCore.listItems() }
+    @discardableResult
+    static func delete(urls: [URL]) -> Int { AppAlbumCore.delete(urls: urls) }
+    static func importData(_ data: Data) throws -> URL {
+        try AppAlbumCore.importData(data)
+    }
     static func exportToSystem(url: URL) async throws {
         try await AppAlbumCore.exportToSystem(url: url)
     }
@@ -937,6 +972,11 @@ extension PhotoSaver {
                                   filterName: filterName, metadata: metadata)
         }
         static func listItems() -> [URL] { AppAlbumCore.listItems() }
+        @discardableResult
+        static func delete(urls: [URL]) -> Int { AppAlbumCore.delete(urls: urls) }
+        static func importData(_ data: Data) throws -> URL {
+            try AppAlbumCore.importData(data)
+        }
         static func exportToSystem(url: URL) async throws {
             try await AppAlbumCore.exportToSystem(url: url)
         }

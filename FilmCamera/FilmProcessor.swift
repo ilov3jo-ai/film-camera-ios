@@ -274,11 +274,15 @@ final class FilmProcessor {
         // 预览与成片共用此色彩步，所见黑位一致，不再雾蒙蒙发白。
         img = img.applyingFilter("CIToneCurve", parameters: [
             "inputPoint0": CIVector(x: 0, y: 0),
-            "inputPoint1": CIVector(x: 0.15, y: 0.12),
+            "inputPoint1": CIVector(x: 0.15, y: 0.135),
             "inputPoint2": CIVector(x: 0.5, y: 0.5),
-            "inputPoint3": CIVector(x: 0.85, y: 0.87),
+            "inputPoint3": CIVector(x: 0.85, y: 0.865),
             "inputPoint4": CIVector(x: 1, y: 1)])
 
+        // 4.8) 色彩细节（Fu：差不多，优化细节）：轻 vibrance
+        // 只补低饱和区、保护已饱和色与肤色不溢出，不改性格/强度
+        img = img.applyingFilter("CIVibrance",
+                                 parameters: ["inputAmount": 0.10])
         // 5) Halation（仅成片）：只提取真高光（阈值抬高，中间调不进）、
         // 小半径暖红晕、按量缩放 alpha 后滤色。旧版 brightness -0.72
         // 把 glow 压到近黑近乎失效且不可控，改成显式缩放，量可预测。
@@ -388,6 +392,84 @@ final class FilmProcessor {
 
         if zebra { img = applyZebra(img, extent: extent) }
         return checkedSize(img, extent: extent, stage: "process")
+    }
+
+    /// 油润 2.0 多帧融合：Vision 平移配准对齐（降采样估位移，
+    /// 全图应用），位移过大/配准失败帧剔除（运动检测），稳健
+    /// 平均降噪。可用帧 <3 返回 nil，调用方退回单帧。
+    func mergeMultiFrame(_ frames: [CIImage]) -> CIImage? {
+        guard let reference = frames.first, frames.count >= 3 else {
+            return nil
+        }
+        let extent = reference.extent
+        guard extent.width > 0, extent.height > 0 else { return nil }
+        func smallCG(_ image: CIImage) -> CGImage? {
+            let limit: CGFloat = 1024
+            let maxSide = max(image.extent.width, image.extent.height)
+            var small = image
+            if maxSide > limit {
+                let sc = limit / maxSide
+                small = image.transformed(by: CGAffineTransform(
+                    scaleX: sc, y: sc))
+            }
+            return context.createCGImage(small, from: small.extent)
+        }
+        guard let refCG = smallCG(reference) else { return nil }
+        let refScale = CGFloat(refCG.width) / extent.width
+        var accumulator: CIImage?
+        var accepted = 0
+        for frame in frames {
+            var aligned = frame
+            if accepted > 0 || frame !== reference {
+                guard let cg = smallCG(frame) else { continue }
+                let request = VNTranslationalImageRegistrationRequest(
+                    targetedCGImage: cg, options: [:])
+                let handler = VNImageRequestHandler(cgImage: refCG,
+                                                    options: [:])
+                guard (try? handler.perform([request])) != nil,
+                      let obs = request.results?.first
+                        as? VNImageTranslationAlignmentObservation
+                else { continue }
+                let t = obs.alignmentTransform
+                let dx = t.tx / max(refScale, 0.01)
+                let dy = t.ty / max(refScale, 0.01)
+                // 位移超图宽 3% 视为运动过大，剔除该帧
+                guard abs(dx) < extent.width * 0.03,
+                      abs(dy) < extent.height * 0.03 else { continue }
+                aligned = frame.transformed(by: CGAffineTransform(
+                    translationX: dx, y: dy)).cropped(to: extent)
+            }
+            accepted += 1
+            if let acc = accumulator {
+                // 增量平均：acc + (frame-acc)/n，逐帧渲染防图爆炸
+                let n = CGFloat(accepted)
+                let scaledFrame = aligned.applyingFilter("CIColorMatrix",
+                    parameters: [
+                        "inputRVector": CIVector(x: 1 / n, y: 0, z: 0, w: 0),
+                        "inputGVector": CIVector(x: 0, y: 1 / n, z: 0, w: 0),
+                        "inputBVector": CIVector(x: 0, y: 0, z: 1 / n, w: 0),
+                        "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1 / n)])
+                let scaledAcc = acc.applyingFilter("CIColorMatrix",
+                    parameters: [
+                        "inputRVector": CIVector(x: (n - 1) / n, y: 0, z: 0, w: 0),
+                        "inputGVector": CIVector(x: 0, y: (n - 1) / n, z: 0, w: 0),
+                        "inputBVector": CIVector(x: 0, y: 0, z: (n - 1) / n, w: 0),
+                        "inputAVector": CIVector(x: 0, y: 0, z: 0, w: (n - 1) / n)])
+                let sum = scaledFrame.applyingFilter("CIAdditionCompositing",
+                    parameters: [kCIInputBackgroundImageKey: scaledAcc])
+                    .cropped(to: extent)
+                guard let cg = context.createCGImage(sum, from: extent)
+                else { continue }
+                accumulator = CIImage(cgImage: cg)
+            } else {
+                guard let cg = context.createCGImage(aligned, from: extent)
+                else { continue }
+                accumulator = CIImage(cgImage: cg)
+            }
+        }
+        BootLog.write("oily2 merge accepted=\(accepted)/\(frames.count)")
+        guard accepted >= 3 else { return nil }
+        return accumulator
     }
 
     /// 尺寸不变式：管线输出像素尺寸必须恒等于输入 extent，任何滤镜
@@ -549,7 +631,7 @@ final class FilmProcessor {
                                focusPoint: CGPoint? = nil) -> CIImage {
         let f = min(max(adj.aperture, 1.4), 16)
         guard f < 7.9 else { return img }
-        let amount = CGFloat((log2(8.0) - log2(f)) / (log2(8.0) - log2(1.4)))
+        let amount = CGFloat((log2(8.0) - log2(f)) / (log2(8.0) - log2(1.4))) * (preview ? 0.7 : 1)
         let maxSide = max(extent.width, extent.height)
         let minSide = min(extent.width, extent.height)
         // 真深度优先（成片路径；预览无深度自然走回退）
@@ -573,7 +655,9 @@ final class FilmProcessor {
         // 大羽化防抠图感、峰值封顶 0.85；无人像径向渐变
         // （中心清、四角虚，清晰区放大、峰值收敛）
         let blurMask: CIImage
-        if let person = personMask(for: img, extent: extent, fast: preview) {
+        if let personRaw = personMask(for: img, extent: extent, fast: preview),
+           (0.03...0.75).contains(maskCoverage(personRaw, extent: extent)) {
+            let person = guidedRefine(personRaw, guide: img, extent: extent)
             // mask 先微腐蚀再小羽化：虚化贴到主体轮廓，
             // 不留一圈锐利背景边；旧羽化 minSide*0.010
             // （约 30px）把边缘糊成光晕带。
@@ -586,7 +670,7 @@ final class FilmProcessor {
                 .applyingFilter("CIGaussianBlur",
                                 parameters: [kCIInputRadiusKey: feather])
                 .cropped(to: extent)
-            let peak = 0.28 + 0.62 * amount
+            let peak = 0.22 + 0.48 * amount
             blurMask = soft.applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: -peak, y: 0, z: 0, w: 0),
                 "inputGVector": CIVector(x: 0, y: -peak, z: 0, w: 0),
@@ -650,14 +734,81 @@ final class FilmProcessor {
                                         width: size.width, height: size.height))
     }
 
-    /// 真深度虚化：优先 CIDepthBlurEffect（系统人像同款，
-    /// 经 CIContext.depthBlurEffectFilter 工厂创建，参数
-    /// inputAperture=f 值；disparity 已与成片同方向故
-    /// orientation=.up；inputFocusRect 留默认由系统按
-    /// disparity 定焦，不猜坐标系）。工厂/输出失败回退
-    /// disparity mask + CIMaskedVariableBlur：disparity 大
-    /// （近）清晰、小（远）虚化，焦点 disparity 取 0.55
-    /// （约 1.8m 主体），mask 羽化防深度边缘硬切。
+    /// 引导滤波细化 matte/mask 边缘：以原图为 guide，边缘贴
+    /// 发丝/轮廓，消硬边光晕。滤镜/键不可用时原样返回。
+    private func guidedRefine(_ mask: CIImage, guide: CIImage,
+                              extent: CGRect) -> CIImage {
+        guard let aligned = alignedDepth(mask, extent: extent),
+              let filter = CIFilter(name: "CIGuidedFilter"),
+              filter.inputKeys.contains("inputGuideImage") else {
+            return mask
+        }
+        filter.setValue(aligned, forKey: kCIInputImageKey)
+        filter.setValue(guide.cropped(to: extent),
+                        forKey: "inputGuideImage")
+        if filter.inputKeys.contains("inputRadius") {
+            filter.setValue(max(2, min(extent.width, extent.height) * 0.006),
+                            forKey: "inputRadius")
+        }
+        if filter.inputKeys.contains("inputEpsilon") {
+            filter.setValue(0.02, forKey: "inputEpsilon")
+        }
+        return filter.outputImage?.cropped(to: extent) ?? aligned
+    }
+
+    /// matte 覆盖率（降采样读回，>0.5 占比），诊断/路径选择用
+    private func maskCoverage(_ mask: CIImage, extent: CGRect) -> Double {
+        guard let values = sampleValues(mask, extent: extent),
+              !values.isEmpty else { return 0 }
+        return Double(values.filter { $0 > 0.5 }.count)
+            / Double(values.count)
+    }
+
+    private func sampleValues(_ image: CIImage,
+                              extent: CGRect) -> [Float]? {
+        let targetW = 96
+        let scale = CGFloat(targetW) / max(extent.width, 1)
+        let targetH = max(1, Int(extent.height * scale))
+        var buffer: CVPixelBuffer?
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true]
+        guard CVPixelBufferCreate(
+                kCFAllocatorDefault, targetW, targetH,
+                kCVPixelFormatType_OneComponent32Float,
+                attrs as CFDictionary, &buffer) == kCVReturnSuccess,
+              let buffer else { return nil }
+        var scaled = image.transformed(by: CGAffineTransform(
+            scaleX: scale, y: scale))
+        scaled = scaled.transformed(by: CGAffineTransform(
+            translationX: -scaled.extent.origin.x,
+            y: -scaled.extent.origin.y))
+        context.render(scaled, to: buffer,
+                       bounds: CGRect(x: 0, y: 0,
+                                      width: targetW, height: targetH),
+                       colorSpace: nil)
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else {
+            return nil
+        }
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        var values: [Float] = []
+        values.reserveCapacity(targetW * targetH)
+        for y in 0..<targetH {
+            let row = base.advanced(by: y * rowBytes)
+                .assumingMemoryBound(to: Float.self)
+            for x in 0..<targetW { values.append(row[x]) }
+        }
+        return values
+    }
+
+    /// 真深度虚化（Fu 样张教训：手持红包只有手清、红包同平面
+    /// 被虚，拍人边缘/发丝同样不行）：以深度图 + 对焦点焦平面
+    /// 为主、matte 为辅，不再让 portrait matte/CIDepthBlurEffect
+    /// 黑盒决定主体。焦平面容差放宽（同平面物体全清），mask
+    /// 引导滤波贴边，人物 matte 细化后压低主体区虚化保发丝；
+    /// 深度不可靠（有效样本少/离散大）时减弱虚化不乱虚主体。
     private func depthBlur(_ img: CIImage, depth: CIImage,
                            aperture f: Double, amount: CGFloat,
                            extent: CGRect,
@@ -668,83 +819,18 @@ final class FilmProcessor {
         guard let aligned = alignedDepth(depth, extent: extent) else {
             return nil
         }
-        // 原点归一：成片裁切后 extent.origin 非零，深度/matte
-        // 中心裁后 origin 也不为零，CIDepthBlurEffect 按原点
-        // 对齐三者——不对齐虚化平面整体错位、边缘出光晕，
-        // 正是「虚化不像正经玩意」的具体缺陷之一。全部归零
-        // 后再喂滤镜，输出平移回 extent。
-        func zeroOrigin(_ image: CIImage) -> CIImage {
-            image.cropped(to: image.extent).transformed(by:
-                CGAffineTransform(translationX: -image.extent.origin.x,
-                                  y: -image.extent.origin.y))
-        }
-        let nativeDepth = zeroOrigin(
-            aspectCroppedDepth(depth, extent: extent) ?? aligned)
-        let nativeMatte = portraitMatte.flatMap {
-            aspectCroppedDepth($0, extent: extent) }.map(zeroOrigin)
-        let nativeHair = hairMatte.flatMap {
-            aspectCroppedDepth($0, extent: extent) }.map(zeroOrigin)
-        let nativeGlasses = glassesMatte.flatMap {
-            aspectCroppedDepth($0, extent: extent) }.map(zeroOrigin)
-        // HDR gain map 一并喂滤镜：不喂时基底虚了、高亮增益
-        // 还锐着，高光边缘一圈亮晕。登记表里与成片同尺寸的
-        // gain map 才用，尺寸不符宁可不喂不错位。
-        var gainMap: CIImage?
-        hdrLock.lock()
-        if let reg = hdrRegistration,
-           abs(reg.baseExtent.width - extent.width) <= 2,
-           abs(reg.baseExtent.height - extent.height) <= 2 {
-            gainMap = zeroOrigin(reg.gainMap)
-        }
-        hdrLock.unlock()
-        if let filter = context.depthBlurEffectFilter(
-            for: zeroOrigin(img), disparityImage: nativeDepth,
-            portraitEffectsMatte: nativeMatte,
-            hairSemanticSegmentation: nativeHair,
-            glassesMatte: nativeGlasses, gainMap: gainMap,
-            orientation: .up, options: nil) {
-            if filter.inputKeys.contains("inputAperture") {
-                filter.setValue(CGFloat(f), forKey: "inputAperture")
-            }
-            // 焦点框跟点按对焦点走（归一化矩形，CI 原点左下
-            // 故 y 翻转）；旧版留默认中心，点边上主体仍按
-            // 中心定焦，主体反而被虚。无点按保持系统默认。
-            if let focusPoint,
-               filter.inputKeys.contains("inputFocusRect") {
-                let side: CGFloat = 0.3
-                let fx = min(max(focusPoint.x, 0), 1)
-                let fy = min(max(focusPoint.y, 0), 1)
-                filter.setValue(CGRect(
-                    x: min(max(fx - side / 2, 0), 1 - side),
-                    y: min(max(1 - fy - side / 2, 0), 1 - side),
-                    width: side, height: side),
-                    forKey: "inputFocusRect")
-            }
-            if let output = filter.outputImage,
-               output.extent.width > 0, output.extent.height > 0 {
-                return output.transformed(by: CGAffineTransform(
-                    translationX: extent.origin.x,
-                    y: extent.origin.y)).cropped(to: extent)
-            }
-            NSLog("[LumenFilm] CIDepthBlurEffect no output, fallback to disparity mask")
-        }
-        // 回退：mask = amount * clamp((0.55 - disparity) / 0.55)
-        // CIColorMatrix 线性映射后由 masked blur 按 mask 比例虚化；
-        // 负值/超 1 由滤镜钳制，NaN 空洞已由采集端 filtered 填补。
-        // 双侧散景：远于焦点与近于焦点都虚（旧版只虚背景，
-        // 近景前景锐利穿帮）。焦点 disparity 0.55（约 1.8m），
-        // 焦点附近留清晰平台，tone curve 做 smoothstep 过渡，
-        // 避免线性 mask 在主体边缘硬切出深度台阶。
-        // 焦点 disparity 实测：主体 matte 内（无 matte 取对焦点
-        // 周围）深度中位数。旧版写死 0.55（约1.8m），近拍/远拍
-        // 焦点平面全错、主体被虚背景反清。
-        let focusDisparity = estimateFocusDisparity(
+        let estimate = estimateFocusDisparity(
             depthImage: aligned, matte: portraitMatte,
             extent: extent, focusPoint: focusPoint)
-        // 焦点平台半宽随光圈收窄：ƒ/5.6 平台宽、ƒ/1.4 平台窄，
-        // 档位差异渐进可见；mask 峰值同理渐进封顶防光晕
-        let plateau = CGFloat(0.30 - 0.18 * amount) * focusDisparity
-        let peak = 0.30 + 0.65 * amount
+        let focusDisparity = estimate.value
+        // 可靠度低 -> 虚化减半以下，宁可弱不可错虚主体
+        let reliableAmount = amount * (0.35 + 0.65 * estimate.reliability)
+        let matteCoverage = portraitMatte.map {
+            maskCoverage($0, extent: extent) } ?? 0
+        BootLog.write("aperture f=\(f) focusDisparity=\(focusDisparity) reliability=\(estimate.reliability) matteCoverage=\(matteCoverage) hair=\(hairMatte != nil) glasses=\(glassesMatte != nil) depthSize=\(Int(depth.extent.width))x\(Int(depth.extent.height))")
+        // 宽焦平面：容差 ±(38%->22%) disparity，同平面手+物体全清
+        let plateau = CGFloat(0.38 - 0.16 * reliableAmount) * focusDisparity
+        let peak = 0.25 + 0.60 * reliableAmount
         func sideMask(slope: CGFloat, bias: CGFloat) -> CIImage {
             aligned.applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: slope, y: 0, z: 0, w: 0),
@@ -770,13 +856,38 @@ final class FilmProcessor {
         var mask = farMask.applyingFilter("CIMaximumCompositing",
             parameters: [kCIInputBackgroundImageKey: nearMask])
             .cropped(to: extent)
-        let feather = max(1.5, min(extent.width, extent.height) * 0.003)
-        mask = mask.clampedToExtent()
-            .applyingFilter("CIGaussianBlur",
-                            parameters: [kCIInputRadiusKey: feather])
-            .cropped(to: extent)
+        // matte 为辅：细化后的人物/头发/眼镜区压低虚化保主体，
+        // 但不决定焦平面（非人物主体靠深度容差保同平面）
+        var subject = portraitMatte
+        if let hairMatte, let alignedHair = alignedDepth(hairMatte, extent: extent) {
+            subject = subject.flatMap { alignedDepth($0, extent: extent) }
+                .map { alignedHair.applyingFilter("CIMaximumCompositing",
+                    parameters: [kCIInputBackgroundImageKey: $0])
+                    .cropped(to: extent) } ?? alignedHair
+        }
+        if let glassesMatte, let alignedGlasses = alignedDepth(glassesMatte, extent: extent) {
+            subject = subject.flatMap { alignedDepth($0, extent: extent) }
+                .map { alignedGlasses.applyingFilter("CIMaximumCompositing",
+                    parameters: [kCIInputBackgroundImageKey: $0])
+                    .cropped(to: extent) } ?? alignedGlasses
+        }
+        if let subject, matteCoverage > 0.01 {
+            let refined = guidedRefine(subject, guide: img, extent: extent)
+            // mask *= (1 - 0.92*matte)：主体近乎不虚，边缘渐变
+            let keep = refined.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: -0.92, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: -0.92, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: -0.92, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputBiasVector": CIVector(x: 1, y: 1, z: 1, w: 1)])
+            mask = mask.applyingFilter("CIMultiplyBlendMode",
+                parameters: [kCIInputBackgroundImageKey: keep])
+                .cropped(to: extent)
+        }
+        // mask 引导细化贴深度边缘，消光晕硬边
+        mask = guidedRefine(mask, guide: img, extent: extent)
         let maxSide = max(extent.width, extent.height)
-        let radius = maxSide * (0.0018 + 0.010 * pow(amount, 1.35))
+        let radius = maxSide * (0.0015 + 0.0085 * pow(reliableAmount, 1.35))
         let blurred = img.clampedToExtent().applyingFilter(
             "CIMaskedVariableBlur", parameters: [
                 kCIInputRadiusKey: radius,
@@ -790,7 +901,8 @@ final class FilmProcessor {
     private func estimateFocusDisparity(depthImage: CIImage,
                                         matte: CIImage?,
                                         extent: CGRect,
-                                        focusPoint: CGPoint?) -> CGFloat {
+                                        focusPoint: CGPoint?)
+        -> (value: CGFloat, reliability: CGFloat) {
         let targetW = 96
         let scale = CGFloat(targetW) / max(extent.width, 1)
         let targetH = max(1, Int(extent.height * scale))
@@ -828,7 +940,7 @@ final class FilmProcessor {
             }
             return values
         }
-        guard let depthValues = readFloats(depthImage) else { return 0.55 }
+        guard let depthValues = readFloats(depthImage) else { return (0.55, 0) }
         var matteValues: [Float]?
         if let matte, let alignedMatte = alignedDepth(matte, extent: extent) {
             matteValues = readFloats(alignedMatte)
@@ -836,26 +948,34 @@ final class FilmProcessor {
         let fx = focusPoint.map { min(max($0.x, 0), 1) } ?? 0.5
         let fy = focusPoint.map { min(max($0.y, 0), 1) } ?? 0.5
         var samples: [Float] = []
+        var matteSamples: [Float] = []
         for y in 0..<targetH {
             for x in 0..<targetW {
                 let i = y * targetW + x
                 let d = depthValues[i]
                 guard d.isFinite, d > 0.03, d < 4 else { continue }
-                if let matteValues, i < matteValues.count {
-                    if matteValues[i] > 0.5 { samples.append(d) }
-                } else {
-                    // CI 读回行序自下而上，焦点 y 需翻转比较
-                    let nx = CGFloat(x) / CGFloat(targetW)
-                    let ny = 1 - CGFloat(y) / CGFloat(targetH)
-                    if abs(nx - fx) < 0.15, abs(ny - fy) < 0.15 {
-                        samples.append(d)
-                    }
+                // 对焦点区域为主（非人物主体也准），matte 不再
+                // 决定焦平面；CI 读回行序自下而上，y 翻转比较
+                let nx = CGFloat(x) / CGFloat(targetW)
+                let ny = 1 - CGFloat(y) / CGFloat(targetH)
+                if abs(nx - fx) < 0.12, abs(ny - fy) < 0.12 {
+                    samples.append(d)
+                } else if let matteValues, i < matteValues.count,
+                          matteValues[i] > 0.5 {
+                    matteSamples.append(d)
                 }
             }
         }
-        guard samples.count >= 20 else { return 0.55 }
+        if samples.count < 20 { samples = matteSamples }
+        guard samples.count >= 20 else { return (0.55, 0) }
         samples.sort()
-        return CGFloat(samples[samples.count / 2])
+        let median = samples[samples.count / 2]
+        let q1 = samples[samples.count / 4]
+        let q3 = samples[samples.count * 3 / 4]
+        // 离散度（IQR/中位数）越大越不可靠
+        let spread = median > 0 ? CGFloat((q3 - q1) / median) : 1
+        let reliability = min(max(1 - spread, 0), 1)
+        return (CGFloat(median), reliability)
     }
 
     /// Vision 人像分割 mask（白=人物），缩放对齐 extent；
