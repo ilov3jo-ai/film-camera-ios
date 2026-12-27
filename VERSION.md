@@ -1,6 +1,6 @@
 # Lumen Film 版本介绍
 
-## 1.0.2（2026-12-28，续批十一至三十合并，本批 51 项）
+## 1.0.2（2026-12-28，续批十一至三十三合并，本批 54 项）
 
 续批十一（GPT 源码审查 P0/P1，待冒烟+真机）：
 1. Live 后 1.5 秒帧不再被阻断：按下时不关环形门控，+1.55 秒冻结快照后才关门控合成；静图按下瞬间物化拷贝；环形间隔 0.04→1/30 真 30fps；writer/pool/timing/copy 错误全记 BootLog。
@@ -91,6 +91,15 @@
 49. 工程护栏：新增 .gitignore（__pycache__/构建产物/refs 参考素材本地留存不进仓库，CI 打包不拉 refs 加速）；新增 tools/check_luts.py LUT 单一真源校验（FilmStock cubeName 声明与 FilmCamera/LUTs/ 文件一一对应、孤儿/缺失报错、.cube 尺寸/行数/有限值合法），Codemagic 与 GitHub Actions 构建前各加一步先校验再编译；tools/__pycache__ 清理。
 50. 巨型文件纯结构拆分（逻辑零改动）：ContentView 液态玻璃与通用 UI 组件抽 GlassComponents.swift（311 行），CameraManager 档位类型/CapturedPhoto/LocationTracker 抽 CameraTypes.swift（266 行），原文搬移；两新文件注册进 project.pbxproj（BuildFile/FileReference/Group/Sources），project.yml 目录源自动包含。ContentView 约 6397→6090 行、CameraManager 约 4522→4256 行，后续按取景/底栏/面板/相册与会话/视频/Live/深度继续拆。
 51. 油润直出定版：点「油润」预设自动切 48MP（镜头支持时，不支持保持当前档并由实际档提示明示）、清后期曝光残留与胶片状态隔离；成片走 originalMode 零风格旁路（FilmProcessor 整段跳过 LUT/矩阵/曲线/颗粒/暗角/halation，只留光圈景深与斑马纹），无锐化靠成片后处理轻去锐化（采集恒 .quality 保多帧融合画质，降采集档绕开融合曾致画质差一截、Fu 已确认现画质可接受，不回退 speed/balanced）；存图 HEIF+gain map/0.98 高质量编码与 EXIF 全量不变，相册信息卡滤镜名改「油润直出」（原生改「原生」）不再笼统「原片」。已知边界：48MP HEIF 系统融合锐化无法在采集端关闭，去锐化为后处理压边缘峰；超广/前置无 48MP 时按镜头实际上限。
+
+续批三十一（胶囊手势跟手修复，待冒烟+真机）：
+52. 变焦/模式胶囊手势：普通 .gesture 改 .highPriorityGesture + DragGesture coordinateSpace .local，防外层抽屉/滑动手势抢走横拖；onEnded 按最终落点 v.location 兜底算档（极快划过/边缘抬起不再吸附错档，变焦补切倍率+轻震）；模式先收气泡（modeDragX/Index 置空动画）再 switchMode，视觉回弹与管线切换不打架；标签 lineLimit(1) 防裁断。switchMode 状态收口注释明示：setLiveMode(true) 内部 live 标记即清纯视频状态（纯视频判定 isVideoMode && !isLiveMode），不先 setVideoMode(false) 连拆连装两次重配；liquidGlass 修饰符内无自带手势（已核 GlassComponents），不与外层打架。
+
+续批三十二（GPT 液态审查修复，待冒烟+真机）：
+53. flashTopButton 复核完整无串段（GPT 所见为节选拼接假象，快门 label/括号齐全）；模式胶囊录制/合成锁定态明示（胶囊淡化、玻璃非交互、松手落别档分别 toast「录制中…/合成中…」，switchMode 守卫同口径）；变焦/模式气泡拖动跟手关隐式动画（Transaction disablesAnimations，展开/收缩仍弹簧），模式 thumb 加高光描边、拖动时更通透；顶栏菜单切换不再 .id 整卡销毁重建，同外壳 contentTransition 淡换+尺寸弹簧形变连贯；胶片抽屉下滑关闭只绑抓手+顶栏区，抽屉内滚动不再误触发；Live 震动去重（删 sensoryFeedback 双路，真机已确认 generator 路生效，按下单震+合成完成 doubleLight）。
+
+续批三十三（GPT 玻璃封装审查微调，待冒烟+真机）：
+54. 玻璃通透度微调：LiquidGlassSurface 大玻璃面黑衬底 0.38→0.10（注释与实现对齐，折射透出取景、不再暗色磨砂卡，亮景白字可读性待真机确认）；拖动气泡色散描边降噪（青 0.55→0.28、品红 0.35→0.18、黄 0.45→0.24，白高光环 0.35→0.22，外阴影 0.3→0.2，放大不再彩虹圈）；旧系统降级染色玻璃 tint 0.72→0.40（ultraThinMaterial 上不再实心色块，选中态仍可辨）。
 
 ## 1.0.1（2026-12-27 打磨批，本批 18 项）
 
