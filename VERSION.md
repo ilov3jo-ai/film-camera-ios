@@ -64,6 +64,18 @@
 46. 流畅度深挖（不砍功能）：弹簧响应缩短（点选 0.26/面板 0.34/整页 0.38）、预览宽 960→854（视频直通 720、菜单打开 640 关后立即恢复）、CIColorCube 滤镜按 LUT id 缓存模板 copy 使用、相册缩略图降采样 420→360。所有缓存/跳帧/Equatable 逐项保证参数变化立即生效：预览 Equatable 含 stock/adj/cube id/HDR/降载标志，coordinator apply 逐项比对 bump 版本，LUT 缓存按 id 键换滤镜即换模板，Live 滤镜每次变化同步。
 47. HDR 核查：原生直通原文件保 gain map；油润/胶片 gain map 逐像素补偿+原始 properties 回填保 headroom，HDR 关时直存不再写 gain map（开关真生效）；预览 EDR 层保留（rgba16Float 不降级），照片/Live 预览轻曝光点亮贴近视频界面，不改胶片 sRGB 色彩空间、不为 HDR 牺牲色彩，与原生差距可接受（Fu 定调）。Live 相机 SDR 合成无 HDR gain map。
 
+续批五（同 1.0.1，Fu 2026-12-27 23:03 修复批，待冒烟+真机）：
+
+48. 原生 HDR 点亮对齐视频：相册大图 UIImageReader 保 gain map 解码+allowedDynamicRange(.high)；预览高光掩膜增亮进 EDR（原生贴近视频、胶片轻抬不洗色），HLG 预览帧 10-bit 不再 8-bit 截断；FilmProcessor edrImage gain map 合成 helper。
+49. 胶片面板相机与滤镜双向滚动同步（六点面板+样片页，选中即滚到对应项，不成环）。
+50. 相册删除/导入/编辑保存后主界面缩略图立即刷新，删空清占位。
+51. 光圈整条砍掉：UI/深度采集/抠图/虚化管线全删，位置换曝光补偿（竖滑杆、双击归零、数值标签、设备限幅）。
+52. 相册 Live 播完自动停、播放层不吃手势，下滑/分页恢复；删除确认移根层完整显示不被遮挡，弹窗层级审计。
+53. Live 配对与信息：合成 Live 静图/片段同一 content identifier，导出逐项比对不一致重写视频保原 metadata；静图全量 EXIF（相机/镜头/ISO/焦距/光圈/快门/GPS/滤镜），资产时间用拍摄时刻。
+54. 4K 120 闪退与编码：根源 ProRes format 被选中与 HEVC settings 不一致；全档排除 ProRes/Log、帧率区间真校验、movie 恒 HEVC Main10 杜比视界、录制前全校验不合格 toast 不硬录；视频 metadata 全量（机型/镜头/ISO/位置/时间）。
+55. 拍摄信息统一：照片/Live/视频同一信息卡版式与徽标，PhotoSaver.ShootingInfo helper。
+56. 流畅度再深挖（不砍功能、参数立即生效）：编辑渲染去固定防抖同帧启动+单飞补帧、子视图 Equatable 隔离重算、水平仪/直方图独占订阅、相册解码去重预取零主线程文件查询、玻璃嵌套与大模糊降成本、预览 60fps 封顶与环形编码门控、LUT 缓存内容指纹、保存异步。
+
 ## 1.0.0（初版，此前全部修改合并去重）
 
 原 1.0.1 大批次、1.0.2 全批优化、1.0.3 界面收尾及各续批的修改内容重复合并如下，只记最终形态。
