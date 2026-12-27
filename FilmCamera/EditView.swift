@@ -447,7 +447,7 @@ struct EditView: View {
             }
             let processed = FilmProcessor.shared.process(
                 image, stock: currentStock, adj: currentAdj, cubeLUT: lut, seed: 42,
-                depth: capture.depthImage)
+                depth: capture.depthImage, portraitMatte: capture.portraitMatteImage)
             guard !Task.isCancelled,
                   let cg = FilmProcessor.shared.context.createCGImage(
                     processed, from: processed.extent) else { return }
@@ -472,7 +472,7 @@ struct EditView: View {
         Task.detached(priority: .userInitiated) {
             let processed = FilmProcessor.shared.process(
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
-                seed: CGFloat.random(in: 0...100), depth: capture.depthImage)
+                seed: CGFloat.random(in: 0...100), depth: capture.depthImage, portraitMatte: capture.portraitMatteImage)
             guard let jpeg = MarkExportRenderer.jpeg(processed: processed,
                                                      adj: currentAdj) else {
                 await MainActor.run {
@@ -1034,6 +1034,7 @@ private struct PhotoViewerView: View {
     var onEdit: (URL) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var currentIndex: Int
+    @State private var currentID: String?
     /// 当前正放大（>1 倍）的页下标：非 nil 时锁定 TabView 分页，
     /// 放大平移绝不误切到下一张
     @State private var zoomedIndex: Int?
@@ -1045,8 +1046,11 @@ private struct PhotoViewerView: View {
     init(urls: [URL], initialIndex: Int, onEdit: @escaping (URL) -> Void) {
         self.urls = urls
         self.onEdit = onEdit
-        _currentIndex = State(initialValue: urls.isEmpty ? 0
-                              : min(max(initialIndex, 0), urls.count - 1))
+        let start = urls.isEmpty ? 0
+            : min(max(initialIndex, 0), urls.count - 1)
+        _currentIndex = State(initialValue: start)
+        _currentID = State(initialValue: urls.indices.contains(start)
+                           ? urls[start].path : nil)
     }
 
     private var currentURL: URL? {
@@ -1057,28 +1061,39 @@ private struct PhotoViewerView: View {
         ZStack {
             Color.black.opacity(1 - min(dismissOffset / 420, 0.45))
                 .ignoresSafeArea()
-            TabView(selection: $currentIndex) {
-                ForEach(Array(urls.enumerated()), id: \.element.path) { index, url in
-                    PhotoViewerPage(
-                        url: url,
-                        isCurrent: index == currentIndex,
-                        onZoomChanged: { zoomed in
-                            if zoomed {
-                                zoomedIndex = index
-                            } else if zoomedIndex == index {
-                                zoomedIndex = nil
-                            }
-                        },
-                        onDismissOffsetChanged: { offset in
-                            if index == currentIndex { dismissOffset = offset }
-                        },
-                        onDismiss: { dismiss() })
-                        .tag(index)
+            // 原生横向分页 ScrollView：旧 TabView 分页被单页
+            // DragGesture/全屏 chrome 抢手势，真机左右滑不动。
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 0) {
+                    ForEach(Array(urls.enumerated()), id: \.element.path) { index, url in
+                        PhotoViewerPage(
+                            url: url,
+                            isCurrent: index == currentIndex,
+                            onZoomChanged: { zoomed in
+                                if zoomed {
+                                    zoomedIndex = index
+                                } else if zoomedIndex == index {
+                                    zoomedIndex = nil
+                                }
+                            },
+                            onDismissOffsetChanged: { offset in
+                                if index == currentIndex { dismissOffset = offset }
+                            },
+                            onDismiss: { dismiss() })
+                            .containerRelativeFrame(.horizontal)
+                            .id(url.path)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.paging)
+            .scrollPosition(id: $currentID)
+            .scrollDisabled(zoomedIndex != nil)
+            .onChange(of: currentID) { _, id in
+                if let id, let index = urls.firstIndex(where: { $0.path == id }) {
+                    currentIndex = index
                 }
             }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            // 放大时锁分页：平移只动图，不切页
-            .scrollDisabled(zoomedIndex != nil)
             chrome
         }
         .onChange(of: currentIndex) { _, _ in
@@ -1273,7 +1288,7 @@ private struct PhotoViewerPage: View {
     }
 
     private func dragGesture(container: CGSize, image: UIImage) -> some Gesture {
-        DragGesture(minimumDistance: 8)
+        DragGesture(minimumDistance: 24)
             .onChanged { value in
                 if scale > 1.01 {
                     // 放大时拖动 = 平移看其他区域，夹在边界内；

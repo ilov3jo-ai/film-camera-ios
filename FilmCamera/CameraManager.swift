@@ -85,6 +85,9 @@ struct CapturedPhoto: Identifiable {
     /// FilmProcessor.process(..., depth: capture.depthImage)，
     /// 否则成片光圈虚化仍走人像分割/径向回退。
     var depthImage: CIImage? = nil
+    /// 系统人像抠图（与 orientedImage 同方向）：深度虚化后把主体
+    /// 原样贴回，避免主体边缘一坨。
+    var portraitMatteImage: CIImage? = nil
 }
 
 /// 定位跟踪：开关读 UserDefaults "setLocation"（默认开，设置页写该 key）。
@@ -286,6 +289,7 @@ final class CameraManager: NSObject, ObservableObject {
     private var device: AVCaptureDevice?
     private var pendingStill: (data: Data, size: CGSize, image: CIImage)?
     private var pendingDepthImage: CIImage?
+    private var pendingPortraitMatteImage: CIImage?
     private var pendingRawData: Data?
     private var pendingLiveURL: URL?
     private var expectingLive = false
@@ -654,7 +658,10 @@ final class CameraManager: NSObject, ObservableObject {
         isConfigured = true
         BootLog.write("configure begin")
         session.beginConfiguration()
-        session.sessionPreset = .inputPriority
+        // Apple AVCam 官方路径：拍照 .photo、视频 .high。旧版恒
+        // .inputPriority 再手动挑大视频流 format，Live/深度在
+        // 三档像素下都可能被管线判不支持。
+        session.sessionPreset = queueVideoMode ? .high : .photo
         guard let device = Self.bestDevice(position: .back),
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else {
@@ -676,6 +683,9 @@ final class CameraManager: NSObject, ObservableObject {
         videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String:
                                      kCVPixelFormatType_32BGRA]
         videoOutput.alwaysDiscardsLateVideoFrames = true
+        // 预览只需小帧；让系统给 preview-sized buffer，避免
+        // 全尺寸视频流与 Live/深度抢管线资源。
+        videoOutput.deliversPreviewSizedOutputBuffers = true
         videoOutput.setSampleBufferDelegate(self, queue: DispatchQueue(label: "film.camera.frames"))
         if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
         if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
@@ -760,16 +770,26 @@ final class CameraManager: NSObject, ObservableObject {
         var scored: [FormatCandidate] = []
         for format in pool {
             let video = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-            let videoPixels = Double(video.width) * Double(video.height)
+            let maxFPS = format.videoSupportedFrameRateRanges
+                .map(\.maxFrameRate).max() ?? 30
             for dim in format.supportedMaxPhotoDimensions {
                 let pixels = Double(dim.width) * Double(dim.height)
                 guard pixels > 0 else { continue }
                 let deviation = abs(pixels - resolution.targetPixels) / resolution.targetPixels
                 // 偏差 >45% 视为达不到该档位（例如前置切 48MP），不硬凑
                 guard deviation <= 0.45 else { continue }
-                // 同像素档优先支持强防抖的 format（更稳），不为防抖牺牲像素档
-                let stabBonus = format.isVideoStabilizationModeSupported(.cinematicExtended) ? 0.02 : 0
-                let score = deviation - min(videoPixels / 100_000_000, 0.05) - stabBonus
+                // Live/深度只在原生拍照型 format 上可靠：4:3 视频流、
+                // 最高 30fps、视频尺寸贴近 4032×3024。旧评分奖励
+                // 大视频流，优先挑中 4K/高帧率 format，三档全灭。
+                let aspectPenalty = video.height > 0
+                    ? abs(Double(video.width) / Double(video.height) - 4.0 / 3.0) : 1
+                let fpsPenalty = maxFPS <= 30.5 ? 0.0
+                    : maxFPS <= 60.5 ? 0.35 : 1.2
+                let videoTarget = 4032.0 * 3024.0
+                let videoPixels = Double(video.width) * Double(video.height)
+                let videoPenalty = min(abs(log(max(videoPixels, 1) / videoTarget)) * 0.18, 0.6)
+                let score = deviation + aspectPenalty * 0.8
+                    + fpsPenalty + videoPenalty
                 scored.append(FormatCandidate(format: format, dim: dim, score: score))
             }
         }
@@ -999,7 +1019,15 @@ final class CameraManager: NSObject, ObservableObject {
                                          context: String) -> Bool {
         applyConnectionSettings()
         applyStabilization(effectiveStabilization, notify: false)
+        // 关键：supported 反映已提交的管线。旧版在 begin/commit
+        // 事务未提交时逐个探针，format/maxPhotoDimensions 还没
+        // 真正生效，读到的恒是旧/未定配置。先 commit 再探针，
+        // 探完重新 begin，reconcile 末尾统一 commit 配平。
+        session.commitConfiguration()
         func enableAndVerify(depthFirst: Bool) -> Bool {
+            // 人像抠图只在深度模式尝试开启；不支持不影响深度判定
+            photoOutput.isPortraitEffectsMatteDeliveryEnabled =
+                wantDepth && photoOutput.isPortraitEffectsMatteDeliverySupported
             if depthFirst {
                 photoOutput.isDepthDataDeliveryEnabled =
                     wantDepth && photoOutput.isDepthDataDeliverySupported
@@ -1020,13 +1048,14 @@ final class CameraManager: NSObject, ObservableObject {
             BootLog.write("probe \(context) depthFirst=\(depthFirst) maxPhoto=\(photoOutput.maxPhotoDimensions.width)x\(photoOutput.maxPhotoDimensions.height) liveSupported=\(photoOutput.isLivePhotoCaptureSupported) liveEnabled=\(photoOutput.isLivePhotoCaptureEnabled) depthSupported=\(photoOutput.isDepthDataDeliverySupported) depthEnabled=\(photoOutput.isDepthDataDeliveryEnabled) quality=\(photoOutput.maxPhotoQualityPrioritization.rawValue) photoStabCap=\(String(describing: photoStabilizationCap?.label)) movieInSession=\(session.outputs.contains(movieOutput)) proRAWEnabled=\(photoOutput.isAppleProRAWEnabled)")
             return liveOK && depthOK
         }
-        if enableAndVerify(depthFirst: true) { return true }
-        if wantLive && wantDepth {
-            photoOutput.isLivePhotoCaptureEnabled = false
-            photoOutput.isDepthDataDeliveryEnabled = false
-            if enableAndVerify(depthFirst: false) { return true }
-        }
-        return false
+        let ok = enableAndVerify(depthFirst: true)
+            || (wantLive && wantDepth && {
+                photoOutput.isLivePhotoCaptureEnabled = false
+                photoOutput.isDepthDataDeliveryEnabled = false
+                return enableAndVerify(depthFirst: false)
+            }())
+        session.beginConfiguration()
+        return ok
     }
 
     /// Live/深度统一重配（会话队列调用，自带 begin/commit，
@@ -1054,6 +1083,9 @@ final class CameraManager: NSObject, ObservableObject {
         BootLog.write("reconcile begin reason=\(reason) wantLive=\(wantLive) wantDepth=\(wantDepth) aperture=\(queueAperture) resolution=\(queueResolution.label) actualTier=\(actualPhotoTier.label) raw=\(queueRawEnabled) ultraWide=\(currentUltraWide) device=\(currentDevice.deviceType.rawValue)")
 
         session.beginConfiguration()
+        if session.sessionPreset != .photo {
+            session.sessionPreset = .photo
+        }
         var swappedDevice = false
         // Apple 文档硬约束：会话含 AVCaptureMovieFileOutput 时
         // isLivePhotoCaptureSupported 恒 false。拍照模式下摘掉它
@@ -1128,8 +1160,9 @@ final class CameraManager: NSObject, ObservableObject {
                     photoStabilizationCap = stage >= 1 ? .off : nil
                     photoOutput.maxPhotoQualityPrioritization =
                         stage >= 3 ? .speed : stage >= 2 ? .balanced : .quality
-                    let limit = stage == 0 ? 10 : 4
-                    for candidate in candidates.prefix(limit) {
+                    // 不再只试前 10/4 个：原生拍照 format 可能排在
+                    // 高帧率/大视频流之后。逐个实测直到命中。
+                    for candidate in candidates.prefix(48) {
                         guard Self.applyCandidate(
                             candidate, to: searchDevice,
                             photoOutput: photoOutput,
@@ -1741,6 +1774,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.currentCaptureID = settings.uniqueID
             self.pendingStill = nil
             self.pendingDepthImage = nil
+            self.pendingPortraitMatteImage = nil
             self.pendingRawData = nil
             self.pendingLiveURL = nil
             self.expectingRaw = rawFormat != nil
@@ -1766,6 +1800,9 @@ final class CameraManager: NSObject, ObservableObject {
             settings.isDepthDataDeliveryEnabled = depthReady
             settings.isDepthDataFiltered = true
             settings.embedsDepthDataInPhoto = depthReady
+            settings.isPortraitEffectsMatteDeliveryEnabled = depthReady
+                && self.photoOutput.isPortraitEffectsMatteDeliverySupported
+                && self.photoOutput.isPortraitEffectsMatteDeliveryEnabled
             BootLog.write("capture depth want=\(wantDepth) supported=\(self.photoOutput.isDepthDataDeliverySupported) enabled=\(self.photoOutput.isDepthDataDeliveryEnabled) settingsEnabled=\(depthReady)")
             if wantDepth && !depthReady {
                 DispatchQueue.main.async {
@@ -1791,6 +1828,7 @@ final class CameraManager: NSObject, ObservableObject {
                     // 不让它在用户以为失败后突然弹出编辑页/串到下一张
                     self.currentCaptureID = nil
                     self.pendingDepthImage = nil
+                    self.pendingPortraitMatteImage = nil
                     self.pendingRawData = nil
                     self.pendingLiveURL = nil
                     self.pendingLocation = nil
@@ -1821,8 +1859,9 @@ final class CameraManager: NSObject, ObservableObject {
                                     isRAW: pendingRawData != nil,
                                     cropAspect: pendingCropAspect ?? captureAspect,
                                     location: pendingLocation,
-                                    depthImage: pendingDepthImage)
-        pendingStill = nil; pendingDepthImage = nil
+                                    depthImage: pendingDepthImage,
+                                    portraitMatteImage: pendingPortraitMatteImage)
+        pendingStill = nil; pendingDepthImage = nil; pendingPortraitMatteImage = nil
         pendingRawData = nil; pendingLiveURL = nil
         pendingLocation = nil; pendingCropAspect = nil
         pendingFreshCaptureAngle = nil
@@ -2004,6 +2043,26 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         } else if queueAperture < 7.9 {
             BootLog.write("depth missing in photo (aperture=\(queueAperture)), fallback to person segmentation")
         }
+        pendingPortraitMatteImage = nil
+        if let matte = photo.portraitEffectsMatte {
+            var effectiveExif = exifOrientation ?? 1
+            if (exifOrientation == nil || exifOrientation == 1),
+               ci.extent.width > ci.extent.height,
+               let fresh = pendingFreshCaptureAngle, fresh == 90 || fresh == 270 {
+                effectiveExif = fresh == 90 ? 6 : 8
+            }
+            let orientation = CGImagePropertyOrientation(
+                rawValue: UInt32(effectiveExif)) ?? .up
+            var matteImage = CIImage(
+                cvPixelBuffer: matte.applyingExifOrientation(orientation).mattingImage)
+            if manualMirror {
+                matteImage = matteImage.transformed(
+                    by: CGAffineTransform(scaleX: -1, y: 1)
+                        .translatedBy(x: -matteImage.extent.width, y: 0))
+            }
+            pendingPortraitMatteImage = matteImage
+            BootLog.write("portrait matte received size=\(Int(matteImage.extent.width))x\(Int(matteImage.extent.height))")
+        }
         pendingStill = (data, oriented.extent.size, oriented)
         finishIfReady()
     }
@@ -2039,6 +2098,7 @@ extension CameraManager {
             self.queueVideoFormat = format
             guard self.isConfigured else { return }
             self.session.beginConfiguration()
+            self.session.sessionPreset = enabled ? .high : .photo
             if enabled {
                 if self.session.canAddOutput(self.movieOutput) {
                     self.session.addOutput(self.movieOutput)

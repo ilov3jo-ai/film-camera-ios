@@ -559,6 +559,16 @@ struct TextureControlsView: View {
 /// 全部风格缩略图的内存缓存：只生成一次（192px 小图，十余张内存可忽略），
 /// 之后打开抽屉/六点菜单直接取，不再现算。锁保护，任意线程可读可写。
 /// 编辑页不用此缓存（缩略图要反映当前照片），走 StyleThumbnailStrip 原路径。
+/// 固定样片（打包进 App 的两张图）：样片/拍摄页缩略图只用它，
+/// 不从取景器抓帧，避免每次打开都不一样、看不出滤镜差异。
+enum FixedSample {
+    static func image(named name: String) -> CIImage? {
+        guard let ui = UIImage(named: name) else { return nil }
+        return CIImage(image: ui)
+    }
+    static var primary: CIImage? { image(named: "SampleA") }
+}
+
 final class StyleThumbnailCache {
     static let shared = StyleThumbnailCache()
     private let lock = NSLock()
@@ -633,15 +643,17 @@ final class StyleThumbnailCache {
         thumbAdj.paletteTone = 0
         thumbAdj.paletteColor = 0
         thumbAdj.aperture = 16
-        thumbAdj.strength = 0.55 // 与取景默认观感一致（满格封顶后实际约0.36）
+        thumbAdj.strength = 0.80 // 逐款覆盖为各自默认强度（见下）
         thumbAdj.originalMode = false
         thumbAdj.texture = .standard
         thumbAdj.markStyle = .off
         var result: [String: UIImage] = [:]
         for item in stocks {
+            var itemAdj = thumbAdj
+            itemAdj.strength = item.defaultStrength
             let lut = item.cubeName.flatMap { cubeCache[$0] }
             let processed = FilmProcessor.shared.process(
-                image, stock: item, adj: thumbAdj, cubeLUT: lut, seed: 7)
+                image, stock: item, adj: itemAdj, cubeLUT: lut, seed: 7)
             if let cg = FilmProcessor.shared.context.createCGImage(
                 processed, from: processed.extent) {
                 result[item.id] = UIImage(cgImage: cg)
@@ -866,7 +878,7 @@ struct StyleThumbnailStrip: View {
                                 LinearGradient(
                                     colors: item.isMonochrome
                                         ? [.white, .gray]
-                                        : [Color.sunset, Color(red: 0.85, green: 0.25, blue: 0.15)],
+                                        : [Color.white.opacity(0.35), Color.white.opacity(0.12)],
                                     startPoint: .topLeading, endPoint: .bottomTrailing)
                             }
                         }
@@ -874,18 +886,18 @@ struct StyleThumbnailStrip: View {
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(selected ? Color.sunset : .white.opacity(0.25),
+                                .strokeBorder(selected ? Color.white : .white.opacity(0.25),
                                               lineWidth: selected ? 2.5 : 1))
                         if selected {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 17, weight: .bold))
-                                .foregroundStyle(.black, Color.sunset)
+                                .foregroundStyle(.black, Color.white)
                                 .offset(x: 5, y: -5)
                         }
                     }
                     Text(item.name)
                         .font(.caption2.weight(selected ? .bold : .regular))
-                        .foregroundStyle(selected ? Color.sunset : .white.opacity(0.65))
+                        .foregroundStyle(selected ? Color.white : .white.opacity(0.65))
                         .lineLimit(1).minimumScaleFactor(0.75)
                         .frame(width: 68, height: 14)
                 }
@@ -921,7 +933,8 @@ struct StyleThumbnailStrip: View {
             if !cached.isEmpty { thumbnails = cached }
             if StyleThumbnailCache.shared.isComplete { return }
         }
-        guard let baseImage else { return }
+        // 拍摄页固定样片；编辑页才用当前照片
+        guard let baseImage = precache ? FixedSample.primary : baseImage else { return }
         let token = refreshToken
         let currentAdj = adj
         let cache = cubeCache
@@ -958,20 +971,20 @@ struct CameraSampleSheet: View {
     @Binding var stock: FilmStock
     var adj: FilmAdjustments
     var cubeCache: [String: CubeLUT]
-    var baseImage: CIImage?
     @Environment(\.dismiss) private var dismiss
     @State private var images: [String: UIImage] = [:]
     @State private var isRendering = true
 
     /// 当前相机全部风格；导入 LUT（custom）不在阵容里，只显示当前一张
     private var sampleStocks: [FilmStock] {
+        // 固定两张对比图：当前相机前两种风格，同一固定样片
         let list = FilmStock.stocks(forCamera: stock.cameraID)
-        return list.isEmpty ? [stock] : list
+        return list.isEmpty ? [stock] : Array(list.prefix(2))
     }
 
     /// 切相机/强度变化/LUT 后到时重新渲染
     private var renderKey: String {
-        "\(stock.cameraID)|\(cubeCache.count)|\(baseImage == nil)|\(Int(adj.strength * 100))"
+        "\(stock.cameraID)|\(cubeCache.count)|fixed|\(Int(adj.strength * 100))"
     }
 
     var body: some View {
@@ -991,9 +1004,7 @@ struct CameraSampleSheet: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
                 }
-                Text(baseImage == nil
-                     ? "合成彩色测试图渲染 · 强度跟随当前模拟强度"
-                     : "当前取景画面渲染 · 强度跟随当前模拟强度")
+                Text("固定样片渲染 · 强度跟随当前模拟强度")
                     .font(.caption2).foregroundStyle(.white.opacity(0.45))
                     .lineLimit(1).minimumScaleFactor(0.8)
                     .padding(.bottom, 10)
@@ -1049,7 +1060,7 @@ struct CameraSampleSheet: View {
                         }
                         .foregroundStyle(selected ? .black : .white)
                         .padding(.horizontal, 14).padding(.vertical, 9)
-                        .background(selected ? Color.sunset
+                        .background(selected ? Color.white
                                         : Color.white.opacity(0.10),
                                     in: Capsule())
                         .contentShape(Capsule())
@@ -1085,14 +1096,14 @@ struct CameraSampleSheet: View {
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(selected ? Color.sunset
+                        .strokeBorder(selected ? Color.white
                                           : .white.opacity(0.18),
                                       lineWidth: selected ? 2.5 : 1))
                 HStack(spacing: 6) {
                     // 标签只写风格名，不重复相机名
                     Text(item.name)
                         .font(.subheadline.bold())
-                        .foregroundStyle(selected ? Color.sunset : .white)
+                        .foregroundStyle(.white)
                         .lineLimit(1).minimumScaleFactor(0.8)
                     Spacer(minLength: 0)
                     if selected {
@@ -1114,7 +1125,7 @@ struct CameraSampleSheet: View {
     private func renderSamples() async {
         let stocks = sampleStocks
         let cache = cubeCache
-        let base = baseImage
+        let base = FixedSample.primary
         var sampleAdj = adj
         sampleAdj.originalMode = false
         sampleAdj.grainEnabled = false
@@ -1747,8 +1758,7 @@ struct ContentView: View {
         .sheet(isPresented: $showSampleSheet) {
             // 传 stock 绑定：浮层内切相机样片跟随，选风格也回写拍摄页；
             // 原片模式同样可看（渲染时强制关原片套模拟对比）
-            CameraSampleSheet(stock: $stock, adj: adj, cubeCache: cubeCache,
-                              baseImage: drawerSnapshot)
+            CameraSampleSheet(stock: $stock, adj: adj, cubeCache: cubeCache)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
         }
@@ -1898,9 +1908,9 @@ struct ContentView: View {
         // 风格缩略图预缓存：相机与 LUT 就绪后后台预生成全部风格，
         // 打开抽屉/六点菜单直接取缓存，不现算（失败则首次打开时补生成）
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-            if let frame = camera.snapshotFrame() {
+            if let fixed = FixedSample.primary {
                 StyleThumbnailCache.shared.prewarm(
-                    baseImage: frame, adj: adj, cubeCache: cubeCache)
+                    baseImage: fixed, adj: adj, cubeCache: cubeCache)
             }
         }
         DispatchQueue.global(qos: .utility).async {
@@ -2167,7 +2177,7 @@ struct ContentView: View {
             }
             let processed = FilmProcessor.shared.process(
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
-                seed: CGFloat.random(in: 0...100), depth: capture.depthImage)
+                seed: CGFloat.random(in: 0...100), depth: capture.depthImage, portraitMatte: capture.portraitMatteImage)
             // 导出像素 = 裁切后原图尺寸（水印绘制 scale=1，见 MarkExportRenderer）
             guard let jpeg = MarkExportRenderer.jpeg(processed: processed,
                                                      adj: currentAdj)
@@ -3460,7 +3470,7 @@ struct ContentView: View {
             HStack(spacing: 12) {
                 Text("模拟强度").font(.subheadline).foregroundStyle(.white)
                     .frame(width: 76, alignment: .leading)
-                GuardedSlider(value: $adj.strength, range: 0...1)
+                GuardedSlider(value: $adj.strength, range: 0...1, tint: .white)
                 Text("\(Int((adj.strength * 100).rounded()))")
                     .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.75))
                     .frame(width: 36, alignment: .trailing)
@@ -3576,10 +3586,10 @@ struct ContentView: View {
             }
             .foregroundStyle(selected ? .black : .white)
             .frame(maxWidth: .infinity).padding(.vertical, 10)
-            .background(selected ? Color.sunset : Color.white.opacity(0.10),
+            .background(selected ? Color.white : Color.white.opacity(0.10),
                         in: Capsule())
             .overlay(Capsule().strokeBorder(
-                selected ? Color.sunset : .white.opacity(0.2), lineWidth: 1))
+                selected ? Color.white : .white.opacity(0.2), lineWidth: 1))
             .contentShape(Capsule())
         }
         .accessibilityLabel("预设 \(title)")
@@ -3618,12 +3628,13 @@ struct ContentView: View {
         HStack(spacing: 8) {
             Text(adj.originalMode ? "原片" : "胶片 · 质感")
                 .font(.headline).foregroundStyle(.white)
-                .lineLimit(1).minimumScaleFactor(0.8)
+                .lineLimit(1).fixedSize(horizontal: true, vertical: false)
 
             // 原片单独开关（不与胶片/质感连体）
             HStack(spacing: 6) {
                 Text("原片").font(.subheadline.bold())
-                    .foregroundStyle(adj.originalMode ? Color.sunset : .white.opacity(0.85))
+                    .foregroundStyle(adj.originalMode ? Color.white : .white.opacity(0.85))
+                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 Toggle("", isOn: Binding(
                     get: { adj.originalMode },
                     set: { on in
@@ -3640,17 +3651,16 @@ struct ContentView: View {
                     .scaleEffect(0.82)
                     .frame(width: 44)
             }
-            .padding(.horizontal, 12).padding(.vertical, 6)
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .fixedSize(horizontal: true, vertical: false)
             .liquidGlass(cornerRadius: 999, interactive: true)
             .accessibilityLabel("原片开关")
+
+            Spacer(minLength: 0)
 
             // 样片：当前相机全部风格同图对比（原片模式也可看），
             // 打开前抓一帧取景作对比底图，抓不到用合成彩色测试图
             Button {
-                if let frame = camera.snapshotFrame() {
-                    drawerSnapshot = frame
-                    drawerSnapshotToken += 1
-                }
                 Haptics.impact(.light)
                 showSampleSheet = true
             } label: {
@@ -3665,9 +3675,8 @@ struct ContentView: View {
                 .liquidGlass(cornerRadius: 999, interactive: true)
                 .contentShape(Capsule())
             }
-            .accessibilityLabel("样片对比，当前相机全部风格")
+            .accessibilityLabel("样片对比，当前相机两种风格")
 
-            Spacer(minLength: 0)
             Button { closeControlPanel() } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 14, weight: .bold))
@@ -3799,7 +3808,7 @@ struct ContentView: View {
             Text("模拟强度").font(.subheadline).foregroundStyle(.white)
                 .lineLimit(1)
                 .frame(width: 76, alignment: .leading)
-            GuardedSlider(value: $adj.strength, range: 0...1)
+            GuardedSlider(value: $adj.strength, range: 0...1, tint: .white)
             Text("\(Int((adj.strength * 100).rounded()))")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.white.opacity(0.75))
@@ -4033,10 +4042,10 @@ struct ContentView: View {
                         }
                         .foregroundStyle(selected ? .black : .white)
                         .padding(.horizontal, 14).padding(.vertical, 9)
-                        .background(selected ? Color.sunset : .white.opacity(0.10),
+                        .background(selected ? Color.white : .white.opacity(0.10),
                                     in: Capsule())
                         .overlay(Capsule().strokeBorder(
-                            selected ? Color.sunset : .white.opacity(0.2), lineWidth: 1))
+                            selected ? Color.white : .white.opacity(0.2), lineWidth: 1))
                     }
                     .disabled(adj.originalMode)
                     .opacity(adj.originalMode ? 0.4 : 1)
@@ -4564,7 +4573,7 @@ struct VersionNotesView: View {
             "二级菜单单层简化，不再胶囊套胶囊；视频防抖收进视频格式菜单",
             "相册大图左右滑动看图，空白处下拉返回拍摄",
             "胶片选择不重复相机名；六点菜单图标横向一排",
-            "样片按钮：原片开关旁，按当前相机看各风格同图对比",
+            "样片固定两张对比图按当前相机两种风格，不取景；原片横向、样片靠右，面板选中收橙改白",
         ]),
         ("设置", [
             "水印/时间戳只在设置里出现，默认关闭",
@@ -4572,8 +4581,8 @@ struct VersionNotesView: View {
             "Live 生效修复：格式优先选支持 Live 的，导出配对标识齐全；照片防抖 Live 开才生效、关则关闭，视频防抖不变",
             "原片照片进编辑选滤镜即套用",
             "光圈虚化升级：人像分割景深，主体清晰背景虚化；光圈调节加一键恢复默认（ƒ/8）",
-            "Live 深挖修复：最终配置实测探针，自动切真支持的像素档并提示，带声音",
-            "光圈深度采集：拍摄时系统深度数据虚化，近清远虚更真",
+            "Live 按系统拍照管线重配：原生拍照格式优先、提交后探针，自动切真支持档位",
+            "光圈系统深度 + 人像抠图贴回主体，无深度不再径向糊",
         ]),
         ("色彩", [
             "新增模拟相机：华为 P9 徕卡（徕卡标准 / 徕卡鲜艳），照成品图分析烘焙，满格不过艳",

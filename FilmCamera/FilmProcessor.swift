@@ -40,7 +40,8 @@ final class FilmProcessor {
     func process(_ input: CIImage, stock: FilmStock, adj: FilmAdjustments,
                  cubeLUT: CubeLUT? = nil, seed: CGFloat = 0,
                  zebra: Bool = false, preview: Bool = false,
-                 depth: CIImage? = nil) -> CIImage {
+                 depth: CIImage? = nil,
+                 portraitMatte: CIImage? = nil) -> CIImage {
         var img = input
         let extent = img.extent
         guard extent.width > 0, extent.height > 0,
@@ -57,7 +58,7 @@ final class FilmProcessor {
                     kCIInputRadiusKey: max(1.5, extent.width / 900.0),
                     kCIInputIntensityKey: 0.65])
             }
-            out = applyAperture(out, adj: adj, extent: extent, preview: preview, depth: depth)
+            out = applyAperture(out, adj: adj, extent: extent, preview: preview, depth: depth, portraitMatte: portraitMatte)
             if zebra { out = applyZebra(out, extent: extent) }
             return checkedSize(out, extent: extent, stage: "original")
         }
@@ -207,7 +208,7 @@ final class FilmProcessor {
 
         // 9.6) 模拟光圈（ƒ 按钮，仿原生景深控制）：f 值越小边缘虚化越强，
         // 中心保持清晰；f/8 及以上不处理（最自然全清晰）
-        img = applyAperture(img, adj: adj, extent: extent, preview: preview, depth: depth)
+        img = applyAperture(img, adj: adj, extent: extent, preview: preview, depth: depth, portraitMatte: portraitMatte)
 
         // 10) 颗粒（独立开关，可叠加任意质感；强度沿用参数面板数值）：随机噪声 → 单色 → 按亮度加权（中间调最明显，模拟卤化银统计）
         let grainAmount = (!preview && adj.grainEnabled && adj.texture == .grain)
@@ -388,7 +389,8 @@ final class FilmProcessor {
     /// 减抠图假感。f/8+ 全清晰零开销，f 越小虚化越强。
     private func applyAperture(_ img: CIImage, adj: FilmAdjustments,
                                extent: CGRect, preview: Bool = false,
-                               depth: CIImage? = nil) -> CIImage {
+                               depth: CIImage? = nil,
+                               portraitMatte: CIImage? = nil) -> CIImage {
         let f = min(max(adj.aperture, 1.4), 16)
         guard f < 7.9 else { return img }
         let amount = CGFloat((log2(8.0) - log2(f)) / (log2(8.0) - log2(1.4)))
@@ -398,10 +400,22 @@ final class FilmProcessor {
         if let depth, let blurred = depthBlur(img, depth: depth,
                                               aperture: f, amount: amount,
                                               extent: extent) {
+            // 系统人像抠图把主体原样贴回，边缘不糊成一坨
+            if let portraitMatte,
+               let alignedMatte = alignedDepth(portraitMatte, extent: extent) {
+                let feather = max(1.5, minSide * 0.004)
+                let softMatte = alignedMatte.clampedToExtent()
+                    .applyingFilter("CIGaussianBlur",
+                                    parameters: [kCIInputRadiusKey: feather])
+                    .cropped(to: extent)
+                return img.applyingFilter("CIBlendWithMask", parameters: [
+                    kCIInputBackgroundImageKey: blurred,
+                    kCIInputMaskImageKey: softMatte]).cropped(to: extent)
+            }
             return blurred
         }
         // 回退半径收敛：旧 0.004+0.020*amount^1.2 边缘虚化过假
-        let radius = maxSide * (0.003 + 0.014 * pow(amount, 1.2))
+        let radius = maxSide * (0.002 + 0.010 * pow(amount, 1.2))
         // 背景虚化 mask：白=虚化最强。有人像用分割反相 mask，
         // 大羽化防抠图感、峰值封顶 0.85；无人像径向渐变
         // （中心清、四角虚，清晰区放大、峰值收敛）
@@ -412,7 +426,7 @@ final class FilmProcessor {
                 .applyingFilter("CIGaussianBlur",
                                 parameters: [kCIInputRadiusKey: feather])
                 .cropped(to: extent)
-            let peak = amount * 0.85
+            let peak = amount * 0.72
             blurMask = soft.applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: -peak, y: 0, z: 0, w: 0),
                 "inputGVector": CIVector(x: 0, y: -peak, z: 0, w: 0),
@@ -421,17 +435,8 @@ final class FilmProcessor {
                 "inputBiasVector": CIVector(x: peak, y: peak, z: peak, w: 1)])
                 .cropped(to: extent)
         } else {
-            let cornerDistance = hypot(extent.width, extent.height) / 2
-            let peak = amount * 0.8
-            guard let radial = CIFilter(name: "CIRadialGradient", parameters: [
-                "inputCenter": CIVector(x: extent.midX, y: extent.midY),
-                "inputRadius0": minSide * 0.34,
-                "inputRadius1": cornerDistance * 0.95,
-                "inputColor0": CIColor(red: 0, green: 0, blue: 0, alpha: 1),
-                "inputColor1": CIColor(red: peak, green: peak,
-                                       blue: peak, alpha: 1)])?.outputImage
-            else { return img }
-            blurMask = radial.cropped(to: extent)
+            // 无深度又无人像：宁可不虚，也不径向糊成一坨假景深
+            return img
         }
         let blurred = img.clampedToExtent().applyingFilter(
             "CIMaskedVariableBlur", parameters: [
