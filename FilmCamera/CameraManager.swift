@@ -16,10 +16,13 @@ enum PhotoResolution: Int, CaseIterable, Identifiable {
     var targetPixels: Double { Double(rawValue) * 1_000_000 }
 }
 
-/// 防抖等级：关闭 / 一级 / 二级 / 三级，默认二级（更稳）。
-/// 映射整体上移一档：off / cinematic / cinematicExtended / cinematicExtendedEnhanced，
-/// 档位区别明显；不支持的镜头/格式系统自动降级并 toast 实际档位。
-/// 三条连接（预览/照片 Live/视频 movie）统一应用所选等级，不再随 Live 开关关闭。
+/// 防抖等级：关闭 / 一级 / 二级 / 三级，默认二级。
+/// 照片 Live 映射：off / cinematic / cinematicExtended /
+/// cinematicExtendedEnhanced（Live 片段短，强防抖才看得出）。
+/// 视频映射整体减弱一档（Fu 2026-12-27：视频三级区别不明显、
+/// 整体太强）：off / standard / cinematic / cinematicExtended，
+/// 相邻档物理差距拉开；不支持的镜头/格式系统自动降级并 toast。
+/// 三条连接（预览/照片 Live/视频 movie）统一应用所选等级。
 enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
     case off = 0, level1 = 1, level2 = 2, level3 = 3
     var id: Int { rawValue }
@@ -31,6 +34,7 @@ enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
         case .level3: return "三级"
         }
     }
+    /// 照片 Live 连接映射（强档）
     var mode: AVCaptureVideoStabilizationMode {
         switch self {
         case .off: return .off
@@ -41,6 +45,15 @@ enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
             return .cinematicExtended
         }
     }
+    /// 视频连接映射（整体减弱一档，三级差距拉开）
+    var videoMode: AVCaptureVideoStabilizationMode {
+        switch self {
+        case .off: return .off
+        case .level1: return .standard
+        case .level2: return .cinematic
+        case .level3: return .cinematicExtended
+        }
+    }
     init(mode: AVCaptureVideoStabilizationMode) {
         if #available(iOS 18.0, *), mode == .cinematicExtendedEnhanced {
             self = .level3
@@ -49,6 +62,19 @@ enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
         switch mode {
         case .standard, .cinematic: self = .level1
         case .cinematicExtended: self = .level2
+        default: self = .off
+        }
+    }
+    /// 视频实际档位反查（与 videoMode 对应）
+    init(videoMode mode: AVCaptureVideoStabilizationMode) {
+        if #available(iOS 18.0, *), mode == .cinematicExtendedEnhanced {
+            self = .level3
+            return
+        }
+        switch mode {
+        case .standard: self = .level1
+        case .cinematic: self = .level2
+        case .cinematicExtended: self = .level3
         default: self = .off
         }
     }
@@ -88,6 +114,11 @@ struct CapturedPhoto: Identifiable {
     /// 系统人像抠图（与 orientedImage 同方向）：深度虚化后把主体
     /// 原样贴回，避免主体边缘一坨。
     var portraitMatteImage: CIImage? = nil
+    /// 拍摄元数据（AVCapturePhoto.metadata 原样）：相机/镜头/ISO/
+    /// 焦距/EV/光圈/快门等，成片重编码会剥 EXIF，保存时靠它写回，
+    /// 否则系统相册显示「无相机信息/无镜头信息」。相册图进编辑时
+    /// 由 PhotoSaver.imageProperties 读回填充。
+    var metadata: [String: Any] = [:]
 }
 
 /// 定位跟踪：开关读 UserDefaults "setLocation"（默认开，设置页写该 key）。
@@ -287,7 +318,7 @@ final class CameraManager: NSObject, ObservableObject {
     private var audioInput: AVCaptureDeviceInput?
     private var recordTimer: Timer?
     private var device: AVCaptureDevice?
-    private var pendingStill: (data: Data, size: CGSize, image: CIImage)?
+    private var pendingStill: (data: Data, size: CGSize, image: CIImage, metadata: [String: Any])?
     private var pendingDepthImage: CIImage?
     private var pendingPortraitMatteImage: CIImage?
     private var pendingRawData: Data?
@@ -607,12 +638,13 @@ final class CameraManager: NSObject, ObservableObject {
 
     /// 实际生效防抖（会话队列读，Fu 定版联动）：
     /// - 照片模式：Live 开防抖才生效，Live 关防抖关闭；
-    /// - 视频模式：防抖恒生效（与 Live 无关），4K60 封顶一级。
+    /// - 视频模式：防抖恒生效（与 Live 无关），4K60 封顶二级
+    ///   （视频映射减弱后二级=cinematic，与旧封顶物理档一致）。
     private var effectiveStabilization: LiveStabilizationLevel {
         if queueVideoMode {
             if queueVideoFormat == .uhd60,
-               queueStabilization.rawValue > LiveStabilizationLevel.level1.rawValue {
-                return .level1
+               queueStabilization.rawValue > LiveStabilizationLevel.level2.rawValue {
+                return .level2
             }
             return queueStabilization
         }
@@ -738,7 +770,7 @@ final class CameraManager: NSObject, ObservableObject {
                 }
             }
         }
-        // 防抖：三条连接统一应用所选等级（4K60 封顶一级）
+        // 防抖：三条连接统一应用所选等级（4K60 封顶二级）
         applyStabilization(effectiveStabilization, notify: false)
         session.commitConfiguration()
         // 最终配置（format/maxPhotoDimensions/防抖/质量优先/输出集合
@@ -1444,10 +1476,17 @@ final class CameraManager: NSObject, ObservableObject {
                cap.rawValue < connLevel.rawValue {
                 connLevel = cap
             }
-            item.conn.preferredVideoStabilizationMode = connLevel.mode
+            // 只有照片 Live 连接用强映射；预览/movie 用减弱映射。
+            // 预览连接也上 cinematicExtended 会与 Live 同抢管线，
+            // 探针被迫把照片防抖封顶到一级/关闭，用户感知
+            // 「Live 防抖未生效」；预览减弱后照片连接可保所选档，
+            // 预览裁切更少也更跟手。
+            let useVideoMapping = item.name != "photoLive"
+            item.conn.preferredVideoStabilizationMode =
+                useVideoMapping ? connLevel.videoMode : connLevel.mode
         }
         for item in existing {
-            BootLog.write("stabilization conn=\(item.name) supported=\(item.conn.isVideoStabilizationSupported) preferred=\(LiveStabilizationLevel(mode: item.conn.preferredVideoStabilizationMode).label) active=\(LiveStabilizationLevel(mode: item.conn.activeVideoStabilizationMode).label) selected=\(queueStabilization.label) effective=\(level.label)")
+            BootLog.write("stabilization conn=\(item.name) supported=\(item.conn.isVideoStabilizationSupported) preferred=\(item.conn.preferredVideoStabilizationMode.rawValue) active=\(item.conn.activeVideoStabilizationMode.rawValue) selected=\(queueStabilization.label) effective=\(level.label) videoMode=\(queueVideoMode)")
         }
         guard notify else { return }
         // 等系统把 active 档位定下来再核对，避免读到切换前的旧值误报降级
@@ -1456,20 +1495,28 @@ final class CameraManager: NSObject, ObservableObject {
             guard self.effectiveStabilization == level else { return }
             let supported = existing.filter { $0.conn.isVideoStabilizationSupported }
             for item in existing {
-                BootLog.write("stabilization settled conn=\(item.name) supported=\(item.conn.isVideoStabilizationSupported) active=\(LiveStabilizationLevel(mode: item.conn.activeVideoStabilizationMode).label)")
+                BootLog.write("stabilization settled conn=\(item.name) supported=\(item.conn.isVideoStabilizationSupported) active=\(item.conn.activeVideoStabilizationMode.rawValue)")
             }
-            // 实际档位取支持连接中最低者；全不支持则实际关闭
-            let actual = supported
-                .map { LiveStabilizationLevel(mode: $0.conn.activeVideoStabilizationMode) }
+            // 实际档位只看成片连接：照片模式看 photoLive（预览
+            // 故意减弱不算降级），视频模式看 movie/预览（减弱
+            // 映射反查）；相关连接全不支持则实际关闭
+            let relevant = supported.filter {
+                self.queueVideoMode ? $0.name != "photoLive"
+                                    : $0.name == "photoLive"
+            }
+            let actual = relevant
+                .map { self.queueVideoMode
+                    ? LiveStabilizationLevel(videoMode: $0.conn.activeVideoStabilizationMode)
+                    : LiveStabilizationLevel(mode: $0.conn.activeVideoStabilizationMode) }
                 .min(by: { $0.rawValue < $1.rawValue }) ?? .off
             let selected = self.queueStabilization
             let capped4K60 = self.queueVideoMode && self.queueVideoFormat == .uhd60
-                && selected.rawValue > LiveStabilizationLevel.level1.rawValue
+                && selected.rawValue > LiveStabilizationLevel.level2.rawValue
             DispatchQueue.main.async {
                 if actual.rawValue < selected.rawValue {
                     BootLog.write("stabilization degraded selected=\(selected.label) actual=\(actual.label) capped4K60=\(capped4K60)")
                     self.onStabilizationMessage?(capped4K60
-                        ? "4K60 防抖最高一级，已按\(actual.label)生效"
+                        ? "4K60 防抖最高二级，已按\(actual.label)生效"
                         : "当前镜头/格式防抖最高\(actual.label)，已按\(actual.label)生效")
                 } else if confirm {
                     self.onStabilizationMessage?(
@@ -1730,9 +1777,11 @@ final class CameraManager: NSObject, ObservableObject {
     func capturePhoto() {
         guard !isCapturing, !isSwitchingResolution, !isVideoMode else { return }
         isCapturing = true
-        if shutterSound { AudioServicesPlaySystemSound(1108) }
         let wantRaw = rawEnabled && rawSupported
         let wantLive = livePhotoEnabled && !wantRaw
+        // Live 录音会把自播咔嚓声录进去（Fu 真机反馈）：Live
+        // 开时不播快门声，环境声照常录；非 Live 照常咔嚓。
+        if shutterSound && !wantLive { AudioServicesPlaySystemSound(1108) }
         let wantDepth = aperture < 7.9 && !wantRaw
         let hdr = hdrEnabled, flash = flashMode
         let original = originalMode, sharpen = sharpeningEnabled
@@ -1899,7 +1948,8 @@ final class CameraManager: NSObject, ObservableObject {
                                     cropAspect: pendingCropAspect ?? captureAspect,
                                     location: pendingLocation,
                                     depthImage: pendingDepthImage,
-                                    portraitMatteImage: pendingPortraitMatteImage)
+                                    portraitMatteImage: pendingPortraitMatteImage,
+                                    metadata: still.metadata)
         pendingStill = nil; pendingDepthImage = nil; pendingPortraitMatteImage = nil
         pendingRawData = nil; pendingLiveURL = nil
         pendingLocation = nil; pendingCropAspect = nil
@@ -2101,7 +2151,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             pendingPortraitMatteImage = matteImage
             BootLog.write("portrait matte received size=\(Int(matteImage.extent.width))x\(Int(matteImage.extent.height))")
         }
-        pendingStill = (data, oriented.extent.size, oriented)
+        pendingStill = (data, oriented.extent.size, oriented, photo.metadata)
         finishIfReady()
     }
 
@@ -2234,7 +2284,7 @@ extension CameraManager {
                 && format.isVideoHDRSupported
             let excess = Double(dims.width - option.width) + Double(dims.height - option.height)
             // HDR 只作同尺寸 tiebreak（-0.5），绝不为 HDR 牺牲尺寸/fps 档位
-            // 同尺寸优先支持强防抖 format；4K60 封顶一级提示逻辑不变
+            // 同尺寸优先支持强防抖 format；4K60 封顶二级提示逻辑不变
             let stabCapable = format.isVideoStabilizationModeSupported(.cinematicExtended)
             let score = excess
                 + (dims.width == option.width && dims.height == option.height ? 0 : 10000)

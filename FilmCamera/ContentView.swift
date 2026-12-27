@@ -2197,7 +2197,14 @@ struct ContentView: View {
                     rawData: capture.rawData,
                     liveMovieURL: capture.liveURL,
                     location: capture.location
-                        ?? LocationTracker.shared.latestLocation)
+                        ?? LocationTracker.shared.latestLocation,
+                    // 滤镜名写 EXIF，相册上滑信息卡快速对比
+                    filterName: currentAdj.originalMode
+                        ? "原片"
+                        : "\(currentStock.cameraName) · \(currentStock.name)"
+                            + " · 强度 \(Int((currentAdj.strength * 100).rounded()))%",
+                    // 相机/镜头/ISO/焦距/EV/光圈/快门写回成片 EXIF
+                    metadata: capture.metadata)
                 await MainActor.run {
                     Haptics.success()
                     showToast(capture.rawData != nil
@@ -2303,7 +2310,7 @@ struct ContentView: View {
         let liveGate = captureMode != .video && !camera.livePhotoEnabled
         return menuCard(.stabilization, title: "防抖",
                         note: liveGate ? "照片模式 Live 开启后防抖生效"
-                            : captureMode == .video ? "视频防抖恒生效，4K 60 最高一级"
+                            : captureMode == .video ? "视频防抖恒生效，4K 60 最高二级"
                             : "Live 开启中，防抖生效") {
             menuSegments {
                 ForEach(LiveStabilizationLevel.allCases) { level in
@@ -2422,7 +2429,7 @@ struct ContentView: View {
 
     private var videoFormatMenuCard: some View {
         menuCard(.videoFormat, title: "视频格式",
-                 note: "原始相机录制，不套胶片滤镜和颗粒；视频防抖恒生效，4K 60 最高一级") {
+                 note: "原始相机录制，不套胶片滤镜和颗粒；视频防抖恒生效，4K 60 最高二级") {
             VStack(alignment: .leading, spacing: 10) {
                 menuSegments {
                     ForEach([VideoFormatOption.hd30, .hd60]) { option in
@@ -2469,12 +2476,6 @@ struct ContentView: View {
 
     private var topBar: some View {
         HStack(spacing: 0) {
-            // 照片模式防抖图标只在 Live 开时显示（Live 关防抖关且隐藏图标，
-            // Fu 2026-12-27）；视频模式顶栏不放防抖，收进视频格式二级菜单
-            if captureMode != .video && camera.livePhotoEnabled {
-                stabilizationTopButton
-            }
-
             if captureMode == .video {
                 // 视频顶栏：闪光灯常亮 + 视频格式；不显示拍照的 Live/画幅/HEIF/HDR
                 torchTopButton
@@ -2493,6 +2494,12 @@ struct ContentView: View {
             } else {
                 flashTopButton
                 liveTopButton
+                // 防抖紧跟 Live 图标后边（Fu 2026-12-27）：Live 开
+                // 才显示，Live 关防抖关且隐藏，隐藏处不留空位、
+                // 后边按钮自动补位（HStack 条件视图不占宽）
+                if camera.livePhotoEnabled {
+                    stabilizationTopButton
+                }
                 aspectTopButton
                 formatTopButton
                 hdrTopButton
@@ -2504,6 +2511,8 @@ struct ContentView: View {
         .font(.system(size: 19, weight: .medium))
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 6).padding(.top, 6).padding(.bottom, 4)
+        // 防抖图标显隐时其余按钮平滑补位，不跳不留空
+        .animation(glassSpring, value: camera.livePhotoEnabled)
     }
 
     /// 防抖按钮：点开二级菜单选 关闭/一级/二级/三级。
@@ -4104,7 +4113,9 @@ struct FilmPreviewView: UIViewRepresentable {
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         view.isPaused = false
         view.enableSetNeedsDisplay = false
-        view.preferredFramesPerSecond = 30
+        // 60 帧跟手（Fu：丝滑不卡顿）；预览已降采样 960 宽，
+        // 16 Pro GPU 余量足，拍照/视频统一 60
+        view.preferredFramesPerSecond = 60
         context.coordinator.stock = stock
         context.coordinator.adj = adj
         context.coordinator.cubeLUT = cubeLUT
@@ -4119,9 +4130,8 @@ struct FilmPreviewView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UIView, context: Context) {
-        // 视频 60 帧预览跟上，拍照 30 帧省电降热
-        if let mtk = view as? MTKView {
-            mtk.preferredFramesPerSecond = rawPreview ? 60 : 30
+        if let mtk = view as? MTKView, mtk.preferredFramesPerSecond != 60 {
+            mtk.preferredFramesPerSecond = 60
         }
         context.coordinator.stock = stock
         context.coordinator.adj = adj
@@ -4599,6 +4609,15 @@ struct VersionNotesView: View {
             "六点菜单胶片页收紧，不再留空缺",
             "色彩默认强度拉高（各款 72-92%），相机差异一眼可辨，满格封顶不变不过艳",
             "色彩管线统一显式 sRGB（烘焙/预览/成片/导出同一声明，成片不再覆盖内嵌色彩配置）；14 款按色相方向重烘拉开差异，满格封顶不变",
+            "色彩差异再拉一点：14 款 LUT 偏离放大 15% 重烘，满格封顶不变不过艳",
+        ]),
+        ("打磨", [
+            "Live 咔嚓声不再录入：Live 开时不播快门声，环境声照常",
+            "照片命名与系统一致 IMG_XXXX，APP 相册与导出同名",
+            "相册大图上滑信息卡：滤镜名置顶 + 尺寸/时间/拍摄参数，左右滑跟随刷新快速对比",
+            "丝滑跟手：预览 60 帧、相册滚动不卡、缩略图大图缓存",
+            "视频防抖整体减弱、三级差距拉开；防抖图标紧跟 Live 后边，Live 关隐藏不留空",
+            "Live 防抖真生效：预览不再抢管线，照片 Live 连接保所选档位",
         ]),
     ]
 

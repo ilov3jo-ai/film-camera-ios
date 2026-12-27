@@ -1,5 +1,7 @@
 import SwiftUI
 import CoreImage
+import CoreLocation
+import ImageIO
 import UIKit
 
 /// 拍后编辑页：RAW/JPEG/APP 相册选图统一入口，保存回 APP 内相册。
@@ -484,9 +486,16 @@ struct EditView: View {
             do {
                 // 地点沿用原拍摄位置（相册图进编辑时已从 EXIF 读回），
                 // 编辑保存不丢 GPS、也不盖当前位置
-                _ = try PhotoSaver.AppAlbum.save(jpeg: jpeg, rawData: rawData,
-                                                 liveMovieURL: liveURL,
-                                                 location: capture.location)
+                _ = try PhotoSaver.AppAlbum.save(
+                    jpeg: jpeg, rawData: rawData,
+                    liveMovieURL: liveURL,
+                    location: capture.location,
+                    filterName: currentAdj.originalMode
+                        ? "原片"
+                        : "\(currentStock.cameraName) · \(currentStock.name)"
+                            + " · 强度 \(Int((currentAdj.strength * 100).rounded()))%",
+                    // 相机/镜头/ISO/焦距/EV/光圈/快门写回成片 EXIF
+                    metadata: capture.metadata)
                 await MainActor.run {
                     isSaving = false
                     Haptics.success()
@@ -503,6 +512,36 @@ struct EditView: View {
                 }
             }
         }
+    }
+}
+
+/// 相册图片内存缓存（缩略图 420 / 大图 2600 分开）：网格滚动
+/// 单元格回收后回来不再重复解码，大图左右滑回也不再等，
+/// 丝滑跟手（Fu 2026-12-27）。key 带修改时间，文件变了不串图；
+/// NSCache 内存压力时系统自动回收，不爆内存。
+enum AlbumImageCache {
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.totalCostLimit = 220 * 1024 * 1024
+        return c
+    }()
+
+    private static func key(url: URL, maxPixelSize: CGFloat) -> NSString {
+        let mtime = (try? url.resourceValues(
+            forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate?.timeIntervalSince1970 ?? 0
+        return "\(url.path)|\(Int(maxPixelSize))|\(Int(mtime))" as NSString
+    }
+
+    static func image(url: URL, maxPixelSize: CGFloat) -> UIImage? {
+        cache.object(forKey: key(url: url, maxPixelSize: maxPixelSize))
+    }
+
+    static func store(_ image: UIImage, url: URL, maxPixelSize: CGFloat) {
+        let cost = Int(image.size.width * image.size.height
+                       * image.scale * image.scale * 4)
+        cache.setObject(image, forKey: key(url: url, maxPixelSize: maxPixelSize),
+                        cost: max(cost, 1))
     }
 }
 
@@ -536,7 +575,10 @@ struct AlbumView: View {
     @State private var exportTotal = 0
     /// 网格滚动偏移（顶端约 0，下滑内容时为负）与下拉返回跟随量：
     /// 只在网格位于顶部时下拉才触发返回，网格内正常滚动不误触
-    @State private var albumScrollOffsetY: CGFloat = 0
+    /// 滚动偏移存引用盒子：@State 每帧变化会让整个相册页
+    /// 每帧重绘 = 滚动卡顿不跟手；盒子赋值不触发 SwiftUI 刷新，
+    /// 下拉手势起手时读当前值即可。
+    @State private var scrollBox = AlbumScrollBox()
     @State private var albumPullStartOffsetY: CGFloat?
     @State private var albumPullOffset: CGFloat = 0
 
@@ -814,7 +856,7 @@ struct AlbumView: View {
             }
             .coordinateSpace(name: "albumScroll")
             .onPreferenceChange(AlbumScrollOffsetKey.self) { value in
-                albumScrollOffsetY = value
+                scrollBox.offsetY = value
             }
             // 网格下方空白区也属 ScrollView 区域，下拉手势可达
             .background(Color.black)
@@ -832,7 +874,7 @@ struct AlbumView: View {
             .onChanged { value in
                 guard !isSelecting, !isExportingBatch else { return }
                 if albumPullStartOffsetY == nil {
-                    albumPullStartOffsetY = albumScrollOffsetY
+                    albumPullStartOffsetY = scrollBox.offsetY
                 }
                 guard let start = albumPullStartOffsetY, start >= -6,
                       value.translation.height > 0,
@@ -919,7 +961,9 @@ struct AlbumView: View {
                     size: ci.extent.size,
                     isRAW: isRaw,
                     // 原图 EXIF GPS 读回，编辑保存时写回新成片
-                    location: PhotoSaver.gpsLocation(from: data))
+                    location: PhotoSaver.gpsLocation(from: data),
+                    // 原图相机/镜头参数读回，编辑保存不丢
+                    metadata: PhotoSaver.imageProperties(from: data) ?? [:])
             }
         }
     }
@@ -933,15 +977,9 @@ private struct AlbumThumbnailView: View {
     var isSelecting: Bool = false
     var isSelected: Bool = false
     @State private var image: UIImage?
-
-    private var hasRaw: Bool {
-        FileManager.default.fileExists(
-            atPath: url.deletingPathExtension().appendingPathExtension("DNG").path)
-    }
-    private var hasLive: Bool {
-        FileManager.default.fileExists(
-            atPath: url.deletingPathExtension().appendingPathExtension("MOV").path)
-    }
+    /// RAW/Live 角标只查一次文件系统（body 每帧查 = 滚动卡顿）
+    @State private var hasRaw = false
+    @State private var hasLive = false
 
     var body: some View {
         Color.white.opacity(0.08)
@@ -1000,12 +1038,26 @@ private struct AlbumThumbnailView: View {
             .clipped()
             .contentShape(Rectangle())
             .task(id: url.path) {
-                guard image == nil else { return }
                 let target = url
-                image = await Task.detached(priority: .utility) {
-                    ExportImageNormalizer.downsampledImage(url: target,
-                                                           maxPixelSize: 420)
-                }.value
+                if let cached = AlbumImageCache.image(url: target,
+                                                      maxPixelSize: 420) {
+                    image = cached
+                } else if image == nil {
+                    let loaded = await Task.detached(priority: .utility) {
+                        ExportImageNormalizer.downsampledImage(
+                            url: target, maxPixelSize: 420)
+                    }.value
+                    if let loaded {
+                        AlbumImageCache.store(loaded, url: target,
+                                              maxPixelSize: 420)
+                    }
+                    image = loaded
+                }
+                let base = target.deletingPathExtension()
+                hasRaw = FileManager.default.fileExists(
+                    atPath: base.appendingPathExtension("DNG").path)
+                hasLive = FileManager.default.fileExists(
+                    atPath: base.appendingPathExtension("MOV").path)
             }
     }
 }
@@ -1014,6 +1066,11 @@ private struct AlbumThumbnailView: View {
 private struct ViewingItem: Identifiable {
     let url: URL
     var id: String { url.path }
+}
+
+/// 滚动偏移引用盒子（赋值不触发 SwiftUI 刷新，见 AlbumView）
+private final class AlbumScrollBox {
+    var offsetY: CGFloat = 0
 }
 
 /// 相册网格滚动偏移上报（下拉返回判断是否位于顶部）
@@ -1041,6 +1098,9 @@ private struct PhotoViewerView: View {
     @State private var dismissOffset: CGFloat = 0
     @State private var isExporting = false
     @State private var toast: String?
+    /// 上滑信息卡（仿系统相册）：滤镜名 + 拍摄参数，快速对比
+    @State private var showInfo = false
+    @State private var info: PhotoInfo?
 
     init(urls: [URL], initialIndex: Int, onEdit: @escaping (URL) -> Void) {
         self.urls = urls
@@ -1078,7 +1138,10 @@ private struct PhotoViewerView: View {
                             onDismissOffsetChanged: { offset in
                                 if index == currentIndex { dismissOffset = offset }
                             },
-                            onDismiss: { dismiss() })
+                            onDismiss: { dismiss() },
+                            onSwipeUp: {
+                                if index == currentIndex { openInfo() }
+                            })
                             .containerRelativeFrame(.horizontal)
                             .id(url.path)
                     }
@@ -1094,10 +1157,103 @@ private struct PhotoViewerView: View {
                 }
             }
             chrome
+            if showInfo {
+                infoOverlay
+            }
         }
         .onChange(of: currentIndex) { _, _ in
             toast = nil
             dismissOffset = 0
+            // 信息卡开着左右滑：跟随当前张刷新，快速对比滤镜
+            if showInfo { loadInfo() }
+        }
+        .animation(.spring(response: 0.38, dampingFraction: 0.88),
+                   value: showInfo)
+    }
+
+    private func openInfo() {
+        loadInfo()
+        showInfo = true
+        Haptics.impact(.light)
+    }
+
+    private func loadInfo() {
+        guard let url = currentURL else { return }
+        info = nil
+        Task.detached(priority: .userInitiated) {
+            let loaded = PhotoInfo.load(url: url)
+            await MainActor.run {
+                // 滑太快时只认当前张的结果
+                if currentURL == url { info = loaded }
+            }
+        }
+    }
+
+    /// 信息卡：底部升起，滤镜名置顶大字（快速对比），
+    /// 下方拍摄参数行；下滑或点关闭收起。
+    private var infoOverlay: some View {
+        VStack {
+            Spacer()
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Label(info?.filterName ?? "滤镜未记录（旧照片）",
+                          systemImage: "camera.filters")
+                        .font(.headline).foregroundStyle(.white)
+                        .lineLimit(2)
+                    Spacer()
+                    Button {
+                        showInfo = false
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .liquidGlass(cornerRadius: 999, interactive: true)
+                    }
+                    .accessibilityLabel("关闭信息")
+                }
+                if let info {
+                    infoRow("文件", info.fileName
+                            + (info.hasLive ? " · Live" : "")
+                            + (info.hasRaw ? " · RAW" : ""))
+                    infoRow("尺寸", info.sizeText)
+                    if let date = info.dateText {
+                        infoRow("时间", date)
+                    }
+                    if let params = info.paramsText {
+                        infoRow("参数", params)
+                    }
+                    if let device = info.deviceText {
+                        infoRow("设备", device)
+                    }
+                    if let gps = info.gpsText {
+                        infoRow("位置", gps)
+                    }
+                } else {
+                    ProgressView().tint(.white)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .padding(18)
+            .liquidGlass(cornerRadius: 28)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 14)
+            .gesture(DragGesture(minimumDistance: 24).onEnded { value in
+                if value.translation.height > 50 { showInfo = false }
+            })
+        }
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+
+    private func infoRow(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(title)
+                .font(.footnote).foregroundStyle(.white.opacity(0.55))
+                .frame(width: 36, alignment: .leading)
+            Text(value)
+                .font(.footnote).foregroundStyle(.white.opacity(0.92))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
         }
     }
 
@@ -1113,6 +1269,16 @@ private struct PhotoViewerView: View {
                 }
                 .accessibilityLabel("返回相册")
                 Spacer()
+                Button {
+                    if showInfo { showInfo = false } else { openInfo() }
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .accessibilityLabel("照片信息（也可上滑打开）")
                 if urls.count > 1 {
                     Text("\(currentIndex + 1) / \(urls.count)")
                         .font(.caption.bold().monospacedDigit())
@@ -1193,6 +1359,8 @@ private struct PhotoViewerPage: View {
     var onZoomChanged: (Bool) -> Void
     var onDismissOffsetChanged: (CGFloat) -> Void
     var onDismiss: () -> Void
+    /// 未放大上滑 = 打开信息卡（仿系统相册）
+    var onSwipeUp: () -> Void = {}
     @State private var image: UIImage?
     @State private var scale: CGFloat = 1
     @State private var baseScale: CGFloat = 1
@@ -1201,6 +1369,8 @@ private struct PhotoViewerPage: View {
     /// 未放大下滑关闭的跟随位移
     @State private var dismissOffset: CGFloat = 0
     @State private var loadFailed = false
+    /// 本次拖动已触发上滑信息卡，防重复触发
+    @State private var swipeUpTriggered = false
 
     var body: some View {
         GeometryReader { geo in
@@ -1302,9 +1472,17 @@ private struct PhotoViewerPage: View {
                     // 未放大竖直下滑 = 跟随关闭；横滑不处理，交给分页
                     dismissOffset = value.translation.height
                     onDismissOffsetChanged(dismissOffset)
+                } else if value.translation.height < -60
+                            && abs(value.translation.height)
+                                > abs(value.translation.width)
+                            && !swipeUpTriggered {
+                    // 未放大上滑 = 信息卡（滤镜名/参数快速对比）
+                    swipeUpTriggered = true
+                    onSwipeUp()
                 }
             }
             .onEnded { value in
+                swipeUpTriggered = false
                 if scale > 1.01 {
                     baseOffset = offset
                 } else if dismissOffset > 110
@@ -1353,12 +1531,121 @@ private struct PhotoViewerPage: View {
     private func loadImage() async {
         guard image == nil else { return }
         let target = url
+        if let cached = AlbumImageCache.image(url: target,
+                                              maxPixelSize: 2600) {
+            image = cached
+            return
+        }
         let loaded = await Task.detached(priority: .userInitiated) {
             // 看图降采样到 2600px：放大看细节够用，不把 48MP 全图进内存；
-            // TabView 只预载相邻页，左右滑不卡也不爆内存
+            // 分页只预载相邻页，左右滑不卡也不爆内存
             ExportImageNormalizer.downsampledImage(url: target, maxPixelSize: 2600)
         }.value
+        if let loaded {
+            AlbumImageCache.store(loaded, url: target, maxPixelSize: 2600)
+        }
         image = loaded
         loadFailed = loaded == nil
+    }
+}
+
+/// 相册上滑信息卡数据：滤镜名（EXIF UserComment，保存时写入）
+/// + 系统相册式拍摄参数。后台线程 load，主线程展示。
+struct PhotoInfo {
+    var fileName: String
+    var filterName: String?
+    var sizeText: String
+    var dateText: String?
+    var paramsText: String?
+    var deviceText: String?
+    var gpsText: String?
+    var hasLive: Bool
+    var hasRaw: Bool
+
+    static func load(url: URL) -> PhotoInfo? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let base = url.deletingPathExtension()
+        var info = PhotoInfo(
+            fileName: url.lastPathComponent,
+            filterName: PhotoSaver.userComment(from: data),
+            sizeText: "",
+            dateText: nil, paramsText: nil, deviceText: nil,
+            gpsText: nil,
+            hasLive: FileManager.default.fileExists(
+                atPath: base.appendingPathExtension("MOV").path),
+            hasRaw: FileManager.default.fileExists(
+                atPath: base.appendingPathExtension("DNG").path))
+        let sizeMB = Double(data.count) / 1_000_000
+        var sizeParts: [String] = []
+        var props: [CFString: Any] = [:]
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let dict = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+               as? [CFString: Any] {
+            props = dict
+        }
+        if let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+           let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+           w > 0, h > 0 {
+            sizeParts.append("\(w) × \(h)")
+            sizeParts.append(String(format: "%.0f MP",
+                                    Double(w * h) / 1_000_000))
+        }
+        sizeParts.append(String(format: "%.1f MB", sizeMB))
+        info.sizeText = sizeParts.joined(separator: " · ")
+
+        let exif = (props[kCGImagePropertyExifDictionary]
+                        as? [CFString: Any]) ?? [:]
+        let tiff = (props[kCGImagePropertyTIFFDictionary]
+                        as? [CFString: Any]) ?? [:]
+        if let dt = exif[kCGImagePropertyExifDateTimeOriginal] as? String {
+            // EXIF "yyyy:MM:dd HH:mm:ss" -> 易读
+            let parser = DateFormatter()
+            parser.locale = Locale(identifier: "en_US_POSIX")
+            parser.dateFormat = "yyyy:MM:dd HH:mm:ss"
+            if let date = parser.date(from: dt) {
+                let out = DateFormatter()
+                out.locale = Locale(identifier: "zh_CN")
+                out.dateFormat = "yyyy年M月d日 HH:mm"
+                info.dateText = out.string(from: date)
+            } else {
+                info.dateText = dt
+            }
+        }
+        var params: [String] = []
+        if let iso = (exif[kCGImagePropertyExifISOSpeedRatings]
+                        as? [NSNumber])?.first {
+            params.append("ISO \(iso.intValue)")
+        }
+        if let focal = (exif[kCGImagePropertyExifFocalLength]
+                            as? NSNumber)?.doubleValue, focal > 0 {
+            params.append(String(format: "%.0f mm", focal))
+        }
+        if let ev = (exif[kCGImagePropertyExifExposureBiasValue]
+                        as? NSNumber)?.doubleValue, ev != 0 {
+            params.append(String(format: "%+.1f ev", ev))
+        }
+        if let f = (exif[kCGImagePropertyExifFNumber]
+                        as? NSNumber)?.doubleValue, f > 0 {
+            params.append(String(format: "ƒ%.2g", f))
+        }
+        if let t = (exif[kCGImagePropertyExifExposureTime]
+                        as? NSNumber)?.doubleValue, t > 0 {
+            params.append(t >= 1
+                ? String(format: "%.1f s", t)
+                : "1/\(Int((1 / t).rounded())) s")
+        }
+        info.paramsText = params.isEmpty ? nil
+            : params.joined(separator: " · ")
+        let make = tiff[kCGImagePropertyTIFFMake] as? String
+        let model = tiff[kCGImagePropertyTIFFModel] as? String
+        info.deviceText = [make, model].compactMap { $0 }
+            .filter { !$0.isEmpty }.joined(separator: " ")
+        if info.deviceText?.isEmpty == true { info.deviceText = nil }
+        if let loc = PhotoSaver.gpsLocation(from: data) {
+            info.gpsText = String(
+                format: "%.5f, %.5f",
+                loc.coordinate.latitude, loc.coordinate.longitude)
+        }
+        return info
     }
 }
