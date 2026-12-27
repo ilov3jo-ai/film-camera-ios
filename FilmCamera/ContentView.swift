@@ -1729,7 +1729,10 @@ struct ContentView: View {
         outputPrefsSyncView
             .onChange(of: camera.rawEnabled) { _, v in if preferRaw != v { preferRaw = v } }
             .onChange(of: camera.resolution) { _, v in preferResolution = v.rawValue }
-            .onChange(of: camera.livePhotoEnabled) { _, v in preferLive = v }
+            .onChange(of: camera.livePhotoEnabled) { _, v in
+                preferLive = v
+                if !v && topMenu == .stabilization { topMenu = nil }
+            }
             .onChange(of: camera.hdrEnabled) { _, v in preferHDR = v }
             .onChange(of: camera.stabilization) { _, v in preferStab = v.rawValue }
             .onChange(of: showAlbum) { _, open in
@@ -2466,9 +2469,9 @@ struct ContentView: View {
 
     private var topBar: some View {
         HStack(spacing: 0) {
-            // 照片模式防抖放顶栏第一位（与 Live 解耦，独立切关闭/一/二/三级）；
-            // 视频模式顶栏不放防抖，防抖收进视频格式二级菜单
-            if captureMode != .video {
+            // 照片模式防抖图标只在 Live 开时显示（Live 关防抖关且隐藏图标，
+            // Fu 2026-12-27）；视频模式顶栏不放防抖，收进视频格式二级菜单
+            if captureMode != .video && camera.livePhotoEnabled {
                 stabilizationTopButton
             }
 
@@ -3218,11 +3221,13 @@ struct ContentView: View {
                     }
                     Haptics.impact(.light)
                 } label: {
+                    // 六个点横向两行三列（Fu 2026-12-27）
                     VStack(spacing: 5) {
-                        ForEach(0..<3, id: \.self) { _ in
+                        ForEach(0..<2, id: \.self) { _ in
                             HStack(spacing: 5) {
-                                Circle().frame(width: 6, height: 6)
-                                Circle().frame(width: 6, height: 6)
+                                ForEach(0..<3, id: \.self) { _ in
+                                    Circle().frame(width: 6, height: 6)
+                                }
                             }
                         }
                     }
@@ -4092,6 +4097,8 @@ struct FilmPreviewView: UIViewRepresentable {
         let view = MTKView(frame: .zero, device: device)
         view.delegate = context.coordinator
         view.framebufferOnly = false
+        // bgra8Unorm（非 _srgb）：CIContext 以显式 sRGB 渲染写入，
+        // 数值即 sRGB 编码原样显示；用 _srgb 会二次 gamma 洗淡色彩。
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .invalid
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
@@ -4222,7 +4229,7 @@ struct FilmPreviewView: UIViewRepresentable {
             guard scale.isFinite, scale > 0 else { return }
             FilmProcessor.shared.context.render(
                 placed, to: drawable.texture, commandBuffer: commandBuffer,
-                bounds: target, colorSpace: CGColorSpaceCreateDeviceRGB())
+                bounds: target, colorSpace: FilmProcessor.sRGBSpace)
             if n <= 3 {
                 commandBuffer.addCompletedHandler { buffer in
                     BootLog.write("draw #\(n) GPU completed status=\(buffer.status.rawValue) error=\(String(describing: buffer.error))")
@@ -4574,6 +4581,7 @@ struct VersionNotesView: View {
             "相册大图左右滑动看图，空白处下拉返回拍摄",
             "胶片选择不重复相机名；六点菜单图标横向一排",
             "样片固定两张对比图按当前相机两种风格，不取景；原片横向、样片靠右，面板选中收橙改白",
+            "六点按钮六个点横向两行三列；照片 Live 关时防抖图标隐藏、Live 开才显示",
         ]),
         ("设置", [
             "水印/时间戳只在设置里出现，默认关闭",
@@ -4590,6 +4598,7 @@ struct VersionNotesView: View {
             "滤镜星标不常显，长按收藏才加星标置顶",
             "六点菜单胶片页收紧，不再留空缺",
             "色彩默认强度拉高（各款 72-92%），相机差异一眼可辨，满格封顶不变不过艳",
+            "色彩管线统一显式 sRGB（烘焙/预览/成片/导出同一声明，成片不再覆盖内嵌色彩配置）；14 款按色相方向重烘拉开差异，满格封顶不变",
         ]),
     ]
 

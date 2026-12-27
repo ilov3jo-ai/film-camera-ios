@@ -905,8 +905,7 @@ struct AlbumView: View {
                 openingURL = nil
                 guard let data,
                       let ci = CIImage(data: data,
-                                       options: [.applyOrientationProperty: true,
-                                                 .colorSpace: CGColorSpaceCreateDeviceRGB()]) else {
+                                       options: [.applyOrientationProperty: true]) else {
                     toast = "这张照片无法读取，请重试"
                     return
                 }

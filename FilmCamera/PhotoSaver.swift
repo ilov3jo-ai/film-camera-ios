@@ -116,8 +116,7 @@ enum PhotoSaver {
             return (data, "HEIC")
         }
         guard let image = CIImage(data: data, options: [
-                .applyOrientationProperty: true,
-                .colorSpace: CGColorSpaceCreateDeviceRGB()]),
+                .applyOrientationProperty: true]),
               image.extent.width > 0, image.extent.height > 0 else {
             return (data, "JPG")
         }
@@ -126,12 +125,12 @@ enum PhotoSaver {
                 rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.92]
         if let heif = try? FilmProcessor.shared.context.heifRepresentation(
                 of: image, format: .RGBA8,
-                colorSpace: CGColorSpaceCreateDeviceRGB(), options: quality),
+                colorSpace: FilmProcessor.sRGBSpace, options: quality),
            !heif.isEmpty {
             return (heif, "HEIC")
         }
         if let jpeg = try? FilmProcessor.shared.context.jpegRepresentation(
-                of: image, colorSpace: CGColorSpaceCreateDeviceRGB(),
+                of: image, colorSpace: FilmProcessor.sRGBSpace,
                 options: quality), !jpeg.isEmpty {
             return (jpeg, "JPG")
         }

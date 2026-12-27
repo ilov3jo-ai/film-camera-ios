@@ -12,10 +12,21 @@ final class FilmProcessor {
     /// 跨 device 渲染 drawable 纹理在真机上会触发 Metal 校验崩溃
     /// （模拟器无相机走不到这条路径，冒烟测不出来）。
     static let metalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
+    /// 全管线唯一色彩空间声明：显式 sRGB。
+    /// 旧版各处 CGColorSpaceCreateDeviceRGB() 是设备相关空间，
+    /// 在广色域机型上不等于 sRGB：.cube 按 sRGB 烘焙却按
+    /// DeviceRGB 采样、预览/成片/导出各声明一份，差异被洗掉
+    /// 且对比图（离线 sRGB 三线性）与相机里对不上。
+    /// 现在烘焙、CubeLUT inputColorSpace、CIContext 工作/输出、
+    /// 预览 drawable、成片 JPEG/HEIF 导出全部声明这一个 sRGB；
+    /// 输入端（成片解码）不覆盖内嵌 ICC，由系统把 Display P3
+    /// 正确转换进 sRGB 工作空间，而不是把 P3 数值当 sRGB 重读。
+    static let sRGBSpace: CGColorSpace =
+        CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     let context: CIContext
 
     private init() {
-        let srgb = CGColorSpaceCreateDeviceRGB()
+        let srgb = Self.sRGBSpace
         if let device = Self.metalDevice {
             context = CIContext(mtlDevice: device, options: [
                 .cacheIntermediates: false,
@@ -181,7 +192,7 @@ final class FilmProcessor {
 
         // 9) 总强度混合 + 封顶映射（Fu：拉到顶点也不能过）：
         // 实际混合比例 effectiveStrength = UI 强度 × 0.65。
-        // UI 0-100% 不变；默认 UI 48% → 实际 0.31 克制自然，
+        // UI 0-100% 不变；默认 UI 约 85-95% → 实际约 0.55-0.62 差异可辨，
         // 满格 UI 100% → 实际 0.65 浓郁上限，不过艳、不发红、不失真。
         // RGB 与 alpha 同比例缩放才是真混合；只缩 alpha 会过曝偏暖
         let effectiveStrength = min(max(adj.strength, 0), 1.0) * 0.65
@@ -637,7 +648,7 @@ final class FilmProcessor {
         // 无水印/时间戳时直接 CIContext 写 JPEG，避免 48MP 全图转 UIImage 爆内存
         guard let draw else {
             return try? context.jpegRepresentation(
-                of: cropped, colorSpace: CGColorSpaceCreateDeviceRGB(),
+                of: cropped, colorSpace: Self.sRGBSpace,
                 options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality])
         }
         guard let cg = context.createCGImage(cropped, from: extent) else { return nil }
@@ -777,7 +788,7 @@ struct CubeLUT {
             kCIInputImageKey: image,
             "inputCubeDimension": dimension,
             "inputCubeData": data,
-            "inputColorSpace": CGColorSpaceCreateDeviceRGB()])
+            "inputColorSpace": FilmProcessor.sRGBSpace])
         return filter?.outputImage
     }
 

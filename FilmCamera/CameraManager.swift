@@ -541,6 +541,22 @@ final class CameraManager: NSObject, ObservableObject {
             BootLog.write("camera.start ignored, state=\(state)"); return
         }
         LocationTracker.shared.refresh()   // 定位开关开时请求/启动定位
+        // Live 默认开时也要麦克风输入（Apple: Live 含声音需音频输入）；
+        // 旧逻辑只在开关 off->on 时请求，默认开从未请求、ensureAudio
+        // 因未授权挂不上。授权后重配一次把音频输入挂进会话。
+        if livePhotoEnabled,
+           AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                BootLog.write("launch live microphone permission granted=\(granted)")
+                guard granted, let self else { return }
+                self.sessionQueue.async {
+                    guard self.isConfigured, self.queueLiveEnabled,
+                          !self.queueVideoMode else { return }
+                    self.reconcilePhotoFeatures(reason: "launchLiveMicGranted",
+                                                 notify: false, forceSearch: true)
+                }
+            }
+        }
         BootLog.write("camera.start, auth=\(AVCaptureDevice.authorizationStatus(for: .video).rawValue)")
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
@@ -685,6 +701,11 @@ final class CameraManager: NSObject, ObservableObject {
         videoOutput.alwaysDiscardsLateVideoFrames = true
         // 预览只需小帧；让系统给 preview-sized buffer，避免
         // 全尺寸视频流与 Live/深度抢管线资源。
+        // Apple 头文件硬约束：手动设 deliversPreviewSizedOutputBuffers 前
+        // 必须先关 automaticallyConfiguresOutputBufferDimensions，否则真机
+        // 抛 NSInvalidArgumentException 打开即闪退（模拟器无相机输入、
+        // configure 提前返回，冒烟测不出来）。顺序不可换。
+        videoOutput.automaticallyConfiguresOutputBufferDimensions = false
         videoOutput.deliversPreviewSizedOutputBuffers = true
         videoOutput.setSampleBufferDelegate(self, queue: DispatchQueue(label: "film.camera.frames"))
         if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
@@ -797,6 +818,16 @@ final class CameraManager: NSObject, ObservableObject {
             if preferDepth, $0.depthCapable != $1.depthCapable {
                 return $0.depthCapable
             }
+            // Live/ProRAW 只在 photo format 上可靠（WWDC21:
+            // isHighestPhotoQualitySupported==true 即 photo format，
+            // isHighPhotoQualitySupported 是 video format 的高画质档）。
+            // 旧评分只看尺寸/fps，可能把 video format 排前面逐个白试。
+            let aPhoto = $0.format.isHighestPhotoQualitySupported
+            let bPhoto = $1.format.isHighestPhotoQualitySupported
+            if aPhoto != bPhoto { return aPhoto }
+            let aHigh = $0.format.isHighPhotoQualitySupported
+            let bHigh = $1.format.isHighPhotoQualitySupported
+            if aHigh != bHigh { return aHigh }
             return $0.score < $1.score
         }
         return scored
@@ -1157,12 +1188,17 @@ final class CameraManager: NSObject, ObservableObject {
                     continue
                 }
                 for stage in 0...3 {
-                    photoStabilizationCap = stage >= 1 ? .off : nil
+                    // 逐级放宽：1=防抖封顶一级(cinematic,原生Live档)
+                    // 2=防抖关+balanced 3=防抖关+speed
+                    photoStabilizationCap = stage == 1 ? .level1
+                        : stage >= 2 ? .off : nil
                     photoOutput.maxPhotoQualityPrioritization =
                         stage >= 3 ? .speed : stage >= 2 ? .balanced : .quality
-                    // 不再只试前 10/4 个：原生拍照 format 可能排在
-                    // 高帧率/大视频流之后。逐个实测直到命中。
-                    for candidate in candidates.prefix(48) {
+                    // 预算封顶：每候选探针都要 commit 重配管线，
+                    // 无上限搜索(旧48×4阶段×多档)在启动路径会把
+                    // 首帧拖到 watchdog。photo format 已排最前，
+                    // 每档每阶段最多试 12 个足够命中。
+                    for candidate in candidates.prefix(12) {
                         guard Self.applyCandidate(
                             candidate, to: searchDevice,
                             photoOutput: photoOutput,
@@ -1194,8 +1230,9 @@ final class CameraManager: NSObject, ObservableObject {
                 message = wantLive && wantDepth ? "Live + 系统深度已开启"
                     : wantLive ? "Live 已开启" : "系统深度已开启"
             }
-            if photoStabilizationCap != nil, wantLive {
-                message = (message ?? "Live 已开启") + "；照片防抖已降级关闭以启用 Live"
+            if let cap = photoStabilizationCap, wantLive {
+                message = (message ?? "Live 已开启")
+                    + "；防抖已降级至\(cap.label)以启用 Live"
             }
         } else if wantLive && wantDepth {
             // 两者不能同开：保留深度，Live 暂停并明示
@@ -1401,7 +1438,9 @@ final class CameraManager: NSObject, ObservableObject {
             // Live 支持时降级关闭），预览/视频连接不受影响；
             // 拍照前重申防抖也不会把封顶冲掉、Live 再次失效。
             var connLevel = level
-            if item.name == "photoLive", let cap = photoStabilizationCap,
+            // 封顶同时作用预览连接：cinematicExtended 预览防抖与
+            // Live 同抢管线，只封照片连接时 Live 仍可能恒不支持。
+            if item.name != "movie", let cap = photoStabilizationCap,
                cap.rawValue < connLevel.rawValue {
                 connLevel = cap
             }
@@ -1891,8 +1930,8 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String)
         let frameColorSpace = isHLG
             ? (CGColorSpace(name: CGColorSpace.itur_2100_HLG)
-               ?? CGColorSpaceCreateDeviceRGB())
-            : CGColorSpaceCreateDeviceRGB()
+               ?? FilmProcessor.sRGBSpace)
+            : FilmProcessor.sRGBSpace
         var image = CIImage(cvPixelBuffer: pixelBuffer, options: [
             .colorSpace: frameColorSpace])
         if !loggedFirstFrameAttachments {
@@ -1973,8 +2012,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         // （竖拍保存后需左旋才正常）。现在像素转正后全程无方向元数据：
         // process/renderJPEG 输出不带 orientation，保存层归一化亦然。
         guard let ci = CIImage(data: data, options: [
-                .applyOrientationProperty: true,
-                .colorSpace: CGColorSpaceCreateDeviceRGB()]) else {
+                .applyOrientationProperty: true]) else {
             expectingLive = false; expectingRaw = false
             captureTimeout?.cancel(); currentCaptureID = nil
             pendingRawData = nil; pendingLiveURL = nil
