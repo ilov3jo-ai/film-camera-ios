@@ -39,7 +39,7 @@ extension Animation {
 /// 全 App 统一的出现/消失过渡（面板/菜单/浮层共用，不再各写各的）：
 /// 底部面板上浮、顶栏菜单下坠展开、居中浮层淡入缩放。
 extension AnyTransition {
-    /// 底部面板（胶片抽屉/六点面板/光圈面板）：自底部上浮 + 淡入
+    /// 底部面板（胶片抽屉/六点面板）：自底部上浮 + 淡入
     static var panelRise: AnyTransition {
         .asymmetric(
             insertion: .move(edge: .bottom).combined(with: .opacity)
@@ -269,7 +269,14 @@ func defaultDateStampText() -> String {
 
 /// 水印/日期样式 + 位置 + 时间戳文字编辑。改动即写 adj，
 /// 取景/编辑预览叠层与导出绘制都读同一 adj，所见即所得。
-struct MarkControlsView: View {
+struct MarkControlsView: View, Equatable {
+    /// 只比水印相关字段：设置页其它开关/adj 其它字段变化时整棵跳过
+    static func == (lhs: MarkControlsView, rhs: MarkControlsView) -> Bool {
+        lhs.adj.markStyle == rhs.adj.markStyle
+            && lhs.adj.markPosition == rhs.adj.markPosition
+            && lhs.adj.customDateText == rhs.adj.customDateText
+    }
+
     @Binding var adj: FilmAdjustments
     @Environment(\.colorScheme) private var colorScheme
     /// 设置页浅色模式下文字转深色（深色模式保持原白字）
@@ -362,6 +369,15 @@ struct MarkControlsView: View {
 /// 调用方把本视图 frame 到实际画面矩形上。
 struct MarkPreviewOverlay: View, Equatable {
     var adj: FilmAdjustments
+
+    /// 只比叠层真正用到的字段：曝光/强度等滑杆拖动时 adj 全量
+    /// 变化不再让水印叠层跟着重算（合成 Equatable 会比全字段）
+    static func == (lhs: MarkPreviewOverlay, rhs: MarkPreviewOverlay) -> Bool {
+        lhs.adj.originalMode == rhs.adj.originalMode
+            && lhs.adj.markStyle == rhs.adj.markStyle
+            && lhs.adj.markPosition == rhs.adj.markPosition
+            && lhs.adj.customDateText == rhs.adj.customDateText
+    }
 
     var body: some View {
         if !adj.originalMode && adj.markStyle != .off {
@@ -487,17 +503,26 @@ struct GuardedSlider: View {
     @Binding var value: Double
     var range: ClosedRange<Double>
     var tint: Color = Color.sunset
+    /// 拖动开始/结束回调（编辑页松手立即冲刷最后一帧渲染，
+    /// 不等防抖窗口）；nil 时行为与旧版完全一致
+    var onEditingChanged: ((Bool) -> Void)? = nil
     // 原生 Slider：UIKit 手势方向判定，竖滑让给 ScrollView、
     // 横滑调值。旧自绘 DragGesture(minimumDistance:2) 把竖滑
     // 全吃掉，编辑参数页右侧（滑杆区）上下滑不动、误触多。
     var body: some View {
-        Slider(value: $value, in: range)
+        Slider(value: $value, in: range,
+               onEditingChanged: { editing in onEditingChanged?(editing) })
             .tint(tint)
             .frame(height: 32)
     }
 }
 
 // MARK: - 水平仪（取景水平线，CoreMotion 重力方向）
+
+/// 曝光条隐藏计时节流盒子（见 scheduleExposureHide）
+final class ExposureHideBox {
+    var lastScheduledAt: TimeInterval = 0
+}
 
 /// 设备倾斜角（度，竖屏正握为 0）。模拟器无传感器时恒为 0，不崩。
 final class LevelMonitor: ObservableObject {
@@ -506,12 +531,13 @@ final class LevelMonitor: ObservableObject {
 
     func start() {
         guard motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive else { return }
-        motion.deviceMotionUpdateInterval = 0.2
+        motion.deviceMotionUpdateInterval = 0.05
         motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
             guard let self, let gravity = data?.gravity else { return }
-            // 量化到 0.25° 并节流发布：rollDegrees 是 @Published，
-            // 每次发布都会让整个 ContentView body 重算（顶栏/取景/
-            // 底部全量 diff）。静止/微抖时不发布；跨过水平阈值
+            // 量化到 0.25° 并节流发布：发布只被 LevelOverlayHost
+            // 观察（ContentView 不再订阅），20Hz 更新也只重绘
+            // 三根小线，水平线跟手不迟滞。静止/微抖时不发布；
+            // 跨过水平阈值
             // （±1° 变色）时立即发布，保证水平判定不迟滞。
             let raw = atan2(gravity.x, -gravity.y) * 180 / Double.pi
             let quantized = (raw * 4).rounded() / 4
@@ -524,6 +550,72 @@ final class LevelMonitor: ObservableObject {
 
     func stop() {
         if motion.isDeviceMotionActive { motion.stopDeviceMotionUpdates() }
+    }
+}
+
+/// 水平仪观察隔离层：只有本视图订阅 LevelMonitor 发布，
+/// ContentView 持引用不订阅，倾角更新不再重算整个拍摄页
+struct LevelOverlayHost: View {
+    @ObservedObject var monitor: LevelMonitor
+    var body: some View {
+        LevelOverlayView(rollDegrees: monitor.rollDegrees).equatable()
+    }
+}
+
+/// 直方图数据仓：发布只被 HistogramOverlayHost 观察，
+/// ContentView 不订阅，bins 更新不再重算整个拍摄页
+final class HistogramStore: ObservableObject {
+    @Published var bins: [Double] = []
+}
+
+struct HistogramOverlayHost: View {
+    @ObservedObject var store: HistogramStore
+    var body: some View {
+        HistogramBarsView(bins: store.bins).equatable()
+            .frame(width: 118, height: 44)
+            .padding(8)
+            .liquidGlass(cornerRadius: 14)
+    }
+}
+
+/// 直方图柱（只依赖 bins，Equatable 跳过无关重渲染）
+struct HistogramBarsView: View, Equatable {
+    var bins: [Double]
+    var body: some View {
+        Canvas { context, size in
+            guard !bins.isEmpty else { return }
+            let barWidth = size.width / CGFloat(bins.count)
+            for (i, value) in bins.enumerated() {
+                let height = max(1, CGFloat(value) * size.height)
+                let rect = CGRect(x: CGFloat(i) * barWidth,
+                                  y: size.height - height,
+                                  width: max(1, barWidth - 1), height: height)
+                context.fill(Path(rect),
+                             with: .color(Color.appPrimaryText.opacity(0.85)))
+            }
+        }
+    }
+}
+
+/// 通用刻度行（静态/量化输入，Equatable 后滑杆拖动不重建 21 根刻度）
+struct TickRowView: View, Equatable {
+    /// 已点亮刻度数（0...21）；静态刻度传 -1（全灰两档）
+    var litCount: Int = -1
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(0..<21, id: \.self) { i in
+                Capsule()
+                    .fill(litCount >= 0
+                          ? (i < litCount ? Color.sunset
+                             : Color.appFill.opacity(0.3))
+                          : Color.appFill.opacity(i % 5 == 0 ? 0.55 : 0.28))
+                    .frame(width: litCount >= 0 ? 2.5 : 1.5,
+                           height: litCount >= 0
+                               ? (i % 5 == 0 ? 14 : 9)
+                               : (i % 5 == 0 ? 9 : 5))
+                if i < 20 { Spacer() }
+            }
+        }
     }
 }
 
@@ -568,8 +660,16 @@ struct LevelOverlayView: View, Equatable {
 // MARK: - 质感+颗粒（原生摄影风格，拍摄页与编辑页共用）
 
 /// 原生形式：四档横排选项 + 刻度强度滑杆 + 分隔线右侧颗粒圆形开关。
-struct TextureControlsView: View {
+struct TextureControlsView: View, Equatable {
     @Binding var adj: FilmAdjustments
+
+    /// 只比本视图用到的字段：强度/曝光等其它滑杆拖动时整棵跳过，
+    /// 自身滑杆（颗粒/质感强度）变化仍同帧更新
+    static func == (lhs: TextureControlsView, rhs: TextureControlsView) -> Bool {
+        lhs.adj.texture == rhs.adj.texture
+            && lhs.adj.grain == rhs.adj.grain
+            && lhs.adj.textureIntensity == rhs.adj.textureIntensity
+    }
 
     var body: some View {
         VStack(spacing: 16) {
@@ -645,15 +745,8 @@ struct TextureControlsView: View {
                 } else {
                     GuardedSlider(value: $adj.textureIntensity, range: 0...0.65, tint: Color.appPrimaryText)
                 }
-                HStack(spacing: 0) {
-                    ForEach(0..<21, id: \.self) { i in
-                        Capsule()
-                            .fill(Color.appFill.opacity(i % 5 == 0 ? 0.55 : 0.28))
-                            .frame(width: 1.5, height: i % 5 == 0 ? 9 : 5)
-                        if i < 20 { Spacer() }
-                    }
-                }
-                .padding(.horizontal, 2)
+                TickRowView().equatable()
+                    .padding(.horizontal, 2)
             }
             .opacity(adj.texture == .standard ? 0.3 : 1)
             .disabled(adj.texture == .standard)
@@ -669,11 +762,14 @@ struct TextureControlsView: View {
 /// 固定样片（打包进 App 的两张图）：样片/拍摄页缩略图只用它，
 /// 不从取景器抓帧，避免每次打开都不一样、看不出滤镜差异。
 enum FixedSample {
+    /// 样片只解码一次并缓存：旧版每次取都新建 CIImage，
+    /// 样片页 body 每帧还重取 UIImage(named:)
+    static let primaryUIImage: UIImage? = UIImage(named: "SampleA")
+    static let primary: CIImage? = primaryUIImage.flatMap { CIImage(image: $0) }
     static func image(named name: String) -> CIImage? {
-        guard let ui = UIImage(named: name) else { return nil }
-        return CIImage(image: ui)
+        name == "SampleA" ? primary
+            : UIImage(named: name).flatMap { CIImage(image: $0) }
     }
-    static var primary: CIImage? { image(named: "SampleA") }
 }
 
 final class StyleThumbnailCache {
@@ -754,6 +850,13 @@ final class StyleThumbnailCache {
         thumbAdj.originalMode = false
         thumbAdj.texture = .standard
         thumbAdj.markStyle = .off
+        // 其余字段也归一：缩略图只由 stock+LUT+调色板决定，
+        // 缓存 key 不漏参数（清晰度/锐化/颗粒大小等不串图）
+        thumbAdj.clarity = 0
+        thumbAdj.sharpeningEnabled = false
+        thumbAdj.grainSize = 0.5
+        thumbAdj.textureIntensity = 0
+        thumbAdj.paletteIntensity = 100
         var result: [String: UIImage] = [:]
         for item in stocks {
             var itemAdj = thumbAdj
@@ -857,7 +960,7 @@ extension FilmStock {
 /// 每个胶片/风格用当前照片（编辑页）或取景帧（拍摄页）实时生成小缩略图，
 /// 名称在上方、底部圆点指示，滑动居中选择，液态玻璃底。
 /// 收藏（星标/长按切换，UserDefaults 存 stock id）排在最前面。
-struct StyleThumbnailStrip: View {
+struct StyleThumbnailStrip: View, Equatable {
     @Binding var stock: FilmStock
     var adj: FilmAdjustments
     var cubeCache: [String: CubeLUT]
@@ -875,8 +978,28 @@ struct StyleThumbnailStrip: View {
     var bigTitleUsesCameraName: Bool = false
 
     @State private var thumbnails: [String: UIImage] = [:]
+    /// 已滚到的风格 id：相机条/外部改 stock 时风格条跟随居中；
+    /// 本条点选时先记下再改 stock，onChange 见同 id 不重复滚，
+    /// 两条横滑互相 scrollTo 不成环（scrollTo 本身不改选中）。
+    @State private var lastScrolledStockID: String?
     /// 收藏状态源（与相机条/三级菜单共用同一实例，改动即时全界面刷新）
     @ObservedObject private var favorites = FavoriteStocksStore.shared
+
+    /// 只比本条真正依赖的输入：强度/曝光等滑杆拖动（adj 全量变）
+    /// 不再重建整条缩略图；选风格/调色板/LUT/底图变化同帧更新。
+    /// 内部 @State 缩略图与收藏发布不受影响，照常刷新。
+    static func == (lhs: StyleThumbnailStrip, rhs: StyleThumbnailStrip) -> Bool {
+        lhs.stock == rhs.stock
+            && lhs.adj.paletteTone == rhs.adj.paletteTone
+            && lhs.adj.paletteColor == rhs.adj.paletteColor
+            && lhs.cubeCache.mapValues(\.id) == rhs.cubeCache.mapValues(\.id)
+            && lhs.baseImage === rhs.baseImage
+            && lhs.refreshToken == rhs.refreshToken
+            && lhs.precache == rhs.precache
+            && lhs.compact == rhs.compact
+            && lhs.bigTitleUsesCameraName == rhs.bigTitleUsesCameraName
+            && (lhs.onCustomize == nil) == (rhs.onCustomize == nil)
+    }
 
     /// 收藏置顶，其余保持原顺序
     private var orderedStocks: [FilmStock] {
@@ -904,8 +1027,8 @@ struct StyleThumbnailStrip: View {
     }
 
     private var generationKey: String {
-        precache ? "precache-\(cubeCache.count)"
-            : "\(refreshToken)-\(Int(adj.paletteTone))-\(Int(adj.paletteColor))-\(Int(adj.paletteIntensity))"
+        precache ? "precache-" + cubeCache.values.map(\.id).sorted().joined(separator: ",")
+            : "\(refreshToken)-\(Int(adj.paletteTone))-\(Int(adj.paletteColor))"
     }
 
     /// 大标题：编辑页写模拟机型名（类型名在方框下已有）；
@@ -946,7 +1069,17 @@ struct StyleThumbnailStrip: View {
                     .padding(.vertical, 4)
                 }
                 .onAppear {
+                    lastScrolledStockID = stock.id
                     proxy.scrollTo(stock.id, anchor: .center)
+                }
+                // 相机条选了别的相机/风格（stock 外部变化）时，
+                // 风格条跟随滚到新选中项居中（双向同步的这一向）
+                .onChange(of: stock.id) { _, newID in
+                    guard lastScrolledStockID != newID else { return }
+                    lastScrolledStockID = newID
+                    withAnimation(.tapSelect) {
+                        proxy.scrollTo(newID, anchor: .center)
+                    }
                 }
             }
             .frame(height: compact ? 76 : 92)
@@ -987,6 +1120,9 @@ struct StyleThumbnailStrip: View {
             Button {
                 // 点选即生效：直接写 stock，取景预览下一帧就换影调；
                 // 不再用滚动位置反推选中，避免滑动吸附把选择顶回去（看似没作用）
+                // 先记已滚 id，onChange(stock.id) 见同 id 跳过，
+                // 不与这里的 scrollTo 叠加成两次滚动
+                lastScrolledStockID = item.id
                 withAnimation(.tapSelect) { stock = item }
                 Haptics.impact(.light)
                 withAnimation(.tapSelect) {
@@ -1134,8 +1270,9 @@ struct CameraSampleSheet: View {
 
     /// 切预设/相机/风格/强度/锐化/LUT 后重新渲染下半页
     private var renderKey: String {
-        "\(sampleMode.rawValue)|\(stock.id)|\(cubeCache.count)|fixed"
-            + "|\(Int(adj.strength * 100))|\(adj.sharpeningEnabled)"
+        "\(sampleMode.rawValue)|\(stock.id)"
+            + "|\(stock.cubeName.flatMap { cubeCache[$0]?.id } ?? "-")|fixed"
+            + "|\(adj.strength)|\(adj.sharpeningEnabled)"
     }
 
     private var headerTitle: String {
@@ -1176,7 +1313,7 @@ struct CameraSampleSheet: View {
                 // 图片完整显示居中，上下留空均衡
                 VStack(spacing: 10) {
                     samplePane(title: "原始",
-                               image: UIImage(named: "SampleA"))
+                               image: FixedSample.primaryUIImage)
                     samplePane(title: effectTitle,
                                image: filteredImage)
                 }
@@ -1328,6 +1465,12 @@ struct CameraSampleSheet: View {
                 .padding(.horizontal, 16).padding(.vertical, 2)
             }
             .onAppear { proxy.scrollTo(stock.cameraID, anchor: .center) }
+            // 风格条/外部改了相机时相机条跟随居中（双向同步）
+            .onChange(of: stock.cameraID) { _, newID in
+                withAnimation(.tapSelect) {
+                    proxy.scrollTo(newID, anchor: .center)
+                }
+            }
         }
         .transition(.opacity.combined(with: .move(edge: .top)))
     }
@@ -1382,9 +1525,9 @@ struct CameraSampleSheet: View {
                 .padding(.horizontal, 16).padding(.vertical, 2)
             }
             .onAppear { proxy.scrollTo(stock.id, anchor: .center) }
-            .onChange(of: stock.cameraID) { _, _ in
+            .onChange(of: stock.id) { _, newID in
                 withAnimation(.tapSelect) {
-                    proxy.scrollTo(stock.id, anchor: .center)
+                    proxy.scrollTo(newID, anchor: .center)
                 }
             }
         }
@@ -1423,6 +1566,10 @@ struct CameraSampleSheet: View {
         sampleAdj.aperture = 16
         sampleAdj.texture = .standard
         sampleAdj.markStyle = .off
+        sampleAdj.clarity = 0
+        sampleAdj.grainSize = 0.5
+        sampleAdj.textureIntensity = 0
+        sampleAdj.paletteIntensity = 100
         isRendering = true
         let rendered: [String: UIImage] = await Task.detached(
             priority: .userInitiated) {
@@ -1563,8 +1710,39 @@ struct CameraSampleSheet: View {
 /// 正方形点阵渐变板拖动圆点调色调（纵轴）/颜色（横轴），
 /// 顶部胶囊显示 色调/颜色/调色板 数值，底部 - 刻度 + 调强度。
 /// 板面等比例缩小为正方形居中（不再横向拉长），拖动映射到整个板面。
-struct PalettePadView: View {
+/// 调色板点阵（静态内容，Equatable 后拖动时整棵跳过）
+struct PaletteDotGridView: View, Equatable {
+    var body: some View {
+        Canvas { context, canvasSize in
+            let insetX: CGFloat = 16
+            let insetY: CGFloat = 14
+            let cols = 9, rows = 9
+            let stepX = (canvasSize.width - insetX * 2) / CGFloat(cols)
+            let stepY = (canvasSize.height - insetY * 2) / CGFloat(rows)
+            for row in 0...rows {
+                for col in 0...cols {
+                    let center = CGPoint(x: insetX + CGFloat(col) * stepX,
+                                         y: insetY + CGFloat(row) * stepY)
+                    let rect = CGRect(x: center.x - 1.75, y: center.y - 1.75,
+                                      width: 3.5, height: 3.5)
+                    context.fill(Path(ellipseIn: rect),
+                                 with: .color(.white.opacity(0.75)))
+                }
+            }
+        }
+    }
+}
+
+struct PalettePadView: View, Equatable {
     @Binding var adj: FilmAdjustments
+
+    /// 只比调色板三值：其它参数滑杆拖动时整棵跳过
+    static func == (lhs: PalettePadView, rhs: PalettePadView) -> Bool {
+        lhs.adj.paletteTone == rhs.adj.paletteTone
+            && lhs.adj.paletteColor == rhs.adj.paletteColor
+            && lhs.adj.paletteIntensity == rhs.adj.paletteIntensity
+            && lhs.compact == rhs.compact
+    }
     /// 编辑页紧凑模式：与风格/质感/调整面板统一高度内
     var compact: Bool = false
 
@@ -1613,20 +1791,16 @@ struct PalettePadView: View {
                 }
                 .accessibilityLabel("调色板强度减")
                 GeometryReader { geo in
-                    HStack(spacing: 0) {
-                        ForEach(0..<21, id: \.self) { i in
-                            Capsule()
-                                .fill(Double(i) * 5 <= adj.paletteIntensity
-                                      ? Color.sunset : Color.appFill.opacity(0.3))
-                                .frame(width: 2.5, height: i % 5 == 0 ? 14 : 9)
-                            if i < 20 { Spacer() }
-                        }
-                    }
-                    .frame(height: 20)
+                    TickRowView(litCount: Int(adj.paletteIntensity / 5) + 1)
+                        .equatable()
+                        .frame(height: 20)
                     .contentShape(Rectangle())
                     .gesture(DragGesture(minimumDistance: 0).onChanged { value in
                         let ratio = min(max(value.location.x / max(geo.size.width, 1), 0), 1)
-                        adj.paletteIntensity = (ratio * 100).rounded()
+                        let next = (ratio * 100).rounded()
+                        if next != adj.paletteIntensity {
+                            adj.paletteIntensity = next
+                        }
                     })
                 }
                 .frame(height: 20)
@@ -1668,24 +1842,8 @@ struct PalettePadView: View {
                     .fill(LinearGradient(
                         colors: [.white.opacity(0.25), .clear, .black.opacity(0.88)],
                         startPoint: .top, endPoint: .bottom))
-                // 点阵（正方形铺满）
-                Canvas { context, canvasSize in
-                    let insetX: CGFloat = 16
-                    let insetY: CGFloat = 14
-                    let cols = 9, rows = 9
-                    let stepX = (canvasSize.width - insetX * 2) / CGFloat(cols)
-                    let stepY = (canvasSize.height - insetY * 2) / CGFloat(rows)
-                    for row in 0...rows {
-                        for col in 0...cols {
-                            let center = CGPoint(x: insetX + CGFloat(col) * stepX,
-                                                 y: insetY + CGFloat(row) * stepY)
-                            let rect = CGRect(x: center.x - 1.75, y: center.y - 1.75,
-                                              width: 3.5, height: 3.5)
-                            context.fill(Path(ellipseIn: rect),
-                                         with: .color(.white.opacity(0.75)))
-                        }
-                    }
-                }
+                // 点阵（静态 Equatable 子视图，拖动圆点时不重绘 100 个点）
+                PaletteDotGridView().equatable()
                 // 拖动圆点：横轴=颜色，纵轴=色调（上正下负），全板面映射
                 Circle()
                     .fill(.white)
@@ -1703,8 +1861,16 @@ struct PalettePadView: View {
             .gesture(DragGesture(minimumDistance: 0).onChanged { value in
                 let x = min(max(value.location.x, 0), width)
                 let y = min(max(value.location.y, 0), height)
-                adj.paletteColor = (x / width * 200 - 100).rounded()
-                adj.paletteTone = (100 - y / height * 200).rounded()
+                // 量化值没变不写 adj：避免同格内拖动反复触发
+                // 全页重算与取景参数下发
+                let nextColor = (x / width * 200 - 100).rounded()
+                let nextTone = (100 - y / height * 200).rounded()
+                if nextColor != adj.paletteColor {
+                    adj.paletteColor = nextColor
+                }
+                if nextTone != adj.paletteTone {
+                    adj.paletteTone = nextTone
+                }
             })
             .position(x: geo.size.width / 2, y: geo.size.height / 2)
         }
@@ -1727,7 +1893,7 @@ enum EditPanelTab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .style: return "square.grid.3x3.fill"
-        case .texture: return "camera.aperture"
+        case .texture: return "sparkles"
         case .adjust: return "slider.horizontal.3"
         }
     }
@@ -1735,8 +1901,12 @@ enum EditPanelTab: String, CaseIterable, Identifiable {
 
 /// 液态玻璃胶囊底栏，选中项上方黄色小三角 + 高亮（参考原生截图）。
 /// 编辑页整体收缩：图标/文字/内边距一并缩小，高度让给图片。
-struct NativeEditTabBar: View {
+struct NativeEditTabBar: View, Equatable {
     @Binding var selection: EditPanelTab
+
+    static func == (lhs: NativeEditTabBar, rhs: NativeEditTabBar) -> Bool {
+        lhs.selection == rhs.selection
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -1841,12 +2011,13 @@ enum TopMenu: Equatable, Hashable {
 }
 
 /// 拍摄页：按原生相机排布——顶栏小图标、全屏取景（网格/水平仪/变焦胶囊）、
-/// ƒ 光圈 / 大快门 / 六点面板、相册缩略图 / 模式胶囊 / 翻转。
+/// 曝光补偿 / 大快门 / 六点面板、相册缩略图 / 模式胶囊 / 翻转。
 /// 防抖放顶栏最前面（与 Live 解耦，独立开关），像素/格式收进顶栏胶囊弹窗。
 /// 所有面板/胶囊/弹窗统一液态玻璃，呼出走玻璃形变动画。
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
-    @StateObject private var levelMonitor = LevelMonitor()
+    /// 只持引用不订阅发布（订阅在 LevelOverlayHost），倾角更新不重算本页
+    @State private var levelMonitor = LevelMonitor()
     @State private var stock: FilmStock = FilmStock.all[0]
     @State private var adj = FilmAdjustments()
     @State private var showAlbum = false
@@ -1854,10 +2025,10 @@ struct ContentView: View {
     @State private var cubeCache: [String: CubeLUT] = [:]
     @State private var focusPoint: CGPoint?
     /// 对焦点成片归一化坐标（扣 aspect-fill 裁切后），
-    /// 光圈预览虚化焦点平面用
+    /// 供预览/成片管线定位焦点用
     @State private var focusImagePoint: CGPoint?
     @State private var appeared = false
-    /// 胶片风格抽屉（ƒ 按钮/取景上滑呼出，默认隐藏）
+    /// 胶片风格抽屉（取景上滑呼出，默认隐藏）
     @State private var showFilmDrawer = false
     /// 六点面板：胶片/质感（默认打开先看到胶片选项）
     @State private var showControlPanel = false
@@ -1867,8 +2038,6 @@ struct ContentView: View {
     @State private var topMenu: TopMenu?
     /// 拍摄模式（视频=原始录制；照片=胶片；Live=防抖滤镜相机）
     @State private var captureMode: CaptureMode = .photo
-    /// ƒ 光圈滑杆面板
-    @State private var showAperturePanel = false
 
     /// 任一菜单/面板打开：底部主界面控件整体隐藏，防透底重合（Fu 反馈）
     private var anyPanelOpen: Bool {
@@ -1913,14 +2082,21 @@ struct ContentView: View {
     @State private var showSampleSheet = false
     @State private var showGuide = false
     @State private var guidePage = 0
-    @State private var histogramBins: [Double] = []
+    /// 只持引用不订阅发布（订阅在 HistogramOverlayHost）
+    @State private var histogramStore = HistogramStore()
     @State private var toastToken = 0
     @State private var showExposure = false
     @State private var exposureHideToken = 0
+    /// 上次排曝光条隐藏的时间（引用盒子，赋值不触发重渲染）：
+    /// 滑杆每帧都排一个 asyncAfter 是无谓的定时器堆积
+    @State private var exposureHideBox = ExposureHideBox()
     /// 捏合变焦基准倍率
     @State private var pinchBaseZoom: CGFloat?
     /// 左下相册圆钮缩略图（最近拍/导入的一张）
     @State private var lastThumbnail: UIImage?
+    /// 缩略图刷新令牌：删除/导入/编辑保存的通知刷新与拍摄直达
+    /// 缩略图竞态时只认最新一次，旧结果不覆盖新图
+    @State private var thumbnailToken = 0
     /// 风格抽屉：取景帧快照（生成缩略图）与自定义调色板开关
     @State private var drawerSnapshot: CIImage?
     @State private var drawerSnapshotToken = 0
@@ -1943,11 +2119,17 @@ struct ContentView: View {
     @State private var livePressTriggered = false
     /// 收藏状态源（与风格条共用同一实例，星标一改相机条立即置顶刷新）
     @ObservedObject private var favorites = FavoriteStocksStore.shared
+    /// 相机条已滚到的相机 id（与风格条 lastScrolledStockID 同理：
+    /// 风格条选了别的相机时相机条跟随，本条点选先记 id 防重复滚）
+    @State private var lastScrolledCameraID: String?
 
     /// 预览参数：锐化只作用成片，取景预览永不带锐化
     private var previewAdj: FilmAdjustments {
         var a = adj
         a.sharpeningEnabled = false
+        // 光圈 UI 已砍（Fu 批次）：adj.aperture 字段保留给
+        // FilmProcessor 兼容，恒 16 = 全清晰 no-op，永不虚化
+        a.aperture = 16
         return a
     }
 
@@ -2008,9 +2190,6 @@ struct ContentView: View {
             .onChange(of: cubeCache.count) { _, _ in
                 camera.setLiveFilter(stock: stock, adj: adj, cubeLUT: cubeLUT)
             }
-            .onChange(of: adj.aperture) { _, v in
-                camera.setAperture(v)
-            }
             .onChange(of: preferRaw) { _, v in
                 if v && camera.state == .running && !camera.rawSupported {
                     preferRaw = false   // 不支持时开关回弹，不假装已开
@@ -2059,6 +2238,15 @@ struct ContentView: View {
             .onChange(of: showAlbum) { _, open in
                 if !open { loadLatestAlbumThumbnail() }
             }
+            // 相册内删除/导入/编辑保存即时刷新左下缩略图，
+            // 不等相册关闭（删掉最新一张后圆钮不再留旧图）
+            .onReceive(NotificationCenter.default.publisher(
+                for: .albumContentsChanged)) { _ in
+                loadLatestAlbumThumbnail()
+            }
+            .onChange(of: editingCapture?.id) { _, newID in
+                if newID == nil { loadLatestAlbumThumbnail() }
+            }
     }
 
     /// 修饰符链拆分：呈现层（sheet / 全屏编辑）
@@ -2104,8 +2292,13 @@ struct ContentView: View {
         ZStack {
                 Color.appBackground.ignoresSafeArea()
                 // 极淡光晕给底部玻璃一点折射底色，不抢取景
-                Circle().fill(Color.sunset.opacity(0.10)).frame(width: 320, height: 320)
-                    .blur(radius: 100).offset(x: -150, y: 380)
+                // 径向渐变代替 blur：同等柔光晕，不走离屏模糊通道
+                // （取景 60fps 下每帧合成省一次大半径 blur）
+                Circle().fill(RadialGradient(
+                    colors: [Color.sunset.opacity(0.10), .clear],
+                    center: .center, startRadius: 0, endRadius: 160))
+                    .frame(width: 320, height: 320)
+                    .offset(x: -150, y: 380)
                     .allowsHitTesting(false)
 
                 GeometryReader { geo in
@@ -2124,9 +2317,11 @@ struct ContentView: View {
                 }
 
                 panelOverlays
-                countdownOverlay
-                toastOverlay
-                errorBanner
+                // 浮层层级审计：面板 5/6、顶栏菜单 7、引导 10；
+                // 倒计时/提示/错误条恒在面板之上不被压住（8/9）
+                countdownOverlay.zIndex(8)
+                toastOverlay.zIndex(9)
+                errorBanner.zIndex(9)
         }
         // 面板/菜单/浮层显隐统一弹簧：即使个别状态改动没包
         // withAnimation（如 Live 关闭时顺手收防抖菜单、点齿轮
@@ -2134,7 +2329,7 @@ struct ContentView: View {
         .animation(glassSpring, value: topMenu)
         .animation(glassSpring, value: showFilmDrawer)
         .animation(glassSpring, value: showControlPanel)
-        .animation(glassSpring, value: showAperturePanel)
+        .animation(glassSpring, value: showExposure)
         .animation(glassSpring, value: showGuide)
         .animation(glassSpring, value: toast)
         .animation(glassSpring, value: camera.errorMessage)
@@ -2157,12 +2352,6 @@ struct ContentView: View {
             controlPanel
                 .transition(.panelRise)
                 .zIndex(6)
-        }
-
-        if showAperturePanel {
-            aperturePanel
-                .transition(.panelRise)
-                .zIndex(4)
         }
 
         if showGuide {
@@ -2313,16 +2502,23 @@ struct ContentView: View {
         }
     }
 
-    /// 左下相册圆钮缩略图：取 APP 内相册最新一张（无则保持占位图标）
+    /// 左下相册圆钮缩略图：取 APP 内相册最新一张；相册空了
+    /// （如删光）必须清掉旧图回占位图标，旧版 guard 直接
+    /// return 会把已删照片留在圆钮上（Fu 反馈）。
     private func loadLatestAlbumThumbnail() {
+        thumbnailToken += 1
+        let token = thumbnailToken
         DispatchQueue.global(qos: .utility).async {
             let imageExtensions: Set<String> = ["jpg", "jpeg", "heic", "heif", "png"]
-            guard let latest = PhotoSaver.AppAlbum.listItems()
-                .first(where: { imageExtensions.contains($0.pathExtension.lowercased()) }),
-                  let thumb = ExportImageNormalizer.downsampledImage(
-                    url: latest, maxPixelSize: 240)
-            else { return }
-            DispatchQueue.main.async { lastThumbnail = thumb }
+            let latest = PhotoSaver.AppAlbum.listItems()
+                .first(where: { imageExtensions.contains($0.pathExtension.lowercased()) })
+            let thumb = latest.flatMap {
+                ExportImageNormalizer.downsampledImage(url: $0, maxPixelSize: 240)
+            }
+            DispatchQueue.main.async {
+                guard thumbnailToken == token else { return }
+                lastThumbnail = thumb
+            }
         }
     }
 
@@ -2354,7 +2550,10 @@ struct ContentView: View {
         adj.customDateText = preferMarkText
         camera.setOriginalMode(adj.originalMode,
                                sharpeningEnabled: adj.sharpeningEnabled)
-        camera.setAperture(adj.aperture)
+        // 光圈 UI 已砍：字段恒 16 no-op（见 previewAdj 注）；
+        // 不再同步 camera.setAperture，相机层深度采集随之停用
+        // （CameraManager 侧默认值由其负责人改，见报告）
+        adj.aperture = 16
     }
 
     /// 直方图小窗数据：开启时每 0.7 秒用取景帧快照后台算亮度分布
@@ -2383,12 +2582,12 @@ struct ContentView: View {
                     let peak = counts.max() ?? 1
                     return counts.map { $0 / max(peak, 1) }
                 }.value
-                // 变化不明显就不发布：histogramBins 每次赋值都会
-                // 让整个 ContentView body 重算，静态场景免重渲染
+                // 变化不明显就不发布：发布只重绘直方图小窗
+                // （HistogramOverlayHost 隔离订阅），静态场景免重渲染
                 if !bins.isEmpty,
-                   bins.count != histogramBins.count
-                    || zip(bins, histogramBins).contains(where: { abs($0 - $1) > 0.02 }) {
-                    histogramBins = bins
+                   bins.count != histogramStore.bins.count
+                    || zip(bins, histogramStore.bins).contains(where: { abs($0 - $1) > 0.02 }) {
+                    histogramStore.bins = bins
                 }
             }
             try? await Task.sleep(nanoseconds: 700_000_000)
@@ -2396,27 +2595,14 @@ struct ContentView: View {
     }
 
     private var histogramOverlay: some View {
-        Canvas { context, size in
-            guard !histogramBins.isEmpty else { return }
-            let barWidth = size.width / CGFloat(histogramBins.count)
-            for (i, value) in histogramBins.enumerated() {
-                let height = max(1, CGFloat(value) * size.height)
-                let rect = CGRect(x: CGFloat(i) * barWidth,
-                                  y: size.height - height,
-                                  width: max(1, barWidth - 1), height: height)
-                context.fill(Path(rect), with: .color(Color.appPrimaryText.opacity(0.85)))
-            }
-        }
-        .frame(width: 118, height: 44)
-        .padding(8)
-        .liquidGlass(cornerRadius: 14)
+        HistogramOverlayHost(store: histogramStore)
     }
 
     /// 新手引导：首次打开出现，可跳过，只出现一次（设置页可重看）
     private var guideOverlay: some View {
         let pages: [(String, String, String)] = [
-            ("ƒ", "光圈与风格", "点 ƒ 调模拟光圈（仿原生景深）；取景上滑选模拟相机，横滑缩略图换风格"),
-            ("camera.aperture", "六点选相机和质感", "点右下六点选原生/油润/胶片预设与模拟相机/质感，上拉展开三级详情"),
+            ("sun.max.fill", "曝光与风格", "点快门左侧太阳钮调曝光补偿（双击滑杆归零）；取景上滑选模拟相机，横滑缩略图换风格"),
+            ("circle.grid.3x3.fill", "六点选相机和质感", "点右下六点选原生/油润/胶片预设与模拟相机/质感，上拉展开三级详情"),
             ("doc.on.doc", "RAW 双存", "顶栏 HEIF 胶囊切普通/RAW 与 12/24/48MP；RAW 存模拟成片 + 原片两张"),
             ("gearshape", "设置", "顶栏齿轮里有网格、水平仪、直方图、斑马纹、镜像前置等，都会记住"),
         ]
@@ -2428,16 +2614,10 @@ struct ContentView: View {
                     Button("跳过") { finishGuide() }
                         .font(.subheadline.bold()).foregroundStyle(Color.appPrimaryText.opacity(0.8))
                 }
-                Text(pages[guidePage].0 == "ƒ" ? "ƒ" : "")
-                    .font(.system(size: 44, weight: .medium, design: .serif)).italic()
+                Image(systemName: pages[guidePage].0)
+                    .font(.system(size: 44, weight: .light))
                     .foregroundStyle(Color.sunset)
-                    .frame(height: pages[guidePage].0 == "ƒ" ? 54 : 0)
-                if pages[guidePage].0 != "ƒ" {
-                    Image(systemName: pages[guidePage].0)
-                        .font(.system(size: 44, weight: .light))
-                        .foregroundStyle(Color.sunset)
-                        .frame(height: 54)
-                }
+                    .frame(height: 54)
                 Text(pages[guidePage].1).font(.title3.bold()).foregroundStyle(Color.appPrimaryText)
                     .id("guideTitle-\(guidePage)")
                     .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -2483,6 +2663,8 @@ struct ContentView: View {
 
     /// 最近一张缩略图（后台降采样渲染，不卡 UI）
     private func updateThumbnail(from image: CIImage) {
+        thumbnailToken += 1
+        let token = thumbnailToken
         DispatchQueue.global(qos: .utility).async {
             var thumb = image
             let extent = thumb.extent
@@ -2499,7 +2681,10 @@ struct ContentView: View {
             guard let cg = FilmProcessor.shared.context.createCGImage(
                 thumb, from: thumb.extent) else { return }
             let ui = UIImage(cgImage: cg)
-            DispatchQueue.main.async { lastThumbnail = ui }
+            DispatchQueue.main.async {
+                guard thumbnailToken == token else { return }
+                lastThumbnail = ui
+            }
         }
     }
 
@@ -2507,14 +2692,16 @@ struct ContentView: View {
     /// 相册（RAW/Live 一并），不自动进系统相册；用户在相册查看页点
     /// 「保存到系统相册」才导出。编辑改到相册里点图再进。
     private func saveCaptureDirectly(_ capture: CapturedPhoto) {
-        let currentStock = stock, currentAdj = adj, lut = cubeLUT
+        let currentStock = stock, lut = cubeLUT
+        var currentAdj = adj
+        currentAdj.aperture = 16   // 光圈 UI 已砍，恒 no-op
         let hdrOn = camera.hdrEnabled
         showToast("保存中…")
         Task.detached(priority: .userInitiated) {
             // 原生无修改直通系统原文件：不解码、不重编码，
             // P3/HDR gain map/EXIF/Live 配对标识原样保留，
             // 这是与系统相机同画质的唯一路径。条件任一不满足
-            // （胶片/油润去锐化/水印/光圈虚化/画幅裁切/手动
+            // （胶片/油润去锐化/水印/画幅裁切/手动
             // 镜像）走下方处理管线。
             let cropNeeded: Bool = {
                 guard let aspect = capture.cropAspect, aspect > 0 else {
@@ -2526,7 +2713,7 @@ struct ContentView: View {
             }()
             // HDR 关时原文件仍带 gain map，直通会违背开关，走管线剥离
             if hdrOn, currentAdj.originalMode, currentAdj.sharpeningEnabled,
-               currentAdj.markStyle == .off, currentAdj.aperture >= 7.9,
+               currentAdj.markStyle == .off,
                !cropNeeded, capture.originalDataIsDisplayReady,
                let originalData = capture.originalData {
                 do {
@@ -2542,7 +2729,8 @@ struct ContentView: View {
                                ?? LocationTracker.shared.latestLocation)
                             : nil,
                         filterName: nil,
-                        metadata: nil)
+                        metadata: nil,
+                        liveContentIdentifier: capture.liveContentIdentifier)
                     await MainActor.run {
                         Haptics.success()
                         showToast(capture.rawData != nil
@@ -2571,7 +2759,7 @@ struct ContentView: View {
             }
             let processed = FilmProcessor.shared.process(
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
-                seed: CGFloat.random(in: 0...100), depth: capture.depthImage, portraitMatte: capture.portraitMatteImage, hairMatte: capture.hairMatteImage, glassesMatte: capture.glassesMatteImage,
+                seed: CGFloat.random(in: 0...100),
                 focusPoint: capture.focusPoint)
             // gain map 同步裁切；HDR 关不写、开必保留
             var gainMap = hdrOn ? capture.hdrGainMapImage : nil
@@ -2613,8 +2801,9 @@ struct ContentView: View {
                         ? "原片"
                         : "\(currentStock.cameraName) · \(currentStock.name)"
                             + " · 强度 \(Int((currentAdj.strength * 100).rounded()))%"),
-                    // 相机/镜头/ISO/焦距/EV/光圈/快门写回成片 EXIF
-                    metadata: capture.metadata)
+                    // 相机/镜头/ISO/焦距/EV/快门写回成片 EXIF
+                    metadata: capture.metadata,
+                    liveContentIdentifier: capture.liveContentIdentifier)
                 await MainActor.run {
                     Haptics.success()
                     showToast(capture.rawData != nil
@@ -2635,7 +2824,7 @@ struct ContentView: View {
         withAnimation(glassSpring) {
             showFilmDrawer = false
             showControlPanel = false
-            showAperturePanel = false
+            showExposure = false
             topMenu = topMenu == menu ? nil : menu
         }
         Haptics.impact(.light)
@@ -3009,71 +3198,6 @@ struct ContentView: View {
     }
 
 
-    /// ƒ 光圈滑杆面板（仿原生景深控制）：f/1.4...f/16 对数刻度
-    private var aperturePanel: some View {
-        VStack {
-            Spacer()
-            VStack(spacing: 10) {
-                HStack {
-                    Text("光圈").font(.subheadline.bold()).foregroundStyle(Color.appPrimaryText)
-                    Spacer()
-                    Text(String(format: "ƒ/%.1f", adj.aperture))
-                        .font(.subheadline.bold().monospacedDigit())
-                        .foregroundStyle(Color.sunset)
-                    Button {
-                        withAnimation(glassSpring) {
-                            adj.aperture = FilmAdjustments().aperture
-                        }
-                        Haptics.impact(.light)
-                    } label: {
-                        Label("恢复默认", systemImage: "arrow.counterclockwise")
-                            .font(.caption.bold())
-                            .foregroundStyle(abs(adj.aperture - FilmAdjustments().aperture) < 0.01
-                                             ? Color.appPrimaryText.opacity(0.35) : Color.sunset)
-                            .padding(.horizontal, 10)
-                            .frame(height: 30)
-                            .liquidGlass(cornerRadius: 999, interactive: true)
-                    }
-                    .disabled(abs(adj.aperture - FilmAdjustments().aperture) < 0.01)
-                    .accessibilityLabel("光圈恢复默认 ƒ/8")
-                    Button {
-                        withAnimation(glassSpring) { showAperturePanel = false }
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(Color.appPrimaryText)
-                            .frame(width: 30, height: 30)
-                            .liquidGlass(cornerRadius: 999, interactive: true)
-                    }
-                    .accessibilityLabel("关闭光圈")
-                }
-                HStack(spacing: 12) {
-                    Text("ƒ/1.4").font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.6))
-                    GuardedSlider(value: Binding(
-                        get: { log2(adj.aperture) },
-                        set: { adj.aperture = pow(2, $0) }),
-                                  range: log2(1.4)...4)
-                    Text("ƒ/16").font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.6))
-                }
-                Text(captureMode == .video
-                     ? "视频原始录制，光圈虚化只作用照片"
-                     : "取景预览实时虚化（与成片同一管线），f 越小边缘越虚，ƒ/8 以上全清晰")
-                    .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.5))
-                    .multilineTextAlignment(.center)
-            }
-            .padding(.horizontal, 20).padding(.vertical, 16)
-            .background(Color.appPanel,
-                        in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-            .liquidGlass(cornerRadius: 28)
-            .padding(.horizontal, 14)
-            // 坐在底部控件上方，不遮快门/模式行
-            .padding(.bottom, 196)
-            .simultaneousGesture(swipeDownToDismiss {
-                withAnimation(glassSpring) { showAperturePanel = false }
-            })
-        }
-    }
-
     private var settingsTopButton: some View {
         Button {
             withAnimation(.pageSpring) {
@@ -3342,12 +3466,10 @@ struct ContentView: View {
                                 adj: previewAdj, cubeLUT: cubeLUT,
                                 zebra: showZebra && captureMode == .photo
                                     && !adj.originalMode && !holdOriginal,
-                                // 取景框原生：视频直通原帧；原片直通，但光圈
-                                // 虚化开启时走管线，取景实时看出虚化变化；
+                                // 取景框原生：视频直通原帧；原片直通；
                                 // 按住看原图时长按直通，松手恢复模拟
                                 rawPreview: captureMode == .video || holdOriginal
-                                    || (captureMode == .photo && adj.originalMode
-                                        && adj.aperture >= 7.9),
+                                    || (captureMode == .photo && adj.originalMode),
                                 focusPoint: focusImagePoint,
                                 hdrPreview: camera.hdrEnabled
                                     && captureMode != .video,
@@ -3417,7 +3539,7 @@ struct ContentView: View {
         .frame(width: width, height: height)
         .overlay(alignment: .bottom) {
             // 菜单打开时隐藏变焦胶囊，避免和菜单重合（Fu 反馈）
-            if !anyPanelOpen && !showAperturePanel {
+            if !anyPanelOpen {
                 zoomCapsule.padding(.bottom, (height - previewHeight) / 2 + 14)
                     .transition(.opacity)
             }
@@ -3427,7 +3549,7 @@ struct ContentView: View {
             // 裁切收窄），右=旋转取景框（人像框+双弯箭头，切竖/横构图）。
             // 仅前置照片模式；后置不出现。原前置 1× 胶囊已取消。
             if camera.position == .front && captureMode == .photo
-                && camera.state == .running && !anyPanelOpen && !showAperturePanel {
+                && camera.state == .running && !anyPanelOpen {
                 HStack(spacing: 14) {
                     Button {
                         withAnimation(.tapSelect) {
@@ -3543,14 +3665,22 @@ struct ContentView: View {
 
     /// 水平仪线（只依赖倾角，Equatable 视图）
     private var levelOverlay: some View {
-        LevelOverlayView(rollDegrees: levelMonitor.rollDegrees).equatable()
+        LevelOverlayHost(monitor: levelMonitor)
     }
 
-    /// 曝光条 3.5 秒自动收起（点按对焦/双击恢复默认都重新计时）
-    private func scheduleExposureHide() {
+    /// 曝光条自动收起（点按对焦 3.5s；按钮呼出给 6s 慢慢调；
+    /// 拖动滑杆/双击归零都重新计时，拖到一半不消失）
+    private func scheduleExposureHide(after delay: TimeInterval = 3.5) {
+        // 拖动中每帧调用：1 秒内只排一次（隐藏时刻最多提前
+        // 不到 1 秒，松手后仍有约 5 秒可调，不影响操作）
+        let now = Date().timeIntervalSince1970
+        if delay > 4, now - exposureHideBox.lastScheduledAt < 1 {
+            return
+        }
+        exposureHideBox.lastScheduledAt = now
         exposureHideToken += 1
         let token = exposureHideToken
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             if exposureHideToken == token {
                 withAnimation(glassSpring) {
                     showExposure = false
@@ -3568,7 +3698,9 @@ struct ContentView: View {
         scheduleExposureHide()
     }
 
-    /// 曝光竖滑杆（玻璃胶囊，点按对焦后出现；双击恢复默认 0）
+    /// 曝光补偿竖滑杆（玻璃胶囊）：快门左侧太阳钮或点按对焦呼出，
+    /// 拖动实时 camera.setExposureBias（设备钳制 ±2），数值标签
+    /// 常显，双击整条或点「归零」恢复 0。
     private var exposureOverlay: some View {
         HStack {
             Spacer()
@@ -3577,12 +3709,27 @@ struct ContentView: View {
                     .font(.caption2).foregroundStyle(Color.sunset)
                 GuardedSlider(value: Binding(
                     get: { Double(camera.exposureBias) },
-                    set: { camera.setExposureBias(Float($0)) }), range: -2...2)
+                    set: { camera.setExposureBias(Float($0))
+                           scheduleExposureHide(after: 6) }), range: -2...2)
                     .frame(width: 112)
                     .rotationEffect(.degrees(-90))
                     .frame(width: 36, height: 112)
                 Text(String(format: "%+.1f", camera.exposureBias))
-                    .font(.caption2.monospacedDigit()).foregroundStyle(Color.appPrimaryText)
+                    .font(.caption2.bold().monospacedDigit())
+                    .foregroundStyle(abs(camera.exposureBias) < 0.01
+                                     ? Color.appPrimaryText : Color.sunset)
+                Button {
+                    resetExposureBias()
+                } label: {
+                    Text("归零").font(.caption2.bold())
+                        .foregroundStyle(abs(camera.exposureBias) < 0.01
+                                         ? Color.appPrimaryText.opacity(0.35)
+                                         : Color.sunset)
+                        .frame(width: 36, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .disabled(abs(camera.exposureBias) < 0.01)
+                .accessibilityLabel("曝光补偿归零")
             }
             .padding(.vertical, 9).padding(.horizontal, 4)
             .liquidGlass(cornerRadius: 999, interactive: true)
@@ -3592,7 +3739,7 @@ struct ContentView: View {
             .gesture(TapGesture(count: 2).onEnded { resetExposureBias() })
             .padding(.trailing, 10)
             .accessibilityElement(children: .contain)
-            .accessibilityHint("双击恢复默认曝光 0")
+            .accessibilityHint("拖动调曝光补偿，双击恢复默认 0")
         }
     }
 
@@ -3636,7 +3783,7 @@ struct ContentView: View {
         .opacity(camera.state == .running ? 1 : 0.45)
     }
 
-    // MARK: 底部（ƒ 风格 / 大快门 / 六点面板 + 相册 / 模式胶囊 / 翻转）
+    // MARK: 底部（曝光补偿 / 大快门 / 六点面板 + 相册 / 模式胶囊 / 翻转）
 
     private var bottomControls: some View {
         VStack(spacing: 12) {
@@ -3648,7 +3795,9 @@ struct ContentView: View {
 
     private var shutterRow: some View {
         HStack {
-            // ƒ 光圈只在照片档（Live/视频占位保快门居中）
+            // 曝光补偿钮只在照片档（原 ƒ 光圈位，Fu 批次换曝光；
+            // Live/视频占位保快门居中）。点按呼出/收起取景右侧
+            // 竖滑杆；非零时太阳变落日橙黄并显示数值。
             if captureMode != .photo {
                 Color.clear.frame(width: 58, height: 58)
             } else {
@@ -3657,21 +3806,29 @@ struct ContentView: View {
                     showFilmDrawer = false
                     showControlPanel = false
                     topMenu = nil
-                    showAperturePanel.toggle()
+                    showExposure.toggle()
                 }
+                if showExposure { scheduleExposureHide(after: 6) }
                 Haptics.impact(.light)
             } label: {
-                Text("ƒ")
-                    .font(.system(size: 20, weight: .medium, design: .serif))
-                    .italic()
-                    .foregroundStyle(showAperturePanel || adj.aperture < 7.9
-                                     ? Color.sunset : Color.appPrimaryText)
-                    // 斜体 ƒ 顶部右倾、墨迹超出排版框，显式居中并光学左移 1pt 对齐圆心
-                    .offset(x: -1)
-                    .frame(width: 58, height: 58, alignment: .center)
-                    .liquidGlass(cornerRadius: 999, interactive: true)
+                VStack(spacing: 1) {
+                    Image(systemName: "sun.max.fill")
+                        .font(.system(size: 19, weight: .semibold))
+                    Text(abs(camera.exposureBias) < 0.01
+                         ? "曝光"
+                         : String(format: "%+.1f", camera.exposureBias))
+                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                        .lineLimit(1)
+                }
+                .foregroundStyle(showExposure
+                                 || abs(camera.exposureBias) >= 0.01
+                                 ? Color.sunset : Color.appPrimaryText)
+                .frame(width: 58, height: 58, alignment: .center)
+                .liquidGlass(cornerRadius: 999, interactive: true)
             }
-            .accessibilityLabel("光圈 \(String(format: "ƒ/%.1f", adj.aperture))")
+            .disabled(camera.state != .running)
+            .opacity(camera.state == .running ? 1 : 0.45)
+            .accessibilityLabel("曝光补偿 \(String(format: "%+.1f", camera.exposureBias))，点开竖滑杆，双击滑杆归零")
             }
 
             Spacer()
@@ -3765,7 +3922,7 @@ struct ContentView: View {
                     withAnimation(glassSpring) {
                         showFilmDrawer = false
                         topMenu = nil
-                        showAperturePanel = false
+                        showExposure = false
                         showControlPanel.toggle()
                     }
                     Haptics.impact(.light)
@@ -3877,7 +4034,7 @@ struct ContentView: View {
             showFilmDrawer = false
             showControlPanel = false
             topMenu = nil
-            showAperturePanel = false
+            showExposure = false
         }
         camera.setLiveFilter(stock: stock, adj: adj, cubeLUT: cubeLUT)
         switch mode {
@@ -3944,6 +4101,7 @@ struct ContentView: View {
         withAnimation(glassSpring) {
             showControlPanel = false
             topMenu = nil
+            showExposure = false
             showFilmDrawer = true
         }
     }
@@ -4018,7 +4176,7 @@ struct ContentView: View {
                 .transition(.opacity)
         } else if drawerShowsPalette {
             // 自定义二维调色板，取景实时预览
-            PalettePadView(adj: $adj)
+            PalettePadView(adj: $adj).equatable()
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
         } else {
             VStack(spacing: 14) {
@@ -4030,7 +4188,7 @@ struct ContentView: View {
                             drawerShowsPalette = true
                         }
                     },
-                    precache: true)
+                    precache: true).equatable()
                 // 模拟强度：拖动时取景预览实时变化
                 HStack(spacing: 12) {
                     Text("模拟强度").font(.subheadline).foregroundStyle(Color.appPrimaryText)
@@ -4263,9 +4421,9 @@ struct ContentView: View {
             StyleThumbnailStrip(
                 stock: $stock, adj: adj, cubeCache: cubeCache,
                 baseImage: drawerSnapshot, refreshToken: drawerSnapshotToken,
-                precache: true)
+                precache: true).equatable()
             strengthRow
-            TextureControlsView(adj: $adj)
+            TextureControlsView(adj: $adj).equatable()
             importedLUTSection
         }
     }
@@ -4582,61 +4740,91 @@ struct ContentView: View {
 
     /// 相机条排序：含收藏风格的相机排前面，其余保持原顺序。
     /// favorites 是共享状态源，星标一改这里立即重排。
-    private var orderedCameras: [FilmStock.CameraSimulation] {
-        func hasFavorite(_ cameraID: String) -> Bool {
-            FilmStock.stocks(forCamera: cameraID).contains { favorites.contains($0.id) }
+    /// 相机 -> 风格 id 集（静态预计算）：面板开着拖滑杆时 body
+    /// 反复重算，旧版每次都 filter 全风格表建新数组
+    private static let stockIDsByCamera: [String: Set<String>] = {
+        var map: [String: Set<String>] = [:]
+        for item in FilmStock.all {
+            map[item.cameraID, default: []].insert(item.id)
         }
-        return FilmStock.cameras.filter { hasFavorite($0.id) }
-            + FilmStock.cameras.filter { !hasFavorite($0.id) }
+        return map
+    }()
+
+    private var orderedCameras: [FilmStock.CameraSimulation] {
+        FilmStock.cameras.filter { cameraHasFavorite($0.id) }
+            + FilmStock.cameras.filter { !cameraHasFavorite($0.id) }
     }
 
     private func cameraHasFavorite(_ cameraID: String) -> Bool {
-        FilmStock.stocks(forCamera: cameraID).contains { favorites.contains($0.id) }
+        guard let ids = Self.stockIDsByCamera[cameraID] else { return false }
+        return !ids.isDisjoint(with: favorites.ids)
     }
 
-    /// 模拟相机栏（最上，胶片/质感与原图下方）：横滑选相机，收藏置顶
+    /// 模拟相机栏（最上，胶片/质感与原图下方）：横滑选相机，收藏置顶。
+    /// 与下方风格条双向滚动同步：点相机 -> stock 变 -> 风格条
+    /// onChange 跟随居中；点风格（跨相机）-> stock.cameraID 变 ->
+    /// 本条 onChange 跟随居中。scrollTo 不改选中，不成环；
+    /// lastScrolledCameraID 去重本条点选与 onChange 的同一次滚动。
     private var cameraStripSection: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(orderedCameras) { cameraItem in
-                    let selected = stock.cameraID == cameraItem.id
-                    Button {
-                        // 点相机优先落到该相机收藏的风格（置顶的意义所在）
-                        withAnimation(.tapSelect) {
-                            if let first = favorites.ordered(
-                                FilmStock.stocks(forCamera: cameraItem.id)).first {
-                                stock = first
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(orderedCameras) { cameraItem in
+                        let selected = stock.cameraID == cameraItem.id
+                        Button {
+                            lastScrolledCameraID = cameraItem.id
+                            // 点相机优先落到该相机收藏的风格（置顶的意义所在）
+                            withAnimation(.tapSelect) {
+                                if let first = favorites.ordered(
+                                    FilmStock.stocks(forCamera: cameraItem.id)).first {
+                                    stock = first
+                                }
                             }
-                        }
-                        Haptics.impact(.light)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "camera.fill")
-                                .font(.system(size: 13, weight: .medium))
-                            if cameraHasFavorite(cameraItem.id) {
-                                Image(systemName: "star.fill")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(selected ? .black : Color.sunset)
+                            Haptics.impact(.light)
+                            withAnimation(.tapSelect) {
+                                proxy.scrollTo(cameraItem.id, anchor: .center)
                             }
-                            Text(cameraItem.name)
-                                .font(.subheadline.bold())
-                                .lineLimit(1)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "camera.fill")
+                                    .font(.system(size: 13, weight: .medium))
+                                if cameraHasFavorite(cameraItem.id) {
+                                    Image(systemName: "star.fill")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(selected ? .black : Color.sunset)
+                                }
+                                Text(cameraItem.name)
+                                    .font(.subheadline.bold())
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(selected ? .black : Color.appPrimaryText)
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .background(selected ? Color.white : Color.appFill.opacity(0.10),
+                                        in: Capsule())
+                            .overlay(Capsule().strokeBorder(
+                                selected ? Color.white : Color.appFill.opacity(0.2), lineWidth: 1))
                         }
-                        .foregroundStyle(selected ? .black : Color.appPrimaryText)
-                        .padding(.horizontal, 14).padding(.vertical, 9)
-                        .background(selected ? Color.white : Color.appFill.opacity(0.10),
-                                    in: Capsule())
-                        .overlay(Capsule().strokeBorder(
-                            selected ? Color.white : Color.appFill.opacity(0.2), lineWidth: 1))
+                        .id(cameraItem.id)
+                        .animation(.tapSelect, value: selected)
+                        .disabled(adj.originalMode)
+                        .opacity(adj.originalMode ? 0.4 : 1)
+                        .accessibilityLabel(cameraItem.name)
+                        .accessibilityValue(selected ? "当前" : "")
                     }
-                    .animation(.tapSelect, value: selected)
-                    .disabled(adj.originalMode)
-                    .opacity(adj.originalMode ? 0.4 : 1)
-                    .accessibilityLabel(cameraItem.name)
-                    .accessibilityValue(selected ? "当前" : "")
+                }
+                .padding(.vertical, 2)
+            }
+            .onAppear {
+                lastScrolledCameraID = stock.cameraID
+                proxy.scrollTo(stock.cameraID, anchor: .center)
+            }
+            .onChange(of: stock.cameraID) { _, newID in
+                guard lastScrolledCameraID != newID else { return }
+                lastScrolledCameraID = newID
+                withAnimation(.tapSelect) {
+                    proxy.scrollTo(newID, anchor: .center)
                 }
             }
-            .padding(.vertical, 2)
         }
     }
 
@@ -4668,7 +4856,7 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
     var zebra: Bool = false
     /// 视频模式直通原帧：不套胶片滤镜/颗粒（原始相机）
     var rawPreview: Bool = false
-    /// 点按对焦点（成片归一化）：光圈预览虚化焦点平面
+    /// 点按对焦点（成片归一化）：预览管线焦点定位
     var focusPoint: CGPoint? = nil
     var hdrPreview: Bool = false
     var reducedPreview: Bool = false
@@ -4719,10 +4907,12 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
                                   focusPoint: focusPoint,
                                   hdrPreview: hdrPreview,
                                   reducedPreview: reducedPreview)
-        // 初始 colorspace 在这里设好：updateUIView 只在 rawPreview
-        // 变化时重设，若以视频直通状态重建预览也不能漏设
+        // 初始 colorspace 在这里设好：updateUIView 只在直通/HDR
+        // 状态变化时重设，若以视频直通状态重建预览也不能漏设。
+        // HDR 预览必须走扩展色域 layer：sRGB layer 会把 >1 的
+        // 高光钳回 SDR 白，曝光再加也只是洗淡（旧版问题）。
         if let metalLayer = view.layer as? CAMetalLayer {
-            metalLayer.colorspace = rawPreview
+            metalLayer.colorspace = (rawPreview || hdrPreview)
                 ? Coordinator.extendedP3Space
                 : FilmProcessor.sRGBSpace
         }
@@ -4737,14 +4927,15 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
 
     func updateUIView(_ view: UIView, context: Context) {
         // 只在参数真变时写 coordinator（apply 内部逐项比对），
-        // colorspace 只在直通/胶片切换时重设，不逐次重渲染重建
-        let rawChanged = context.coordinator.apply(
+        // colorspace 只在直通/HDR 状态切换时重设，不逐次重建
+        let spaceChanged = context.coordinator.apply(
             stock: stock, adj: adj, cubeLUT: cubeLUT, zebra: zebra,
             rawPreview: rawPreview, focusPoint: focusPoint,
             hdrPreview: hdrPreview, reducedPreview: reducedPreview)
-        if rawChanged, let metalLayer = view.layer as? CAMetalLayer {
-            // 视频直通走 extended linear P3 显示 HLG 高亮；拍照走 sRGB
-            metalLayer.colorspace = rawPreview
+        if spaceChanged, let metalLayer = view.layer as? CAMetalLayer {
+            // 视频直通/HDR 预览走 extended linear P3 显示 EDR 高亮；
+            // HDR 关的胶片预览走 sRGB 与成片一致
+            metalLayer.colorspace = (rawPreview || hdrPreview)
                 ? Coordinator.extendedP3Space
                 : FilmProcessor.sRGBSpace
         }
@@ -4817,7 +5008,7 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
         }
 
         /// 主线程写入预览参数：逐项比对，真变才赋值并 bump 版本。
-        /// 返回 rawPreview 是否变化（调用方据此切 layer colorspace）。
+        /// 返回直通/HDR 状态是否变化（调用方据此切 layer colorspace）。
         @discardableResult
         func apply(stock: FilmStock, adj: FilmAdjustments, cubeLUT: CubeLUT?,
                    zebra: Bool, rawPreview: Bool,
@@ -4833,18 +5024,17 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             if self.zebra != zebra { self.zebra = zebra; changed = true }
             let rawChanged = self.rawPreview != rawPreview
             if rawChanged { self.rawPreview = rawPreview; changed = true }
+            let hdrChanged = self.hdrPreview != hdrPreview
             if self.focusPoint != focusPoint {
                 self.focusPoint = focusPoint; changed = true
             }
-            if self.hdrPreview != hdrPreview {
-                self.hdrPreview = hdrPreview; changed = true
-            }
+            if hdrChanged { self.hdrPreview = hdrPreview; changed = true }
             if self.reducedPreview != reducedPreview {
                 self.reducedPreview = reducedPreview; changed = true
             }
             if changed { paramsVersion += 1 }
             lock.unlock()
-            return rawChanged
+            return rawChanged || hdrChanged
         }
 
         func snapshot() -> Snapshot? {
@@ -4869,6 +5059,37 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
 
         private var drawCount = 0
         private var lastStockID = ""
+
+        /// 高光掩膜增亮：亮度掩膜（0.55 以下为 0、0.9 以上近 1
+        /// 平滑过渡）把曝光增亮只压在高光区，增亮版与原图按
+        /// 掩膜混合；overallEV 是全图轻抬（原生贴近视频亮度，
+        /// 胶片只给 0.05 防洗色）。预览降采样尺寸下每帧多跑
+        /// 4 个小滤镜，GPU 余量内；任一步失败回退原图不崩。
+        static func hdrHighlightBoost(_ image: CIImage,
+                                      overallEV: Double,
+                                      highlightEV: Double) -> CIImage {
+            let base = overallEV == 0 ? image : image.applyingFilter(
+                "CIExposureAdjust", parameters: [kCIInputEVKey: overallEV])
+            let luminance = base.applyingFilter(
+                "CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
+                    "inputGVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
+                    "inputBVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
+                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)])
+            let mask = luminance.applyingFilter(
+                "CIToneCurve", parameters: [
+                    "inputPoint0": CIVector(x: 0, y: 0),
+                    "inputPoint1": CIVector(x: 0.55, y: 0),
+                    "inputPoint2": CIVector(x: 0.75, y: 0.35),
+                    "inputPoint3": CIVector(x: 0.9, y: 0.8),
+                    "inputPoint4": CIVector(x: 1, y: 1)])
+            let boosted = base.applyingFilter(
+                "CIExposureAdjust", parameters: [kCIInputEVKey: highlightEV])
+            return boosted.applyingFilter(
+                "CIBlendWithMask", parameters: [
+                    kCIInputBackgroundImageKey: base,
+                    kCIInputMaskImageKey: mask])
+        }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
             lastDrawnSize = .zero   // 尺寸变了强制重绘，不走跳过
@@ -4928,10 +5149,18 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
                 image, stock: currentStock, adj: snap.adj, cubeLUT: snap.cubeLUT,
                 seed: frameSeed, zebra: snap.zebra, preview: true,
                 focusPoint: snap.focusPoint)
-            if snap.hdrPreview, !snap.rawPreview, n > 1 {
-                processed = processed.applyingFilter(
-                    "CIExposureAdjust",
-                    parameters: [kCIInputEVKey: 0.28])
+            if snap.hdrPreview, n > 1 {
+                // HDR 预览增亮（Fu：原生预览要像视频一样亮堂，
+                // 胶片不能洗色）：旧版只给胶片 +0.28EV 全图曝光
+                // 且 layer 是 sRGB，高光钳在 SDR 白、中间调被洗；
+                // 原生直通更被 !rawPreview 排除、完全没增亮。
+                // 现在：高光掩膜加权增亮——亮部冲进 EDR headroom，
+                // 中间调/暗部基本不动，胶片色彩不洗；原生（直通）
+                // 整体再 +0.18EV + 更强高光，贴近视频 HLG 亮度。
+                processed = Self.hdrHighlightBoost(
+                    processed,
+                    overallEV: snap.rawPreview ? 0.18 : 0.05,
+                    highlightEV: snap.rawPreview ? 0.85 : 0.55)
             }
             guard processed.extent.width > 0, processed.extent.height > 0,
                   processed.extent.width.isFinite, processed.extent.height.isFinite
@@ -4953,7 +5182,7 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             FilmProcessor.shared.context.render(
                 placed, to: drawable.texture, commandBuffer: commandBuffer,
                 bounds: target,
-                colorSpace: snap.rawPreview
+                colorSpace: (snap.rawPreview || snap.hdrPreview)
                     ? (Self.extendedP3Space ?? FilmProcessor.sRGBSpace)
                     : FilmProcessor.sRGBSpace)
             if n <= 3 {
@@ -5052,8 +5281,11 @@ struct SettingsView: View {
                 LinearGradient(colors: pageGradient,
                                startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea()
-                Circle().fill(Color.sunset.opacity(0.13)).frame(width: 300, height: 300)
-                    .blur(radius: 90).offset(x: -140, y: -340)
+                Circle().fill(RadialGradient(
+                    colors: [Color.sunset.opacity(0.13), .clear],
+                    center: .center, startRadius: 0, endRadius: 150))
+                    .frame(width: 300, height: 300)
+                    .offset(x: -140, y: -340)
                     .allowsHitTesting(false)
 
                 VStack(spacing: 14) {
@@ -5218,7 +5450,7 @@ struct SettingsView: View {
     /// 水印/时间戳唯一入口（默认关闭）：样式/位置/自定义文字
     private var markSettingsCard: some View {
         card("水印 / 时间戳") {
-            MarkControlsView(adj: $adj)
+            MarkControlsView(adj: $adj).equatable()
             Text("默认关闭。开启后拍摄预览与成片同位置显示。")
                 .font(.caption2).foregroundStyle(primaryText.opacity(0.5))
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -5359,6 +5591,15 @@ struct VersionNotesView: View {
 
     /// 1.0.1：本批 18 项（+ 光圈按钮图标居中）
     private let sections101: [(String, [String])] = [
+        ("修复", [
+            "光圈砍掉，位置换曝光补偿：竖滑杆调明暗、双击归零",
+            "4K 120 闪退修复，视频恒 HEVC 杜比视界不再 ProRes，拍摄信息补全",
+            "原生 HDR 预览与相册大图点亮对齐视频，胶片轻抬不洗色",
+            "胶片面板相机与滤镜双向滚动同步；相册删图后主界面缩略图刷新",
+            "相册 Live 播完不卡、下滑可返回；删除确认完整显示不被遮挡",
+            "Live 保存系统相册配对与静图信息补全，照片/Live/视频信息统一",
+            "流畅度再优化：编辑同帧渲染、相册滚动与页面切换更跟手，参数立即生效",
+        ]),
         ("Live 相机", [
             "底部模式改视频 / 照片 / Live：人像档换 Live 相机，光圈留照片档",
             "Live 相机走视频管线防抖真生效，滤镜烘入片段，点按照片、长按合成前后各 1.5 秒 Live，默认 4K30，顶栏只留防抖/格式/设置",

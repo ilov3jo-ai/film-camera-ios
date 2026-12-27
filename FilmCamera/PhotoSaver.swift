@@ -55,7 +55,11 @@ enum PhotoSaver {
     }
 
     /// 给配对视频写 content identifier（透传导出不重编码画面）；
-    /// 失败返回原 URL，绝不因写标识丢视频。
+    /// 原有 metadata（创建时间/机型/位置/软件）全部保留，只
+    /// 覆盖 content.identifier 与 still-image-time 两项——旧版
+    /// exporter.metadata 只写这两项，把录制时写的创建时间/
+    /// 机型/位置全冲掉。失败返回原 URL，调用方必须比对
+    /// 返回值与入参：相同即没写成，静图不能单独带新标识。
     static func movieWithLiveIdentifier(_ url: URL, id: String) async -> URL {
         let asset = AVURLAsset(url: url)
         guard let exporter = AVAssetExportSession(
@@ -75,7 +79,9 @@ enum PhotoSaver {
         timeItem.key = "com.apple.quicktime.still-image-time" as NSString
         timeItem.value = NSNumber(value: 0)
         timeItem.dataType = kCMMetadataBaseDataType_SInt8 as String
-        exporter.metadata = [idItem, timeItem]
+        let existing = (try? await asset.load(.metadata)) ?? []
+        exporter.metadata = mergedMovieMetadata(
+            existing: existing, overrides: [idItem, timeItem])
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             exporter.exportAsynchronously { cont.resume() }
         }
@@ -112,6 +118,243 @@ enum PhotoSaver {
               let id = maker["17"] as? String, !id.isEmpty
         else { return nil }
         return id
+    }
+
+    /// 合并视频 metadata：保留 existing 全部项，overrides
+    /// 按 (keySpace,key)/identifier 覆盖同名项。导出器写
+    /// exporter.metadata 是整体替换，不合并就会丢创建时间/
+    /// 机型/位置（Live 重写、胶片转码都走这里）。
+    static func mergedMovieMetadata(
+        existing: [AVMetadataItem],
+        overrides: [AVMetadataItem]) -> [AVMetadataItem] {
+        func identity(_ item: AVMetadataItem) -> String {
+            if let identifier = item.identifier {
+                return "id:\(identifier.rawValue)"
+            }
+            return "\(item.keySpace?.rawValue ?? "")|"
+                + "\(String(describing: item.key))"
+        }
+        let overrideIDs = Set(overrides.map(identity))
+        return existing.filter { !overrideIDs.contains(identity($0)) }
+            + overrides
+    }
+
+    /// 读配对视频的 Live content identifier（quicktime
+    /// content.identifier）；无/读失败返回 nil。导出时与静图
+    /// MakerApple 17 比对，不一致必须重写视频或降级，
+    /// 不能只给静图写新标识就宣称配对成功。
+    static func liveIdentifier(fromMovie url: URL) async -> String? {
+        let asset = AVURLAsset(url: url)
+        guard let items = try? await asset.load(.metadata) else {
+            return nil
+        }
+        for item in items {
+            let key = (item.key as? String)
+                ?? item.identifier?.rawValue
+            guard key == "com.apple.quicktime.content.identifier"
+                    || (item.identifier?.rawValue.contains(
+                        "content.identifier") ?? false)
+            else { continue }
+            if let value = try? await item.load(.stringValue),
+               !value.isEmpty {
+                return value
+            }
+        }
+        return nil
+    }
+
+    /// 读视频创建时间 metadata（common creationDate，
+    /// 录制时由 CameraManager 写入）；无返回 nil，调用方
+    /// 回退文件修改时间/当前时间，不拿导出时刻冒充拍摄时刻。
+    static func creationDate(fromMovie url: URL) async -> Date? {
+        let asset = AVURLAsset(url: url)
+        guard let items = try? await asset.load(.metadata) else {
+            return nil
+        }
+        for item in items
+        where item.identifier == .commonIdentifierCreationDate {
+            if let date = try? await item.load(.dateValue) {
+                return date
+            }
+            if let text = try? await item.load(.stringValue) {
+                let parser = ISO8601DateFormatter()
+                if let date = parser.date(from: text) { return date }
+            }
+        }
+        return nil
+    }
+
+    /// 从拍摄元数据字典读 Live 标识（MakerApple 17）：
+    /// 系统 Live 原图 metadata 自带，处理成片保存时靠它
+    /// 把同一标识写回静图，与配对视频保持一致。
+    static func liveIdentifier(
+        fromMetadata metadata: [String: Any]?) -> String? {
+        guard let metadata else { return nil }
+        let maker = normalizedKeys(
+            metadata[kCGImagePropertyMakerAppleDictionary as String])
+        if let id = maker["17"] as? String, !id.isEmpty { return id }
+        return nil
+    }
+
+    // MARK: 拍摄信息（统一解析/格式化，相册信息卡/编辑页/水印共用）
+
+    /// 一张照片的拍摄信息：相机/镜头/焦距/光圈/快门/ISO/
+    /// EV/时间/地点/滤镜。所有 UI 只读这个结构，不再各自
+    /// 解析 EXIF 字典（旧版各处解析口径不一、合成 Live
+    /// 静图干脆无参数）。字段缺失为 nil，格式化文本随之缺项，
+    /// 不编造数值。
+    struct ShootingInfo {
+        var make: String?
+        var model: String?
+        var lensMake: String?
+        var lensModel: String?
+        var focalLengthMM: Double?
+        var focalLength35MM: Double?
+        var fNumber: Double?
+        var exposureTimeSeconds: Double?
+        var iso: Double?
+        var exposureBiasEV: Double?
+        var dateTimeOriginal: Date?
+        var pixelWidth: Int?
+        var pixelHeight: Int?
+        var filterName: String?
+        var latitude: Double?
+        var longitude: Double?
+
+        var cameraLine: String {
+            [make, model, lensModel]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: " · ")
+        }
+        var focalText: String? {
+            guard let focal = focalLength35MM ?? focalLengthMM,
+                  focal > 0 else { return nil }
+            return "\(Int(focal.rounded()))mm"
+        }
+        var apertureText: String? {
+            guard let fNumber, fNumber > 0 else { return nil }
+            return String(format: "ƒ/%.1f", fNumber)
+        }
+        var shutterText: String? {
+            guard let t = exposureTimeSeconds, t > 0 else {
+                return nil
+            }
+            if t >= 1 {
+                return String(format: "%.1f\"", t)
+            }
+            return "1/\(Int((1 / t).rounded()))"
+        }
+        var isoText: String? {
+            guard let iso, iso > 0 else { return nil }
+            return "ISO \(Int(iso.rounded()))"
+        }
+        var evText: String? {
+            guard let ev = exposureBiasEV, abs(ev) > 0.01 else {
+                return nil
+            }
+            return String(format: "%+.1fEV", ev)
+        }
+        /// 参数一行：24mm · ƒ/1.8 · 1/125 · ISO 100 · +0.3EV
+        var summaryLine: String {
+            [focalText, apertureText, shutterText, isoText, evText]
+                .compactMap { $0 }
+                .joined(separator: " · ")
+        }
+    }
+
+    /// 从拍摄元数据字典（AVCapturePhoto.metadata 或
+    /// imageProperties 读回）解析拍摄信息。
+    static func shootingInfo(
+        fromMetadata metadata: [String: Any]?) -> ShootingInfo {
+        var info = ShootingInfo()
+        guard let metadata else { return info }
+        let tiff = normalizedKeys(
+            metadata[kCGImagePropertyTIFFDictionary as String])
+        let exif = normalizedKeys(
+            metadata[kCGImagePropertyExifDictionary as String])
+        let gps = normalizedKeys(
+            metadata[kCGImagePropertyGPSDictionary as String])
+        func text(_ dict: [String: Any], _ key: CFString) -> String? {
+            let value = dict[key as String] as? String
+            return (value?.isEmpty ?? true) ? nil : value
+        }
+        func number(_ dict: [String: Any],
+                    _ key: CFString) -> Double? {
+            (dict[key as String] as? NSNumber)?.doubleValue
+        }
+        info.make = text(tiff, kCGImagePropertyTIFFMake)
+        info.model = text(tiff, kCGImagePropertyTIFFModel)
+        info.lensMake = text(exif, kCGImagePropertyExifLensMake)
+        info.lensModel = text(exif, kCGImagePropertyExifLensModel)
+        info.focalLengthMM = number(exif, kCGImagePropertyExifFocalLength)
+        info.focalLength35MM = number(
+            exif, kCGImagePropertyExifFocalLenIn35mmFilm)
+        info.fNumber = number(exif, kCGImagePropertyExifFNumber)
+        info.exposureTimeSeconds = number(
+            exif, kCGImagePropertyExifExposureTime)
+        if let ratings = exif[kCGImagePropertyExifISOSpeedRatings
+                                as String] as? [Any],
+           let first = ratings.first as? NSNumber {
+            info.iso = first.doubleValue
+        } else {
+            info.iso = number(exif, kCGImagePropertyExifISOSpeedRatings)
+        }
+        info.exposureBiasEV = number(
+            exif, kCGImagePropertyExifExposureBiasValue)
+        info.pixelWidth = (metadata[kCGImagePropertyPixelWidth
+                                      as String] as? NSNumber)?.intValue
+            ?? number(exif, kCGImagePropertyExifPixelXDimension)
+                .map(Int.init)
+        info.pixelHeight = (metadata[kCGImagePropertyPixelHeight
+                                       as String] as? NSNumber)?.intValue
+            ?? number(exif, kCGImagePropertyExifPixelYDimension)
+                .map(Int.init)
+        info.filterName = text(exif, kCGImagePropertyExifUserComment)
+            ?? text(tiff, kCGImagePropertyTIFFImageDescription)
+        if let lat = number(gps, kCGImagePropertyGPSLatitude) {
+            info.latitude = text(gps, kCGImagePropertyGPSLatitudeRef)
+                == "S" ? -abs(lat) : abs(lat)
+        }
+        if let lon = number(gps, kCGImagePropertyGPSLongitude) {
+            info.longitude = text(gps, kCGImagePropertyGPSLongitudeRef)
+                == "W" ? -abs(lon) : abs(lon)
+        }
+        if let stamp = text(exif, kCGImagePropertyExifDateTimeOriginal)
+            ?? text(tiff, kCGImagePropertyTIFFDateTime) {
+            info.dateTimeOriginal = parseEXIFDate(stamp)
+        }
+        return info
+    }
+
+    /// 从图片数据解析拍摄信息（相册文件直读，不经注册表副作用）。
+    static func shootingInfo(from data: Data) -> ShootingInfo {
+        guard let source = CGImageSourceCreateWithData(
+                data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(
+                source, 0, nil) as? [CFString: Any]
+        else { return ShootingInfo() }
+        var metadata: [String: Any] = [:]
+        for (key, value) in props {
+            metadata[key as String] = value
+        }
+        return shootingInfo(fromMetadata: metadata)
+    }
+
+    /// EXIF 日期 "yyyy:MM:dd HH:mm:ss"（本地时区）解析；
+    /// 资产 creationDate 以拍摄时刻为准，不用导出时刻。
+    static func parseEXIFDate(_ text: String) -> Date? {
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return parser.date(from: text)
+    }
+
+    /// 拍摄时刻：metadata 的 DateTimeOriginal 优先，
+    /// 缺失返回 nil 由调用方决定回退。
+    static func creationDate(
+        fromMetadata metadata: [String: Any]?) -> Date? {
+        shootingInfo(fromMetadata: metadata).dateTimeOriginal
     }
 
     static func options(filename: String) -> PHAssetResourceCreationOptions {
@@ -217,6 +460,36 @@ enum PhotoSaver {
                                   captureMetadata: [String: Any]? = nil,
                                   liveIdentifier: String? = nil,
                                   into data: Data) -> Data {
+        // 已写齐的项不再重编码：GPS/滤镜名/Live 标识与文件
+        // 现有值一致、EXIF 已有相机/镜头/ISO 时，整段跳过
+        // 返回原数据——省 CPU 且零代际损耗。任一项不同
+        // 立即按新值写入，不存在缓存旧元数据问题。
+        var location = location
+        if let location, let existing = gpsLocation(from: data),
+           abs(existing.coordinate.latitude
+               - location.coordinate.latitude) < 1e-5,
+           abs(existing.coordinate.longitude
+               - location.coordinate.longitude) < 1e-5 {
+            location = nil
+        }
+        var userComment = userComment
+        if let userComment,
+           Self.userComment(from: data) == userComment {
+            userComment = nil
+        }
+        var liveIdentifier = liveIdentifier
+        if let liveIdentifier,
+           Self.liveIdentifier(from: data) == liveIdentifier {
+            liveIdentifier = nil
+        }
+        var captureMetadata = captureMetadata
+        if captureMetadata != nil {
+            let existing = shootingInfo(from: data)
+            if existing.model != nil, existing.lensModel != nil,
+               existing.iso != nil {
+                captureMetadata = nil
+            }
+        }
         let validLocation = location.flatMap {
             CLLocationCoordinate2DIsValid($0.coordinate)
                 && $0.horizontalAccuracy >= 0 ? $0 : nil
@@ -302,12 +575,27 @@ enum PhotoSaver {
             if tiff[kCGImagePropertyTIFFModel] == nil {
                 tiff[kCGImagePropertyTIFFModel] = deviceModelIdentifier()
             }
+            if tiff[kCGImagePropertyTIFFSoftware] == nil {
+                tiff[kCGImagePropertyTIFFSoftware] = "Lumen Film"
+            }
+            if exif[kCGImagePropertyExifLensModel] != nil,
+               exif[kCGImagePropertyExifLensMake] == nil {
+                exif[kCGImagePropertyExifLensMake] = "Apple"
+            }
             if exif[kCGImagePropertyExifDateTimeOriginal] == nil {
                 let fmt = DateFormatter()
                 fmt.locale = Locale(identifier: "en_US_POSIX")
                 fmt.dateFormat = "yyyy:MM:dd HH:mm:ss"
                 exif[kCGImagePropertyExifDateTimeOriginal] =
                     fmt.string(from: Date())
+            }
+            if tiff[kCGImagePropertyTIFFDateTime] == nil {
+                tiff[kCGImagePropertyTIFFDateTime] =
+                    exif[kCGImagePropertyExifDateTimeOriginal]
+            }
+            if exif[kCGImagePropertyExifDateTimeDigitized] == nil {
+                exif[kCGImagePropertyExifDateTimeDigitized] =
+                    exif[kCGImagePropertyExifDateTimeOriginal]
             }
             // 裁切后像素尺寸以成片为准，防 EXIF 尺寸与实际不符
             if let w = props[kCGImagePropertyPixelWidth] {
@@ -504,8 +792,9 @@ enum PhotoSaver {
         let saveLocation = effectiveLocation(location)
         var processedMovie: URL? = nil
         if let liveMovieURL {
-            processedMovie = try? await processMovie(url: liveMovieURL, stock: stock,
-                                                     adj: adj, cubeLUT: cubeLUT)
+            processedMovie = try? await processMovie(
+                url: liveMovieURL, stock: stock, adj: adj,
+                cubeLUT: cubeLUT, location: saveLocation)
         }
         // 原生文件名：成片 IMG_XXXX.HEIC（回退 JPG），Live 配对 IMG_XXXX.MOV，
         // RAW 原片 IMG_XXXX.DNG（同基名配对，一眼对应）
@@ -516,12 +805,17 @@ enum PhotoSaver {
             pairedMovie = await movieWithLiveIdentifier(movie, id: liveID)
         }
         // 归一化重编码剥 EXIF：相机/镜头/ISO/焦距/EV/光圈/快门
-        // 写回；Live 标识同一次重编码写入，少一代损耗 HDR
-        let stillData = embeddingMetadata(
-            location: saveLocation, userComment: nil,
-            captureMetadata: metadata,
-            liveIdentifier: pairedMovie == nil ? nil : liveID,
-            into: still.data)
+        // 写回；Live 标识同一次重编码写入，少一代损耗 HDR。
+        // 重编码是 CPU 活，放 detached 不占协作线程池/主线程，
+        // 保存期间预览与 UI 不卡。
+        let embedLiveID = pairedMovie == nil ? nil : liveID
+        let stillData = await Task.detached(priority: .userInitiated) {
+            embeddingMetadata(
+                location: saveLocation, userComment: nil,
+                captureMetadata: metadata,
+                liveIdentifier: embedLiveID,
+                into: still.data)
+        }.value
         defer {
             if let pairedMovie, pairedMovie != processedMovie,
                pairedMovie != liveMovieURL {
@@ -531,10 +825,11 @@ enum PhotoSaver {
             if let processedMovie { try? FileManager.default.removeItem(at: processedMovie) }
             if let liveMovieURL { try? FileManager.default.removeItem(at: liveMovieURL) }
         }
+        let captureDate = creationDate(fromMetadata: metadata) ?? Date()
         try await PHPhotoLibrary.shared().performChanges {
             // 第一张：带胶片模拟的成片（+ Live 配对视频）
             let request = PHAssetCreationRequest.forAsset()
-            request.creationDate = Date()
+            request.creationDate = captureDate
             request.location = saveLocation   // GPS 进相册资产（地图/地点可见）
             request.addResource(with: .photo, data: stillData,
                                 options: options(filename: "\(base).\(still.fileExtension)"))
@@ -546,7 +841,7 @@ enum PhotoSaver {
             // 第二张：原始 RAW 原片，独立资产，不套任何效果
             if let rawData {
                 let rawRequest = PHAssetCreationRequest.forAsset()
-                rawRequest.creationDate = Date()
+                rawRequest.creationDate = captureDate
                 rawRequest.location = saveLocation
                 rawRequest.addResource(with: .photo, data: rawData,
                                        options: options(filename: "\(base).DNG"))
@@ -557,11 +852,15 @@ enum PhotoSaver {
     /// 保存原始视频（视频模式录制，不套胶片），原生文件名 IMG_XXXX.MOV
     static func saveVideo(url: URL, location: CLLocation? = nil) async throws {
         let base = nextBaseFilename()
+        // 录制时写进文件的创建时间/位置优先：资产时刻=
+        // 按下录制时刻，不是保存完成时刻
         let saveLocation = effectiveLocation(location)
+            ?? await AppAlbumCore.movieLocation(url: url)
+        let captureDate = await creationDate(fromMovie: url) ?? Date()
         defer { try? FileManager.default.removeItem(at: url) }
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
-            request.creationDate = Date()
+            request.creationDate = captureDate
             request.location = saveLocation
             let opts = options(filename: "\(base).MOV")
             opts.shouldMoveFile = false
@@ -574,13 +873,16 @@ enum PhotoSaver {
         let base = nextBaseFilename()
         let still = normalizedStill(jpeg)
         let saveLocation = effectiveLocation(location)
-        let stillData = embeddingMetadata(location: saveLocation,
-                                          userComment: nil,
-                                          captureMetadata: metadata,
-                                          into: still.data)
+        let stillData = await Task.detached(priority: .userInitiated) {
+            embeddingMetadata(location: saveLocation,
+                              userComment: nil,
+                              captureMetadata: metadata,
+                              into: still.data)
+        }.value
+        let captureDate = creationDate(fromMetadata: metadata) ?? Date()
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
-            request.creationDate = Date()
+            request.creationDate = captureDate
             request.location = saveLocation
             request.addResource(with: .photo, data: stillData,
                                 options: options(filename: "\(base).\(still.fileExtension)"))
@@ -605,7 +907,8 @@ enum PhotoSaver {
 
     /// 用 AVVideoComposition + CoreImage 对 Live 视频逐帧套胶片管线并导出
     static func processMovie(url: URL, stock: FilmStock,
-                             adj: FilmAdjustments, cubeLUT: CubeLUT?) async throws -> URL {
+                             adj: FilmAdjustments, cubeLUT: CubeLUT?,
+                             location: CLLocation? = nil) async throws -> URL {
         let asset = AVURLAsset(url: url)
         let composition = AVMutableComposition()
         guard let track = try await asset.loadTracks(withMediaType: .video).first,
@@ -648,14 +951,20 @@ enum PhotoSaver {
         exporter.videoComposition = videoComposition
         exporter.outputURL = outURL
         exporter.outputFileType = .mov
-        // Live 配对视频也带位置 metadata（资产 location 在 save() 里另设）
-        if let loc = LocationTracker.shared.latestLocation {
+        // 保留原片段全部 metadata（创建时间/机型/软件/Live
+        // 标识），位置以拍摄定格优先、最新定位兜底覆盖写入；
+        // 旧版只写位置一项，创建时间/机型全丢
+        var overrides: [AVMetadataItem] = []
+        if let loc = location ?? LocationTracker.shared.latestLocation {
             let item = AVMutableMetadataItem()
             item.identifier = .commonIdentifierLocation
             item.keySpace = .common
             item.value = loc.iso6709String as NSString
-            exporter.metadata = [item]
+            overrides.append(item)
         }
+        let existing = (try? await asset.load(.metadata)) ?? []
+        exporter.metadata = mergedMovieMetadata(
+            existing: existing, overrides: overrides)
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             exporter.exportAsynchronously { cont.resume() }
         }
@@ -694,7 +1003,8 @@ private enum AppAlbumCore {
     static func save(jpeg: Data, rawData: Data?, liveMovieURL: URL?,
                      location: CLLocation? = nil,
                      filterName: String? = nil,
-                     metadata: [String: Any]? = nil) throws -> URL {
+                     metadata: [String: Any]? = nil,
+                     liveContentIdentifier: String? = nil) throws -> URL {
         lock.lock(); defer { lock.unlock() }
         let dir = directory
         // 系统命名 IMG_XXXX：序号与系统导出共用计数器递增不重名；
@@ -709,12 +1019,28 @@ private enum AppAlbumCore {
         let stillURL = dir.appendingPathComponent(
             base + (PhotoSaver.isHEIF(jpeg) ? ".HEIC" : ".JPG"))
         var written: [URL] = []
+        // Live 配对标识定版：调用方传入（合成 Live 生成的
+        // UUID / 系统 Live 的 MakerApple 17）优先，其次从
+        // metadata/静图自身读回；都没有才新生成——新生成的
+        // 标识此刻只写进静图，配对视频在导出系统相册时
+        // 按静图标识重写对齐（exportToSystem 校验比对），
+        // APP 内相册靠同基名配对不依赖标识。静图已带同一
+        // 标识时不传，避免为写标识白重编码一代损 HDR。
+        let liveID: String? = liveMovieURL == nil ? nil
+            : (liveContentIdentifier
+               ?? PhotoSaver.liveIdentifier(fromMetadata: metadata)
+               ?? PhotoSaver.liveIdentifier(from: jpeg)
+               ?? UUID().uuidString)
+        let embedLiveID = liveID.flatMap {
+            $0 == PhotoSaver.liveIdentifier(from: jpeg) ? nil : $0
+        }
         do {
-            // 地点+滤镜名随文件走：嵌入主图 EXIF（都无时原样写）
-            try PhotoSaver.embeddingMetadata(location: location,
-                                             userComment: filterName,
-                                             captureMetadata: metadata,
-                                             into: jpeg)
+            // 地点+滤镜名+Live 标识随文件走：同一次重编码
+            // 嵌入主图 EXIF（都无时原样写）
+            try PhotoSaver.embeddingMetadata(
+                    location: location, userComment: filterName,
+                    captureMetadata: metadata,
+                    liveIdentifier: embedLiveID, into: jpeg)
                 .write(to: stillURL, options: .atomic)
             written.append(stillURL)
             if let rawData {
@@ -741,18 +1067,21 @@ private enum AppAlbumCore {
         let dir = directory
         let items = (try? FileManager.default.contentsOfDirectory(
             at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-        return items
+        // 修改时间每文件只读一次预计算：旧版排序比较器里
+        // 反复 resourceValues，照片多时 O(n log n) 次文件
+        // 系统查询卡相册打开
+        let dated = items
             .filter { ["JPG", "JPEG", "HEIC", "PNG"].contains($0.pathExtension.uppercased()) }
-            .sorted {
-                let l = (try? $0.resourceValues(
+            .map { url in
+                (url: url,
+                 date: (try? url.resourceValues(
                     forKeys: [.contentModificationDateKey]))?
-                    .contentModificationDate ?? .distantPast
-                let r = (try? $1.resourceValues(
-                    forKeys: [.contentModificationDateKey]))?
-                    .contentModificationDate ?? .distantPast
-                return l != r ? l > r
-                    : $0.lastPathComponent > $1.lastPathComponent
+                    .contentModificationDate ?? .distantPast)
             }
+        return dated.sorted {
+            $0.date != $1.date ? $0.date > $1.date
+                : $0.url.lastPathComponent > $1.url.lastPathComponent
+        }.map(\.url)
     }
 
     /// 删除主图及同名 Live(.MOV)/RAW(.DNG) 配对，不留孤儿。
@@ -805,9 +1134,11 @@ private enum AppAlbumCore {
         let ext = url.pathExtension.uppercased()
         if ext == "MOV" || ext == "MP4" {
             let movieLocation = await Self.movieLocation(url: url)
+            let movieDate = await PhotoSaver.creationDate(fromMovie: url)
+                ?? fileModificationDate(url)
             try await PHPhotoLibrary.shared().performChanges {
                 let request = PHAssetCreationRequest.forAsset()
-                request.creationDate = Date()
+                request.creationDate = movieDate
                 request.location = movieLocation
                 let opts = PhotoSaver.options(filename: url.lastPathComponent)
                 opts.shouldMoveFile = false
@@ -818,9 +1149,11 @@ private enum AppAlbumCore {
         if ext == "DNG" {
             let data = try Data(contentsOf: url)
             let rawLocation = PhotoSaver.gpsLocation(from: data)
+            let rawDate = PhotoSaver.shootingInfo(from: data)
+                .dateTimeOriginal ?? fileModificationDate(url)
             try await PHPhotoLibrary.shared().performChanges {
                 let request = PHAssetCreationRequest.forAsset()
-                request.creationDate = Date()
+                request.creationDate = rawDate
                 request.location = rawLocation
                 request.addResource(with: .photo, data: data,
                                     options: PhotoSaver.options(filename: url.lastPathComponent))
@@ -840,16 +1173,38 @@ private enum AppAlbumCore {
             ?? rawData.flatMap { PhotoSaver.gpsLocation(from: $0) }
         // 归一化重编码会剥 EXIF，把 GPS 重新嵌入导出文件本身；
         // 有配对视频时再写同一 Live content identifier，系统才认 Live
-        // 原文件自带 Live 标识时复用：静态图不重编码、视频
-        // 不转码，配对关系原样进系统相册
-        let existingLiveID = hasMovie
+        // Live 配对校验：静图 MakerApple 17 与视频
+        // content.identifier 必须一致系统才认 Live。旧版
+        // 静图有标识就默认视频也对（合成 Live 的视频标识
+        // 是合成时另生成的 UUID，与静图从未对齐过），
+        // 导出后系统相册只认静态图。现在逐项比对：
+        // 一致才零转码复用；不一致/缺失按静图标识（无则
+        // 新生成）透传重写视频 metadata（画面不重编码、
+        // 原 metadata 保留）；重写失败则降级为静图 +
+        // 独立视频两个资产，绝不拿不一致的标识硬凑配对。
+        let stillLiveID = hasMovie
             ? PhotoSaver.liveIdentifier(from: originalData) : nil
-        let liveID = existingLiveID ?? UUID().uuidString
-        let pairedMovieURL = hasMovie
-            ? (existingLiveID != nil
-               ? movieURL
-               : await PhotoSaver.movieWithLiveIdentifier(movieURL, id: liveID))
+        let movieLiveID = hasMovie
+            ? await PhotoSaver.liveIdentifier(fromMovie: movieURL)
             : nil
+        let liveID = stillLiveID ?? movieLiveID ?? UUID().uuidString
+        var pairedMovieURL: URL? = nil
+        var pairingFailed = false
+        if hasMovie {
+            if movieLiveID == liveID {
+                pairedMovieURL = movieURL
+            } else {
+                let rewritten = await PhotoSaver
+                    .movieWithLiveIdentifier(movieURL, id: liveID)
+                if rewritten != movieURL {
+                    pairedMovieURL = rewritten
+                } else {
+                    pairingFailed = true
+                    BootLog.write("export live pairing rewrite failed base=\(base), exporting still + separate video")
+                }
+            }
+        }
+        let movieIDVerified = pairedMovieURL != nil
         defer {
             if let pairedMovieURL, pairedMovieURL != movieURL {
                 try? FileManager.default.removeItem(at: pairedMovieURL)
@@ -874,18 +1229,24 @@ private enum AppAlbumCore {
             && !((exportMetadata?[exifKey] as? [String: Any])?.isEmpty ?? true)
             && (exportLocation == nil
                 || PhotoSaver.gpsLocation(from: originalData) != nil)
-            && (pairedMovieURL == nil || existingLiveID != nil)
+            && (!hasMovie || (movieIDVerified && stillLiveID == liveID))
         let exportData = passthroughComplete ? still.data
             : PhotoSaver.embeddingMetadata(
                 location: exportLocation,
                 userComment: PhotoSaver.userComment(from: originalData),
                 captureMetadata: exportMetadata,
-                liveIdentifier: pairedMovieURL == nil
-                    || existingLiveID != nil ? nil : liveID,
+                liveIdentifier: movieIDVerified && stillLiveID != liveID
+                    ? liveID : nil,
                 into: still.data)
+        // 资产时刻 = 拍摄时刻（EXIF），不用导出时刻
+        let captureDate = PhotoSaver.creationDate(
+                fromMetadata: exportMetadata)
+            ?? PhotoSaver.shootingInfo(from: originalData)
+                .dateTimeOriginal
+            ?? fileModificationDate(url)
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
-            request.creationDate = Date()
+            request.creationDate = captureDate
             request.location = exportLocation
             request.addResource(with: .photo, data: exportData,
                                 options: PhotoSaver.options(
@@ -894,10 +1255,20 @@ private enum AppAlbumCore {
                 let opts = PhotoSaver.options(filename: "\(base).MOV")
                 opts.shouldMoveFile = false
                 request.addResource(with: .pairedVideo, fileURL: pairedMovieURL, options: opts)
+            } else if pairingFailed {
+                // 配对重写失败降级：片段作独立视频资产导出，
+                // 不丢动态部分，也不伪造 Live 配对
+                let videoRequest = PHAssetCreationRequest.forAsset()
+                videoRequest.creationDate = captureDate
+                videoRequest.location = exportLocation
+                let opts = PhotoSaver.options(filename: "\(base).MOV")
+                opts.shouldMoveFile = false
+                videoRequest.addResource(with: .video, fileURL: movieURL,
+                                         options: opts)
             }
             if let rawData {
                 let rawRequest = PHAssetCreationRequest.forAsset()
-                rawRequest.creationDate = Date()
+                rawRequest.creationDate = captureDate
                 rawRequest.location = exportLocation
                 rawRequest.addResource(with: .photo, data: rawData,
                                        options: PhotoSaver.options(filename: "\(base).DNG"))
@@ -905,9 +1276,17 @@ private enum AppAlbumCore {
         }
     }
 
+    /// 文件修改时间（资产 creationDate 的最后回退，
+    /// 优于导出时刻：APP 内相册文件 mtime≈保存时刻）
+    static func fileModificationDate(_ url: URL) -> Date {
+        (try? url.resourceValues(
+            forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate ?? Date()
+    }
+
     /// 读视频 location metadata（ISO 6709，如 +31.2304+121.4737/，
     /// 录制时由 CLLocation.iso6709String 写入）；无/解析失败返回 nil。
-    private static func movieLocation(url: URL) async -> CLLocation? {
+    static func movieLocation(url: URL) async -> CLLocation? {
         let asset = AVURLAsset(url: url)
         guard let items = try? await asset.load(.metadata) else { return nil }
         for item in items where item.identifier == .commonIdentifierLocation {
@@ -943,10 +1322,30 @@ enum AppAlbum {
     static func save(jpeg: Data, rawData: Data?, liveMovieURL: URL?,
                      location: CLLocation? = nil,
                      filterName: String? = nil,
-                     metadata: [String: Any]? = nil) throws -> URL {
+                     metadata: [String: Any]? = nil,
+                     liveContentIdentifier: String? = nil) throws -> URL {
         try AppAlbumCore.save(jpeg: jpeg, rawData: rawData,
                               liveMovieURL: liveMovieURL, location: location,
-                              filterName: filterName, metadata: metadata)
+                              filterName: filterName, metadata: metadata,
+                              liveContentIdentifier: liveContentIdentifier)
+    }
+    /// 异步保存：元数据嵌入/写盘在后台队列，调用方 await
+    /// 期间 UI/预览不卡；参数在调用瞬间定格传入，保存
+    /// 内容恒为调用时参数，不读事后变化的全局状态。
+    static func saveAsync(jpeg: Data, rawData: Data?,
+                          liveMovieURL: URL?,
+                          location: CLLocation? = nil,
+                          filterName: String? = nil,
+                          metadata: [String: Any]? = nil,
+                          liveContentIdentifier: String? = nil)
+        async throws -> URL {
+        try await Task.detached(priority: .userInitiated) {
+            try AppAlbumCore.save(
+                jpeg: jpeg, rawData: rawData,
+                liveMovieURL: liveMovieURL, location: location,
+                filterName: filterName, metadata: metadata,
+                liveContentIdentifier: liveContentIdentifier)
+        }.value
     }
     static func listItems() -> [URL] { AppAlbumCore.listItems() }
     @discardableResult
@@ -966,10 +1365,29 @@ extension PhotoSaver {
         static func save(jpeg: Data, rawData: Data?, liveMovieURL: URL?,
                          location: CLLocation? = nil,
                          filterName: String? = nil,
-                         metadata: [String: Any]? = nil) throws -> URL {
+                         metadata: [String: Any]? = nil,
+                         liveContentIdentifier: String? = nil) throws -> URL {
             try AppAlbumCore.save(jpeg: jpeg, rawData: rawData,
                                   liveMovieURL: liveMovieURL, location: location,
-                                  filterName: filterName, metadata: metadata)
+                                  filterName: filterName, metadata: metadata,
+                                  liveContentIdentifier: liveContentIdentifier)
+        }
+        static func saveAsync(jpeg: Data, rawData: Data?,
+                              liveMovieURL: URL?,
+                              location: CLLocation? = nil,
+                              filterName: String? = nil,
+                              metadata: [String: Any]? = nil,
+                              liveContentIdentifier: String? = nil)
+            async throws -> URL {
+            // 直调 AppAlbumCore：此处 AppAlbum 指嵌套枚举
+            // 自身，写 AppAlbum.saveAsync 会无限递归
+            try await Task.detached(priority: .userInitiated) {
+                try AppAlbumCore.save(
+                    jpeg: jpeg, rawData: rawData,
+                    liveMovieURL: liveMovieURL, location: location,
+                    filterName: filterName, metadata: metadata,
+                    liveContentIdentifier: liveContentIdentifier)
+            }.value
         }
         static func listItems() -> [URL] { AppAlbumCore.listItems() }
         @discardableResult

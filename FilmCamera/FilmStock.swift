@@ -300,7 +300,7 @@ struct FilmAdjustments: Equatable {
     var originalMode: Bool = false         // 原片：关模拟/质感/颗粒直拍（六点菜单单独开关）
     var sharpeningEnabled: Bool = false    // 锐化开关（默认关=无锐化，原片页可开）
     var clarity: Double = 0                // 清晰度 -1 柔和 ... 0 原生 ... 1 清晰（三级菜单）
-    var aperture: Double = 8.0             // 模拟光圈 f 值 1.4...16（ƒ 按钮调，8=全清晰，越小边缘虚化越强）
+    var aperture: Double = 16.0            // 光圈 UI 已砍：恒 16 = 全清晰 no-op（字段保留兼容）
     // 「自定义」二维调色板（原生摄影风格）：方形点阵板拖动圆点
     var paletteTone: Double = 0            // 色调 -100...100（纵轴：冷暖/曲线偏移）
     var paletteColor: Double = 0           // 颜色 -100...100（横轴：饱和/色偏）
