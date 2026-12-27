@@ -464,23 +464,23 @@ enum PhotoSaver {
         // 现有值一致、EXIF 已有相机/镜头/ISO 时，整段跳过
         // 返回原数据——省 CPU 且零代际损耗。任一项不同
         // 立即按新值写入，不存在缓存旧元数据问题。
-        var location = location
-        if let location, let existing = gpsLocation(from: data),
+        var locationToWrite = location
+        if let loc = location, let existing = gpsLocation(from: data),
            abs(existing.coordinate.latitude
-               - location.coordinate.latitude) < 1e-5,
+               - loc.coordinate.latitude) < 1e-5,
            abs(existing.coordinate.longitude
-               - location.coordinate.longitude) < 1e-5 {
-            location = nil
+               - loc.coordinate.longitude) < 1e-5 {
+            locationToWrite = nil
         }
-        var userComment = userComment
-        if let userComment,
-           Self.userComment(from: data) == userComment {
-            userComment = nil
+        var userCommentToWrite = userComment
+        if let comment = userComment,
+           Self.userComment(from: data) == comment {
+            userCommentToWrite = nil
         }
-        var liveIdentifier = liveIdentifier
-        if let liveIdentifier,
-           Self.liveIdentifier(from: data) == liveIdentifier {
-            liveIdentifier = nil
+        var liveIdentifierToWrite = liveIdentifier
+        if let ident = liveIdentifier,
+           Self.liveIdentifier(from: data) == ident {
+            liveIdentifierToWrite = nil
         }
         var captureMetadata = captureMetadata
         if captureMetadata != nil {
@@ -490,15 +490,15 @@ enum PhotoSaver {
                 captureMetadata = nil
             }
         }
-        let validLocation = location.flatMap {
+        let validLocation = locationToWrite.flatMap {
             CLLocationCoordinate2DIsValid($0.coordinate)
                 && $0.horizontalAccuracy >= 0 ? $0 : nil
         }
-        let comment = userComment?.trimmingCharacters(
+        let comment = userCommentToWrite?.trimmingCharacters(
             in: .whitespacesAndNewlines)
         guard validLocation != nil || !(comment?.isEmpty ?? true)
                 || !(captureMetadata?.isEmpty ?? true)
-                || liveIdentifier != nil,
+                || liveIdentifierToWrite != nil,
               let source = CGImageSourceCreateWithData(data as CFData, nil),
               let type = CGImageSourceGetType(source) else { return data }
         let count = CGImageSourceGetCount(source)
@@ -625,7 +625,7 @@ enum PhotoSaver {
             if let gps {
                 props[kCGImagePropertyGPSDictionary] = gps
             }
-            if let liveIdentifier {
+            if let liveIdentifier = liveIdentifierToWrite {
                 var maker = (props[kCGImagePropertyMakerAppleDictionary]
                                 as? [String: Any]) ?? [:]
                 maker["17"] = liveIdentifier
@@ -854,8 +854,10 @@ enum PhotoSaver {
         let base = nextBaseFilename()
         // 录制时写进文件的创建时间/位置优先：资产时刻=
         // 按下录制时刻，不是保存完成时刻
-        let saveLocation = effectiveLocation(location)
-            ?? await AppAlbumCore.movieLocation(url: url)
+        var saveLocation = effectiveLocation(location)
+        if saveLocation == nil {
+            saveLocation = await AppAlbumCore.movieLocation(url: url)
+        }
         let captureDate = await creationDate(fromMovie: url) ?? Date()
         defer { try? FileManager.default.removeItem(at: url) }
         try await PHPhotoLibrary.shared().performChanges {
