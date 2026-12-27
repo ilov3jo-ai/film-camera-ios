@@ -409,6 +409,8 @@ final class CameraManager: NSObject, ObservableObject {
     /// queueResolution）
     private var actualPhotoTier: PhotoResolution = .mp24
     private var isReconciling = false
+    private static let hlgColorSpace = CGColorSpace(
+        name: CGColorSpace.itur_2100_HLG) ?? FilmProcessor.sRGBSpace
     private var queueVideoMode = false
     /// Live 模式是视频管线的子集：queueVideoMode=true 且本标记 true
     private var queueLiveMode = false
@@ -889,8 +891,14 @@ final class CameraManager: NSObject, ObservableObject {
         // 防抖：照片模式只上 photoLive 连接、预览关（视频模式
         // 预览/movie 上减弱映射，4K60 封顶二级）；最终档位由
         // 随后 reconcile 在开 Live 前定版并验证 active
+        if queueVideoMode {
+            photoOutput.connection(with: .video)?.isEnabled = false
+        }
         applyStabilization(effectiveStabilization, notify: false)
         session.commitConfiguration()
+        if queueVideoMode, !queueLiveMode {
+            _ = applyMovieOutputSettings(hdr: queueVideoHDRActive)
+        }
         // 最终配置（format/maxPhotoDimensions/防抖/质量优先/输出集合
         // 全部定版）下探针 Live，不支持则自动降档搜索真支持配置；
         // 视频模式下 movie 输出在会话内，Live 本就 false（Apple 文档），
@@ -2350,6 +2358,16 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
             liveRingAudio.removeAll { t - $0.time > 3.5 }
             return
         }
+        // 视频模式预览回调封顶 30fps：4K120 源帧逐帧建
+        // CIImage+预览处理是发热/闪退来源，录制走 movie
+        // 输出不受影响；参数变化下一接受帧（<=33ms）生效。
+        let frameTimeEarly = CMSampleBufferGetPresentationTimeStamp(
+            sampleBuffer).seconds
+        if queueVideoMode, !queueLiveMode,
+           frameTimeEarly - lastPreviewCallbackTime < 0.032,
+           frameTimeEarly >= lastPreviewCallbackTime {
+            return
+        }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         // 输入色彩空间按管线状态判定，不逐帧拷贝附件字典
         // （120fps 下 CVBufferCopyAttachments 是纯浪费）：
@@ -2358,9 +2376,7 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
         // 首帧仍读一次附件记日志核对状态与帧一致。
         let isHLG = queueVideoHDRActive
         let frameColorSpace = isHLG
-            ? (CGColorSpace(name: CGColorSpace.itur_2100_HLG)
-               ?? FilmProcessor.sRGBSpace)
-            : FilmProcessor.sRGBSpace
+            ? Self.hlgColorSpace : FilmProcessor.sRGBSpace
         var image = CIImage(cvPixelBuffer: pixelBuffer, options: [
             .colorSpace: frameColorSpace])
         if !loggedFirstFrameAttachments {
@@ -2637,9 +2653,18 @@ extension CameraManager {
                 self.applyConnectionSettings()
             }
             self.photoOutput.isLivePhotoCaptureEnabled = false
+            // 视频管线停用拍照连接释放管线带宽（4K120 时
+            // photo+videoData+movie 三输出同抢是闪退/掉帧
+            // 来源之一）；回照片档恢复。
+            self.photoOutput.connection(with: .video)?.isEnabled = !video
             self.applyStabilization(self.effectiveStabilization,
                                     notify: video)
             self.session.commitConfiguration()
+            if video, !live {
+                // commit 后下发编码并读回校验（事务内会被冲掉）
+                _ = self.applyMovieOutputSettings(
+                    hdr: self.queueVideoHDRActive)
+            }
             if video {
                 self.publishPhotoFeatureState()
             } else if wasVideoPipeline {
@@ -2685,6 +2710,10 @@ extension CameraManager {
             // 切 4K60 封顶/不支持时 toast 实际档位
             self.applyStabilization(self.effectiveStabilization, notify: true)
             self.session.commitConfiguration()
+            if !self.queueLiveMode {
+                _ = self.applyMovieOutputSettings(
+                    hdr: self.queueVideoHDRActive)
+            }
             DispatchQueue.main.async {
                 let hdrText = self.queueLiveMode ? " · 滤镜烘入" : result.hdr ? " · HDR" : " · SDR（当前镜头不支持 HDR）"
                 self.onVideoMessage?(!result.supported
@@ -2908,7 +2937,10 @@ extension CameraManager {
         }
         queueVideoHDRActive = chosen.hdr
         DispatchQueue.main.async { self.videoHDRActive = chosen.hdr }
-        let codecReady = applyMovieOutputSettings(hdr: chosen.hdr)
+        // 编码设置不在此处下发：applyVideoFormat 恒在
+        // begin/commit 事务内调用，事务内 setOutputSettings
+        // 会被 commit 的连接重建冲掉（真机仍 ProRes 根源）。
+        // 调用方 commit 后调 applyMovieOutputSettings 并读回校验。
         applyExposureBiasToDevice()
         applyManualExposure()
         let dims = CMVideoFormatDescriptionGetDimensions(
@@ -2917,46 +2949,52 @@ extension CameraManager {
             && dims.height == option.height
             && Self.frameRateRange(of: chosen.format,
                                    fps: option.fps) != nil
-        BootLog.write("videoFormat \(option.label) actual \(dims.width)x\(dims.height) fps=\(option.fps) exact=\(exact) hdr=\(chosen.hdr) codecReady=\(codecReady) colorSpace=\(device.activeColorSpace.rawValue) subtype=\(CMFormatDescriptionGetMediaSubType(chosen.format.formatDescription))")
-        return VideoFormatResult(supported: codecReady, exact: exact,
+        BootLog.write("videoFormat \(option.label) actual \(dims.width)x\(dims.height) fps=\(option.fps) exact=\(exact) hdr=\(chosen.hdr) colorSpace=\(device.activeColorSpace.rawValue) subtype=\(CMFormatDescriptionGetMediaSubType(chosen.format.formatDescription))")
+        return VideoFormatResult(supported: true, exact: exact,
                                  hdr: chosen.hdr)
     }
 
-    /// movie 输出编码设置（会话队列调用）：恒 HEVC，HDR 时
-    /// Main10 profile（Dolby Vision 兼容，HLG 色彩空间下
-    /// 系统自动写 DV 元数据），任何档位不用 ProRes。
-    /// HEVC 不可用时返回 false 且不清设置——清设置走系统
-    /// 默认正是旧版可能落到 ProRes 的路径；调用方据此
-    /// toast 取消录制，不硬录不闪退。无连接（Live 模式
-    /// movie 输出不在会话）返回 true 不阻塞。
+    /// movie 输出编码设置（会话队列、commit 后调用）：
+    /// 恒 HEVC（HLG 下系统自选 Main10 写 DV 元数据），
+    /// 任何档位不用 ProRes。下发后读回校验，读回不是
+    /// 目标 codec 返回 false，调用方降档重配/toast，
+    /// 不硬录不闪退。Live 模式无 movie 连接返回 true。
     @discardableResult
     private func applyMovieOutputSettings(hdr: Bool) -> Bool {
-        guard let conn = movieOutput.connection(with: .video) else {
-            return true
+        // 必须在 commitConfiguration 之后调用：事务内下发
+        // 会被连接重建冲掉，系统回落默认编码（ProRes）。
+        guard session.outputs.contains(movieOutput),
+              let conn = movieOutput.connection(with: .video),
+              conn.isActive else {
+            BootLog.write("movie settings skipped: no active connection inSession=\(session.outputs.contains(movieOutput))")
+            return !queueVideoMode || queueLiveMode
         }
         let codecs = movieOutput.availableVideoCodecTypes
-        // HEVC 优先（HDR 杜比视界）；不可用退 H.264；
-        // 列表为空（连接未定版）不清设置走系统默认——
-        // format 已排除 ProRes，默认不会落到 ProRes。
-        // 绝不因编码列表整档拒绝录制（无法录制根源之一）。
-        if codecs.contains(.hevc) {
-            var settings: [String: Any] = [
-                AVVideoCodecKey: AVVideoCodecType.hevc]
-            if hdr {
-                settings[AVVideoCompressionPropertiesKey] = [
-                    AVVideoProfileLevelKey:
-                        kVTProfileLevel_HEVC_Main10_AutoLevel]
-            }
-            movieOutput.setOutputSettings(settings, for: conn)
-            BootLog.write("movie output HEVC hdr=\(hdr)")
-        } else if codecs.contains(.h264), !hdr {
-            movieOutput.setOutputSettings(
-                [AVVideoCodecKey: AVVideoCodecType.h264], for: conn)
-            BootLog.write("movie output H264 fallback codecs=\(codecs.map(\.rawValue))")
-        } else {
-            BootLog.write("movie output default codec codecs=\(codecs.map(\.rawValue)) hdr=\(hdr)")
+        // 只下发 codec 本身，不手动指定 Main10 profile：
+        // HLG 色彩空间下系统自选 HEVC Main10/DV profile，
+        // 手动 profile 与 4K120 等组合不匹配时
+        // setOutputSettings/startRecording 抛 ObjC 异常闪退。
+        let target: AVVideoCodecType? = codecs.contains(.hevc)
+            ? .hevc
+            : (codecs.contains(.h264) && !hdr ? .h264 : nil)
+        guard let target else {
+            BootLog.write("movie settings rejected: no HEVC/H264 available=\(codecs.map(\.rawValue)) hdr=\(hdr)")
+            return false
         }
-        return true
+        movieOutput.setOutputSettings(
+            [AVVideoCodecKey: target], for: conn)
+        // 读回校验：设置被系统拒绝/冲掉时 readback 不是
+        // 目标 codec，返回 false 让调用方降档重配，
+        // 绝不拿 ProRes/默认编码硬录。
+        let readback = movieOutput.outputSettings(for: conn)[
+            AVVideoCodecKey] as? String
+        let ok = readback == target.rawValue
+        let subtype = device.map {
+            CMFormatDescriptionGetMediaSubType(
+                $0.activeFormat.formatDescription)
+        } ?? 0
+        BootLog.write("movie settings target=\(target.rawValue) readback=\(readback ?? "nil") ok=\(ok) available=\(codecs.map(\.rawValue)) hdr=\(hdr) subtype=\(subtype)")
+        return ok
     }
 
     /// 本机型号标识（如 iPhone17,1），视频/静图 metadata 用
@@ -3193,7 +3231,17 @@ extension CameraManager {
             BootLog.write("record validate failed running=\(session.isRunning) movieInSession=\(session.outputs.contains(movieOutput))")
             return false
         }
-        return true
+        // 读回编码必须是 HEVC/H264：读回 ProRes/空说明
+        // 设置被冲掉，硬录就是 ProRes 成片或异常闪退，
+        // 返回 false 走逐档降档重配（commit 后重下发）。
+        let readback = movieOutput.outputSettings(for: conn)[
+            AVVideoCodecKey] as? String
+        let codecOK = readback == AVVideoCodecType.hevc.rawValue
+            || readback == AVVideoCodecType.h264.rawValue
+        if !codecOK {
+            BootLog.write("record validate codec readback=\(readback ?? "nil") available=\(movieOutput.availableVideoCodecTypes.map(\.rawValue))")
+        }
+        return codecOK
     }
 
     private func startRecording(withAudio: Bool) {

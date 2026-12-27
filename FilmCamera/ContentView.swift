@@ -486,18 +486,39 @@ enum Haptics {
     static var enabled: Bool {
         UserDefaults.standard.object(forKey: "setHaptics") as? Bool ?? true
     }
+    // 常驻 generator：临时创建不 prepare 时 Taptic Engine
+    // 冷启动，轻震经常没感觉（Live 长按无震动根源）。
+    private static let lightGenerator =
+        UIImpactFeedbackGenerator(style: .light)
+    private static let mediumGenerator =
+        UIImpactFeedbackGenerator(style: .medium)
+    private static let heavyGenerator =
+        UIImpactFeedbackGenerator(style: .heavy)
+    /// 按下瞬间预热，触发时刻震感立即到位
+    static func prepareLight() {
+        guard enabled else { return }
+        lightGenerator.prepare()
+    }
     static func impact(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
         guard enabled else { return }
-        UIImpactFeedbackGenerator(style: style).impactOccurred()
+        let generator: UIImpactFeedbackGenerator
+        switch style {
+        case .light: generator = lightGenerator
+        case .medium: generator = mediumGenerator
+        case .heavy: generator = heavyGenerator
+        default: generator = lightGenerator
+        }
+        generator.prepare()
+        generator.impactOccurred(intensity: 1.0)
     }
     /// 系统级轻震双弹跳（Live 长按结束反馈）
     static func doubleLight() {
         guard enabled else { return }
-        let generator = UIImpactFeedbackGenerator(style: .light)
-        generator.prepare()
-        generator.impactOccurred()
+        lightGenerator.prepare()
+        lightGenerator.impactOccurred(intensity: 1.0)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-            generator.impactOccurred()
+            lightGenerator.prepare()
+            lightGenerator.impactOccurred(intensity: 1.0)
         }
     }
     static func success() {
@@ -2236,10 +2257,6 @@ struct ContentView: View {
             .onChange(of: camera.liveStabilization) { _, v in
                 preferLiveStab = v.rawValue
             }
-            .onChange(of: camera.isLiveSynthesizing) { _, synthesizing in
-                // Live 长按结束：系统轻震弹跳两下
-                if !synthesizing { Haptics.doubleLight() }
-            }
             .onChange(of: camera.hdrEnabled) { _, v in preferHDR = v }
             .onChange(of: camera.stabilization) { _, v in preferStab = v.rawValue }
             .onChange(of: camera.liveStabilizationUnavailable) { _, unavailable in
@@ -3754,7 +3771,9 @@ struct ContentView: View {
             }
             .padding(.vertical, 8).padding(.horizontal, 14)
             .liquidGlass(cornerRadius: 24, interactive: true)
-            .padding(.top, 10).padding(.bottom, 14)
+            // 整体上提避开底部倍数胶囊（胶囊高约44+底距14），
+            // 下横杆快门完整显示不被遮挡
+            .padding(.top, 10).padding(.bottom, 68)
         }
         .simultaneousGesture(
             TapGesture(count: 2).onEnded { resetExposureBias() })
@@ -3924,16 +3943,23 @@ struct ContentView: View {
                         guard captureMode == .live,
                               livePressTask == nil,
                               !camera.isCapturing else { return }
+                        Haptics.prepareLight()
                         livePressTriggered = false
                         livePressTask = Task {
                             try? await Task.sleep(nanoseconds: 400_000_000)
                             guard !Task.isCancelled else { return }
                             await MainActor.run {
                                 livePressTriggered = true
-                                // 开始系统轻震一下，结束双弹跳
-                                // （isLiveSynthesizing 变 false 时）
+                                // 开始系统轻震一下；结束双弹跳
+                                // 按 Live 时长定时（合成中快门
+                                // disabled，松手手势可能被取消，
+                                // 不依赖合成成功与否都震）
                                 Haptics.impact(.light)
                                 camera.captureLivePhoto()
+                                DispatchQueue.main.asyncAfter(
+                                    deadline: .now() + 1.6) {
+                                    Haptics.doubleLight()
+                                }
                             }
                         }
                     }
@@ -5631,6 +5657,12 @@ struct VersionNotesView: View {
 
     /// 1.0.1：本批 18 项（+ 光圈按钮图标居中）
     private let sections101: [(String, [String])] = [
+        ("续批七", [
+            "视频编码真生效：HEVC 设置改到会话提交后下发并读回校验，不再落 ProRes，4K 30/60/120 不闪退，达不到档位降档明示",
+            "曝光面板整体上提，快门横杆不再与倍数胶囊重叠",
+            "Live 长按震动修复：开始轻震一下、松手弹跳两下，合成成功与否都有反馈",
+            "流畅度继续优化：视频预览帧封顶 30fps 处理、视频管线释放拍照连接，参数立即生效",
+        ]),
         ("续批六", [
             "视频无法录制与切视频闪退修复：格式逐档降档兜底，4K 120 恒 HEVC 杜比视界",
             "照片档去掉 Live 图标，闪光灯移到原 Live 位置；Live 只在 Live 档拍",
