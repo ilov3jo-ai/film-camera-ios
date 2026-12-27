@@ -3774,21 +3774,38 @@ extension CameraManager {
         if let audioInput {
             var lastAudioPTS = -1.0
             for item in audio {
-                // timing 条目数按源样本实际值（写死 1 条与
-                // 多条目样本不匹配时 CreateCopy 失败/异常）；
+                // timing 条目数只能是 0/1/numSamples（官方
+                // CMSampleBuffer.h），没有按条目数查询的 API：
+                // 先 entryCount=0/arrayToFill=nil 查询实际条目数
+                // （头文件只保证这种问法回填 entriesNeededOut，
+                // 数组够大成功时不保证），再按实际值分配填充，
+                // CreateCopy 也只传实际值（传 numSamples 会把
+                // 未填充的空条目一起传进去被判 InvalidEntryCount）；
                 // pts 严格递增；等 writer 就绪再 append，
                 // 不就绪硬 append 会抛 ObjC 异常闪退
-                let entryCount = CMSampleBufferGetNumSampleTimingInfoEntries(
+                let numSamples = CMSampleBufferGetNumSamples(
                     item.buffer)
-                guard entryCount > 0 else { continue }
-                var timings = [CMSampleTimingInfo](
-                    repeating: CMSampleTimingInfo(), count: entryCount)
-                let timingStatus = timings.withUnsafeMutableBufferPointer {
+                guard numSamples > 0 else { continue }
+                var entriesNeeded: CMItemCount = 0
+                let queryStatus =
                     CMSampleBufferGetSampleTimingInfoArray(
-                        item.buffer, entryCount: entryCount,
-                        timingArrayOut: $0.baseAddress,
-                        entriesNeededOut: nil)
+                        item.buffer, entryCount: 0,
+                        arrayToFill: nil,
+                        entriesNeededOut: &entriesNeeded)
+                guard queryStatus == noErr,
+                      entriesNeeded == 1 ||
+                        entriesNeeded == numSamples else {
+                    BootLog.write("live audio timing query failed status=\(queryStatus) entries=\(entriesNeeded) samples=\(numSamples)")
+                    continue
                 }
+                var timings = [CMSampleTimingInfo](
+                    repeating: CMSampleTimingInfo(),
+                    count: entriesNeeded)
+                let timingStatus =
+                    CMSampleBufferGetSampleTimingInfoArray(
+                        item.buffer, entryCount: entriesNeeded,
+                        arrayToFill: &timings,
+                        entriesNeededOut: nil)
                 guard timingStatus == noErr else {
                     BootLog.write("live audio timing failed status=\(timingStatus)")
                     continue
@@ -3806,7 +3823,7 @@ extension CameraManager {
                 var copy: CMSampleBuffer?
                 let copyStatus = CMSampleBufferCreateCopyWithNewTiming(
                     allocator: nil, sampleBuffer: item.buffer,
-                    sampleTimingEntryCount: entryCount,
+                    sampleTimingEntryCount: entriesNeeded,
                     sampleTimingArray: timings,
                     sampleBufferOut: &copy)
                 guard copyStatus == noErr, let copy else {
