@@ -1,6 +1,6 @@
 # Lumen Film 版本介绍
 
-## 1.0.2（2026-12-28，续批十一至二十合并，本批 36 项）
+## 1.0.2（2026-12-28，续批十一至二十四合并，本批 43 项）
 
 续批十一（GPT 源码审查 P0/P1，待冒烟+真机）：
 1. Live 后 1.5 秒帧不再被阻断：按下时不关环形门控，+1.55 秒冻结快照后才关门控合成；静图按下瞬间物化拷贝；环形间隔 0.04→1/30 真 30fps；writer/pool/timing/copy 错误全记 BootLog。
@@ -57,6 +57,20 @@
 34. 相册信息卡按需读元数据：PhotoInfo 改 CGImageSourceCreateWithURL 只读 EXIF/gain map 存在性，不再 Data(contentsOf:) 整张 24/48MP 原图进内存，左右滑内存不抖；参数/设备/时间/位置/滤镜统一走 PhotoSaver.ShootingInfo 解析（新增 URL/source 两入口），与编辑/水印/导出同一口径。批量导出 exportSelectedToSystem 标 @MainActor，toast/进度/选中集全主线程更新，await 挂起不阻塞 UI。
 35. 死代码清理+直通放宽：照片档 Live 探针整删（最高 54 次 format 搜索、probeFinalConfiguration、麦克风挂载/权限请求、防抖重申、applyFormat 逐候选试 Live），reconcile 只做仍需要的定版（像素档 format 应用/回退、ProRAW 同步、质量优先、Live 恒关、连接方向）；深度/抠图交付配置从旧探针抽出 configureDepthDelivery 保留，拍照前每次 reconcile 按当前光圈刷新，光圈景深不受清理影响。编辑原片直通不再要求 sharpeningEnabled，关过锐化切回原片不无谓重编码。
 36. 液态玻璃按钮组：新增 LiquidGlassContainer（iOS 26 GlassEffectContainer、旧系统透传），只包顶栏/底栏/变焦浮层/相册顶底栏/看图 chrome/编辑顶栏按钮组（spacing 小控融合距离），顶栏按钮补 interactive glassEffect；不包主界面/取景/快门（原生环不变形）/相册网格角标（性能红线），旧系统 ultraThinMaterial 兜底不变。
+续批二十一（滤镜管线加固+按 --check 数据调色，待冒烟+真机）：
+37. CubeLUT 滤镜缓存有界化：无界字典改容量 16 小 LRU（内置 13 款常驻），缓存键改解析时全数据 FNV-1a 稳定指纹（旧 head/tail hashValue 跨进程不稳定），同名 .cube 替换必换模板不串旧色彩，导入再多不无限占内存。
+38. HDR gain map 几何对齐+编码契约显式化：renderHEIFData 前 gain 宽高比与基底不一致时居中裁 gain 对齐（不非等比拉伸、保留原分辨率与 properties）；新增 renderEncodedData 明示 HEIF/JPEG 返回契约，MarkExportRenderer 改走它，尺寸归一化遇 HEIF 原样返回绝不转 JPEG 丢 gain map（落盘层 AppAlbum 按魔数 .HEIC 分流复核无误）。
+39. bake_luts.py 加固（不改色彩口径）：load_cube 严格校验尺寸/行数/DOMAIN/有限值抛带路径 ValueError（旧裸 assert）；DEFAULTS 与 FilmStock.defaultStrength 解析一致性校验防漂移；理光正片中性轴单调/中灰门禁；HSV 极端色块饱和钳制防色相跳变；--lut-dir/--out-dir/--check-only 参数化，不再写死输出路径。
+40. 按 lut-check 数据调色重烘 13 款 .cube：P9 鲜艳少死黑（曲线 k 0.38->0.30+黑位微抬、红/橙饱和提、明度回收，标准档不变）；富士 CN 绿偏移回收（增量 +26->+13°，实测绿 +32->+27°）；5s 古早蓝少青（蓝带 -10->-4°，实测蓝 -20/-14->-17/-10°）；808 自然暖绿、5s 清透冷蓝、哈苏 HNCS 亮净三者拉开（默认两两 ΔE 最接近对不再含此三者）。
+
+续批二十二（Fu 2026-12-28 Live 静图信息对比原生，待冒烟+真机）：
+41. Live 静图 EXIF/格式对齐原生：根源三处——等效焦距 Double 小数写进 SHORT 型 FocalLenIn35mmFilm 被 ImageIO 写成 65535 哨兵、物理焦距 FocalLength 误写等效值、镜头名用 localizedName 只剩 Back Camera；且静图来自视频帧无 gain map，renderHEIF 返回 nil 后回退 JPEG（原生 HEIF）。现等效焦距取整 Int（基础档主摄 24/超广 13/前置 23 按 FOV 推算吸附、乘变焦）、FocalLength 写物理焦距（主摄 6.765mm 等按镜头裁切比换算）、LensModel 按原生格式拼「iPhone 16 Pro back triple camera 6.765mm f/1.78」（前置 TrueDepth、非 Pro 双摄，缺值回退 localizedName 不拼假名），视频 lens_model/等效焦距同口径；embeddingMetadata 拍摄参数键以 captureMetadata 权威覆盖渲染文件自带错值，焦距哨兵/超界清洗删除、SHORT 键整数化，导出直通与短路均加焦距合理性检查（旧成片导出也清洗），相册信息卡超界焦距不显示。Live 相机静图（点按/长按）无 gain map 改 SDR HEIF 编码保存（CapturedPhoto.isLiveCameraCapture 标识、水印画进基底、失败回退 JPEG 不丢照片），落盘/导出按魔数 .HEIC；像素数仍为视频帧尺寸（4K 帧裁 3:4 约 6MP），不放大冒充原生 24MP 照片静图。
+
+续批二十三（Fu 2026-12-28 视频仍闪退深查，待冒烟+真机）：
+42. 视频入口异常面再收紧：applyConnectionSettings/applyStabilization 只触碰会话内输出的连接（纯视频卸下的 photo/video 连接不再硬设旋转/镜像/防抖，与卸下输出硬设 videoSettings 同类嫌疑），值相同不重复下发；setPipelineMode 改先卸/挂输出收敛管线再切 sessionPreset（旧顺序 48MP format+大输出挂着切 .inputPriority 组合提交），分步 BootLog step=outputs+preset 定位卡点；applyVideoFormat 的 activeFormat/帧时长/HDR 开关相同不重复下发，applyManualExposure 已连续自动时不重复锁设备重置曝光；configure 不再禁用 photo 连接（isEnabled=false 重挂残留）；原生预览层旋转要求连接 isActive；底栏整组撤 GlassEffectContainer 排查变量（按钮自身玻璃不变）。若仍闪退，BootLog 最后一条 setPipelineMode step/apply/commit 即定位段。
+
+续批二十四（Fu 2026-12-28 液态大玻璃没实现，待冒烟+真机）：
+43. 液态大玻璃真落地：根因是面板/抽屉/菜单卡玻璃下垫了 appPanel 半透明底（深色黑雾 72%）、选中态实色白/橙填充，glassEffect 折射被盖住只剩小按钮一点玻璃。现新增 LiquidGlassSurface 大玻璃面（regular 玻璃铺满整面、拍摄/编辑恒深色 scheme、玻璃下不垫底色）：顶部 Dock 整条、底部 Dock（快门行+模式行整块，快门本体仍原生环）、六点面板、胶片抽屉、顶栏菜单卡、格式卡、引导卡、占位卡、光圈/曝光浮层、变焦胶囊、编辑顶 Dock/面板/底 Dock、相册多选 Dock 全换大玻璃面。LiquidGlassModifier 加 tint：选中/主操作改落日橙染色玻璃（分段、预设、模式、变焦、质感、样片相机/风格、外观、画幅、编辑页签、完成/保存/导出/编辑等实色胶囊全换），未选中普通 interactive 玻璃，旧系统 material+染色兜底。主场景 GlassEffectContainer（spacing 6 小融合距离）+ glassEffectID 形变：顶栏按钮↔菜单卡同 id 互斥、六点↔面板、选中模式/变焦/预设/编辑页签染色玻璃滑动形变。顶栏按钮打开态橙染色玻璃（删打开态底衬）、光圈/六点激活橙染色、录制指示/引导跳过/设置行/导入 LUT/重置参数等无玻璃按钮补玻璃；风格缩略图与色彩卡是图片本体不套玻璃（选中落日橙环+勾）。取景高度随 Dock 增高回收，不压快门。
 
 ## 1.0.1（2026-12-27 打磨批，本批 18 项）
 
