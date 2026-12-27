@@ -894,7 +894,10 @@ struct StyleThumbnailStrip: View, Equatable {
     }
 
     private var generationKey: String {
-        precache ? "precache-" + cubeCache.values.map(\.id).sorted().joined(separator: ",")
+        // 预缓存也带 refreshToken：每次打开抽屉/面板 token 都 +1，
+        // 任务必重跑补齐缩略图（旧版 key 不含 token，首次生成
+        // 若落空就再不重试，第一次打开一片空白、交互后才有）
+        precache ? "precache-\(refreshToken)-" + cubeCache.values.map(\.id).sorted().joined(separator: ",")
             : "\(refreshToken)-\(Int(adj.paletteTone))-\(Int(adj.paletteColor))"
     }
 
@@ -975,6 +978,12 @@ struct StyleThumbnailStrip: View, Equatable {
                         .padding(.vertical, compact ? 6 : 8)
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
+            }
+        }
+        .onAppear {
+            // 首帧先同步取预缓存，不等后台任务（编辑页不用缓存）
+            if precache, thumbnails.isEmpty {
+                thumbnails = StyleThumbnailCache.shared.cachedImages()
             }
         }
         .task(id: generationKey) { await generateThumbnails() }
@@ -1061,35 +1070,69 @@ struct StyleThumbnailStrip: View, Equatable {
 
     /// 缩略图来源：拍摄页先取预缓存（齐全直接用，不现算），
     /// 缺失才后台补生成并回填缓存；编辑页按当前照片现生成。
+    /// 首次打开若预热还没跑完/底图暂缺，短暂等待后重试几轮，
+    /// 不再一片空白等用户交互（任务被新 token 取代时即停）。
     private func generateThumbnails() async {
-        if precache {
-            StyleThumbnailCache.shared.prepare(cubeCount: cubeCache.count)
-            let cached = StyleThumbnailCache.shared.cachedImages()
-            if !cached.isEmpty { thumbnails = cached }
-            if StyleThumbnailCache.shared.isComplete { return }
-        }
-        // 拍摄页固定样片；编辑页才用当前照片
-        guard let baseImage = precache ? FixedSample.primary : baseImage else { return }
-        let token = refreshToken
-        let currentAdj = adj
-        let cache = cubeCache
-        let useCache = precache
-        let stocksToRender = useCache
-            ? FilmStock.all.filter {
-                StyleThumbnailCache.shared.cachedImages()[$0.id] == nil }
-            : FilmStock.all
-        guard !stocksToRender.isEmpty else { return }
-        let rendered: [String: UIImage] = await Task.detached(priority: .userInitiated) {
-            StyleThumbnailCache.render(baseImage: baseImage, stocks: stocksToRender,
-                                       adj: currentAdj, cubeCache: cache)
-        }.value
-        if useCache {
-            StyleThumbnailCache.shared.store(rendered)
-            thumbnails = StyleThumbnailCache.shared.cachedImages()
-        } else {
-            // 底图已刷新则丢弃旧结果，避免串图
-            guard token == refreshToken, !rendered.isEmpty else { return }
-            thumbnails = rendered
+        for attempt in 0..<4 {
+            if Task.isCancelled { return }
+            if precache {
+                StyleThumbnailCache.shared.prepare(cubeCount: cubeCache.count)
+                let cached = StyleThumbnailCache.shared.cachedImages()
+                if !cached.isEmpty { thumbnails = cached }
+                if StyleThumbnailCache.shared.isComplete { return }
+            }
+            // 拍摄页固定样片（缺失时退回取景帧快照）；编辑页用当前照片
+            guard let renderBase = precache
+                    ? (FixedSample.primary ?? baseImage) : baseImage else {
+                if precache, attempt < 3 {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    continue
+                }
+                return
+            }
+            let token = refreshToken
+            let currentAdj = adj
+            let cache = cubeCache
+            let useCache = precache
+            let stocksToRender = useCache
+                ? FilmStock.all.filter {
+                    StyleThumbnailCache.shared.cachedImages()[$0.id] == nil }
+                : FilmStock.all
+            if stocksToRender.isEmpty {
+                if useCache {
+                    thumbnails = StyleThumbnailCache.shared.cachedImages()
+                }
+                return
+            }
+            let rendered: [String: UIImage] = await Task.detached(priority: .userInitiated) {
+                StyleThumbnailCache.render(baseImage: renderBase, stocks: stocksToRender,
+                                           adj: currentAdj, cubeCache: cache)
+            }.value
+            if useCache {
+                if !rendered.isEmpty {
+                    StyleThumbnailCache.shared.store(rendered)
+                }
+                thumbnails = StyleThumbnailCache.shared.cachedImages()
+                if StyleThumbnailCache.shared.isComplete { return }
+                // 仍有缺失（预热并发/LUT 后到清缓存等）：等一拍再补
+                if attempt < 3 {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    continue
+                }
+                return
+            } else {
+                // 底图已刷新则丢弃旧结果，避免串图
+                guard token == refreshToken else { return }
+                if !rendered.isEmpty {
+                    thumbnails = rendered
+                    return
+                }
+                if attempt < 3 {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    continue
+                }
+                return
+            }
         }
     }
 }
@@ -1956,13 +1999,16 @@ struct ContentView: View {
     @State private var histogramStore = HistogramStore()
     @State private var toastToken = 0
     @State private var showAperture = false
-    /// 对焦后曝光小太阳（原生式）：焦点框右侧小黄太阳，
+    /// 对焦后曝光小太阳：焦点框右侧落日橙小太阳，细线连回框边，
     /// 上下拖动调曝光，无竖条胶囊滑杆
     @State private var showFocusExposure = false
     @State private var focusExposureToken = 0
     /// 小太阳拖动起点曝光值与跟手偏移（松手回中，曝光保留）
     @State private var focusExposureDragStart: Float?
     @State private var focusExposureSunOffset: CGFloat = 0
+    /// 油润预设自动微降的曝光（-0.3）是否由预设写入：
+    /// 切走时只还原自己写的那份，用户手调的曝光不动
+    @State private var oilyDefaultEVApplied = false
     @State private var apertureHideToken = 0
     /// 上次排曝光条隐藏的时间（引用盒子，赋值不触发重渲染）：
     /// 滑杆每帧都排一个 asyncAfter 是无谓的定时器堆积
@@ -1988,8 +2034,11 @@ struct ContentView: View {
     /// 可拖液态选择器（续批二十六）：拖动中 thumb 中心 x 与
     /// 最近档 index；nil=未拖，thumb 停在当前选中档
     @State private var zoomDragX: CGFloat?
+    /// 拖动气泡果冻拉伸量 0...1（横向椭圆化，松手回圆）
+    @State private var zoomBubbleStretch: CGFloat = 0
     @State private var zoomDragIndex: Int?
     @State private var modeDragX: CGFloat?
+    @State private var modeBubbleStretch: CGFloat = 0
     @State private var modeDragIndex: Int?
     /// 按住看原图：取景长按期间预览直通原图，松手恢复模拟
     @State private var holdOriginal = false
@@ -2280,6 +2329,13 @@ struct ContentView: View {
         }
     }
 
+    /// 预热全部风格缩略图（固定样片底图，重复调用只补缺失）
+    private func prewarmStyleThumbnails() {
+        guard let fixed = FixedSample.primary else { return }
+        StyleThumbnailCache.shared.prewarm(
+            baseImage: fixed, adj: adj, cubeCache: cubeCache)
+    }
+
     private func handleAppear() {
         guard !appeared else { return }
         appeared = true
@@ -2311,13 +2367,12 @@ struct ContentView: View {
                 withAnimation(glassSpring) { showGuide = true }
             }
         }
-        // 风格缩略图预缓存：相机与 LUT 就绪后后台预生成全部风格，
-        // 打开抽屉/六点菜单直接取缓存，不现算（失败则首次打开时补生成）
+        // 风格缩略图预缓存：出现即后台预生成全部风格（不等相机），
+        // LUT 加载完再补一轮，打开抽屉/六点菜单直接取缓存；
+        // 首次打开若还没齐，缩略图条任务会重试补齐（见生成逻辑）
+        prewarmStyleThumbnails()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-            if let fixed = FixedSample.primary {
-                StyleThumbnailCache.shared.prewarm(
-                    baseImage: fixed, adj: adj, cubeCache: cubeCache)
-            }
+            prewarmStyleThumbnails()
         }
         DispatchQueue.global(qos: .utility).async {
             var loaded: [String: CubeLUT] = [:]
@@ -2345,6 +2400,9 @@ struct ContentView: View {
             DispatchQueue.main.async {
                 cubeCache = loaded
                 importedLUTNames = imported.sorted()
+                // LUT 到齐后立刻预热带 LUT 的缩略图，
+                // 不等用户第一次打开面板才现算
+                prewarmStyleThumbnails()
             }
         }
     }
@@ -2604,7 +2662,11 @@ struct ContentView: View {
                             ? (capture.location
                                ?? LocationTracker.shared.latestLocation)
                             : nil,
-                        filterName: nil,
+                        // 直通也写滤镜名「原生」（与地点同一次
+                        // 元数据嵌入、gain map 保留）：旧版写 nil，
+                        // 相册信息卡显示「滤镜未记录（旧照片）」，
+                        // 与油润「油润直出」分不开
+                        filterName: "原生",
                         metadata: nil,
                         liveContentIdentifier: capture.liveContentIdentifier)
                     await MainActor.run {
@@ -3416,14 +3478,14 @@ struct ContentView: View {
                 .transition(.opacity)
             }
             if let focusPoint {
-                // 原生对焦框：黄色方框 + 四边中点内 tick
+                // 对焦框：落日橙（App 配色）方框 + 四边中点内 tick
                 ZStack {
                     Rectangle()
-                        .stroke(Color.yellow, lineWidth: 1.2)
+                        .stroke(Color.sunset, lineWidth: 1.2)
                         .frame(width: 68, height: 68)
                     ForEach(0..<4, id: \.self) { i in
                         Rectangle()
-                            .fill(Color.yellow)
+                            .fill(Color.sunset)
                             .frame(width: i % 2 == 0 ? 1.2 : 7,
                                    height: i % 2 == 0 ? 7 : 1.2)
                             .offset(x: i == 1 ? -30.5 : (i == 3 ? 30.5 : 0),
@@ -3596,16 +3658,32 @@ struct ContentView: View {
         }
     }
 
-    /// 对焦曝光小太阳（原生式）：焦点框右侧小黄太阳，
+    /// 对焦曝光小太阳：焦点框右侧落日橙小太阳，细线连回框边，
     /// 上下拖动（任意行程、无轨道胶囊）调曝光补偿，
     /// 太阳跟手移动、松手回中；双击太阳归零。
     /// 命中区透明放大好拖，视觉只有小太阳本身。
     private func focusExposureSun(at point: CGPoint,
                                   width: CGFloat) -> some View {
         let x = min(point.x + 56, width - 24)
-        return Image(systemName: "sun.max.fill")
+        // 细连接线：对焦框右边缘 -> 小太阳，拖动时跟随太阳斜连；
+        // 焦点贴右边缘、太阳与框重叠时不画线
+        let lineStartX = point.x + 34
+        let lineEndX = x - 12
+        let lineDX = lineEndX - lineStartX
+        let lineDY = focusExposureSunOffset
+        return ZStack {
+            if lineDX > 4 {
+                Rectangle()
+                    .fill(Color.sunset.opacity(0.85))
+                    .frame(width: hypot(lineDX, lineDY), height: 1)
+                    .rotationEffect(.radians(atan2(lineDY, lineDX)))
+                    .position(x: (lineStartX + lineEndX) / 2,
+                              y: point.y + lineDY / 2)
+                    .allowsHitTesting(false)
+            }
+            Image(systemName: "sun.max.fill")
             .font(.system(size: 20, weight: .semibold))
-            .foregroundStyle(Color.yellow)
+            .foregroundStyle(Color.sunset)
             .shadow(color: .black.opacity(0.45), radius: 2)
             .frame(width: 52, height: 72)
             .contentShape(Rectangle())
@@ -3640,10 +3718,12 @@ struct ContentView: View {
                 })
             .simultaneousGesture(TapGesture(count: 2).onEnded {
                 camera.setExposureBias(0)
+                oilyDefaultEVApplied = false
                 Haptics.impact(.medium)
                 scheduleFocusExposureHide()
             })
             .accessibilityLabel("曝光补偿，上下拖动调整，双击归零")
+        }
     }
 
     /// 光圈面板自动收起（按钮呼出给 6s 慢慢调；
@@ -3798,6 +3878,11 @@ struct ContentView: View {
                         : stops[activeIndex] == 1 ? "1×"
                         : "\(Int(stops[activeIndex]))",
                     fontSize: 18)
+                    // 果冻椭圆：拖动中横向拉长、纵向压扁
+                    // （满拉伸约 1.34×0.85），松手弹簧回圆；
+                    // 高度变矮不压快门，标签随泡拉伸仍可读
+                    .scaleEffect(x: 1 + 0.34 * zoomBubbleStretch,
+                                 y: 1 - 0.15 * zoomBubbleStretch)
                     .offset(x: dragX - 32,
                             y: -(64 - (item + 8)) / 2)
                     .zIndex(3)
@@ -3811,14 +3896,21 @@ struct ContentView: View {
             .onChanged { v in
                 guard camera.state == .running else { return }
                 let x = min(max(v.location.x, centers.first ?? 0), centers.last ?? width)
-                // 首次按下弹簧展开气泡，拖动中直接跟手不带动画
+                // 首次按下弹簧展开气泡，拖动中直接跟手不带动画；
+                // 气泡按拖动速度果冻拉伸（慢拖约六成、快拖拉满），
+                // 低阻尼弹簧带一点回弹
+                let dragDelta = abs(x - (zoomDragX ?? x))
                 if zoomDragX == nil {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.72)) {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.62)) {
                         zoomDragX = x
+                        zoomBubbleStretch = 0.6
                     }
                 } else {
                     var tx = Transaction(); tx.disablesAnimations = true
                     withTransaction(tx) { zoomDragX = x }
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.55)) {
+                        zoomBubbleStretch = min(1, 0.6 + dragDelta / 30)
+                    }
                 }
                 let idx = centers.indices.min(by: { abs(centers[$0] - x) < abs(centers[$1] - x) }) ?? 0
                 if idx != zoomDragIndex {
@@ -3838,7 +3930,11 @@ struct ContentView: View {
                         camera.setDisplayZoom(stops[idx])
                     }
                 }
-                withAnimation(.tapSelect) { zoomDragX = nil; zoomDragIndex = nil }
+                // 松手吸附：气泡先回圆再收缩消失
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.6)) {
+                    zoomDragX = nil; zoomDragIndex = nil
+                    zoomBubbleStretch = 0
+                }
             })
         .disabled(camera.state != .running)
         .opacity(camera.state == .running ? 1 : 0.45)
@@ -3999,6 +4095,7 @@ struct ContentView: View {
                     if !showControlPanel {
                         drawerSnapshot = camera.snapshotFrame()
                         drawerSnapshotToken += 1
+                        prewarmStyleThumbnails()
                     }
                     withAnimation(glassSpring) {
                         showFilmDrawer = false
@@ -4124,6 +4221,8 @@ struct ContentView: View {
                 LiquidDragBubble(diameter: 64,
                                  label: modes[activeIndex].rawValue,
                                  fontSize: 17)
+                    .scaleEffect(x: 1 + 0.34 * modeBubbleStretch,
+                                 y: 1 - 0.15 * modeBubbleStretch)
                     .offset(x: dragX - 32,
                             y: -(64 - (height + pad * 2)) / 2)
                     .zIndex(3)
@@ -4137,14 +4236,20 @@ struct ContentView: View {
         .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
             .onChanged { v in
                 let x = min(max(v.location.x, centers.first ?? 0), centers.last ?? width)
-                // 首次按下弹簧展开气泡，拖动中直接跟手不带动画
+                // 首次按下弹簧展开气泡，拖动中直接跟手不带动画；
+                // 气泡按拖动速度果冻拉伸（慢拖约六成、快拖拉满）
+                let dragDelta = abs(x - (modeDragX ?? x))
                 if modeDragX == nil {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.72)) {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.62)) {
                         modeDragX = x
+                        modeBubbleStretch = 0.6
                     }
                 } else {
                     var tx = Transaction(); tx.disablesAnimations = true
                     withTransaction(tx) { modeDragX = x }
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.55)) {
+                        modeBubbleStretch = min(1, 0.6 + dragDelta / 30)
+                    }
                 }
                 let idx = centers.indices.min(by: { abs(centers[$0] - x) < abs(centers[$1] - x) }) ?? current
                 if idx != modeDragIndex {
@@ -4158,7 +4263,10 @@ struct ContentView: View {
                 // 视觉回弹与管线切换不打架（续批三十一）
                 let x = min(max(v.location.x, centers.first ?? 0), centers.last ?? width)
                 let idx = centers.indices.min(by: { abs(centers[$0] - x) < abs(centers[$1] - x) }) ?? current
-                withAnimation(.tapSelect) { modeDragX = nil; modeDragIndex = nil }
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.6)) {
+                    modeDragX = nil; modeDragIndex = nil
+                    modeBubbleStretch = 0
+                }
                 // 松手吸附后才切管线（拖动中不反复重配会话）；
                 // 录制/合成拦截与提示走 switchMode 原逻辑
                 if modes.indices.contains(idx), modes[idx] != captureMode {
@@ -4250,9 +4358,11 @@ struct ContentView: View {
     // MARK: 风格选择（原生式：取消/完成、缩略图条、自定义调色板、底部图标栏）
 
     private func openFilmDrawer() {
-        // 打开时抓一帧取景画面生成各风格实时缩略图
+        // 打开时抓一帧取景画面生成各风格实时缩略图，
+        // 并预热/刷新缩略图缓存，首次打开也不空白
         drawerSnapshot = camera.snapshotFrame()
         drawerSnapshotToken += 1
+        prewarmStyleThumbnails()
         drawerShowsPalette = false
         withAnimation(glassSpring) {
             showControlPanel = false
@@ -4377,8 +4487,44 @@ struct ContentView: View {
     private var controlPanel: some View {
         VStack {
             Spacer(minLength: 64)
-            ScrollView(showsIndicators: false) {
-            VStack(spacing: 10) {
+            // 原生/油润只留最少项：面板按内容高度收紧，
+            // 不再撑满整屏留一大块空玻璃；胶片保持高面板
+            // 可滚动。切换预设时高度随内容弹簧动画伸缩。
+            Group {
+                if adj.originalMode {
+                    controlPanelContent
+                        .fixedSize(horizontal: false, vertical: true)
+                        .transition(.opacity)
+                } else {
+                    ScrollView(showsIndicators: false) {
+                        controlPanelContent
+                    }
+                    .frame(maxHeight: 640)
+                    .transition(.opacity)
+                }
+            }
+            .liquidGlassSurface(cornerRadius: 34)
+            .glassMorphID("controlPanel", in: glassNamespace)
+            // 预设切换时面板高度/内容平滑过渡（原生/油润 <-> 胶片）
+            .animation(glassSpring, value: adj.originalMode)
+            .animation(.tapSelect, value: controlExpanded)
+            .padding(.horizontal, 10).padding(.bottom, 8)
+            .simultaneousGesture(DragGesture(minimumDistance: 40).onEnded { value in
+                // 二级悬停时上拉进三级；三级内滚动优先，只在把手下拉收回
+                if !adj.originalMode && !controlExpanded && value.translation.height < -60 {
+                    withAnimation(glassSpring) { controlExpanded = true }
+                } else if !controlExpanded && value.translation.height > 60 {
+                    closeControlPanel()
+                }
+            })
+        }
+        .background(Color.black.opacity(0.25).ignoresSafeArea()
+            .onTapGesture { closeControlPanel() })
+    }
+
+    /// 六点面板内容（原生/油润按内容高、胶片放进滚动区共用一份）
+    private var controlPanelContent: some View {
+        VStack(spacing: 10) {
                 // 拖拽把手：上拉展开三级，下拉收回二级/关闭
                 Capsule().fill(Color.appFill.opacity(0.35)).frame(width: 44, height: 5)
                     .frame(maxWidth: .infinity).frame(height: 18)
@@ -4434,25 +4580,6 @@ struct ContentView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 18).padding(.top, 6).padding(.bottom, 12)
-            }
-            .frame(maxHeight: 640)
-            .liquidGlassSurface(cornerRadius: 34)
-            .glassMorphID("controlPanel", in: glassNamespace)
-            // 预设切换时面板内容平滑过渡（原生/油润 <-> 胶片）
-            .animation(.tapSelect, value: adj.originalMode)
-            .animation(.tapSelect, value: controlExpanded)
-            .padding(.horizontal, 10).padding(.bottom, 8)
-            .simultaneousGesture(DragGesture(minimumDistance: 40).onEnded { value in
-                // 二级悬停时上拉进三级；三级内滚动优先，只在把手下拉收回
-                if !adj.originalMode && !controlExpanded && value.translation.height < -60 {
-                    withAnimation(glassSpring) { controlExpanded = true }
-                } else if !controlExpanded && value.translation.height > 60 {
-                    closeControlPanel()
-                }
-            })
-        }
-        .background(Color.black.opacity(0.25).ignoresSafeArea()
-            .onTapGesture { closeControlPanel() })
     }
 
     /// 一键预设当前态：原生=原片+锐化+HDR，油润=原片+无锐化+HDR，
@@ -4504,10 +4631,24 @@ struct ContentView: View {
 
     /// 点按预设即生效：只写 adj/camera 现有状态，同步走现有 onChange
     /// （originalMode/sharpeningEnabled -> setOriginalMode，hdrEnabled -> 偏好回写）
+    /// 离开油润时只还原预设自动写入的 -0.3（发布值仍约
+    /// -0.3 或尚未发布到位的约 0）；用户手调过的曝光保留
+    private func restoreOilyDefaultEV() {
+        if oilyDefaultEVApplied,
+           (abs(camera.exposureBias + 0.3) < 0.05
+            || abs(camera.exposureBias) < 0.01) {
+            camera.setExposureBias(0)
+        }
+        oilyDefaultEVApplied = false
+    }
+
     private func applyPreset(_ title: String) {
+        var oilyEVNote = ""
         withAnimation(.tapSelect) {
             switch title {
             case "原生":
+                // 原生与油润明确分开：锐化开、成片记「原生」
+                restoreOilyDefaultEV()
                 adj.sharpeningEnabled = true
                 adj.originalMode = true
                 camera.hdrEnabled = true
@@ -4517,16 +4658,23 @@ struct ContentView: View {
                 // （originalMode 在 FilmProcessor 整段跳过模拟/质感）
                 // + 无锐化（采集恒 .quality 保融合画质，成片后处理
                 // 轻去锐化压边缘峰；降采集档曾致画质差一截不回退）。
-                // 切入清后期曝光残留，状态与胶片隔离。
+                // 切入清后期曝光残留，状态与胶片隔离，成片记
+                // 「油润直出」。曝光默认微降 -0.3 保高光：只在
+                // 当前曝光为 0（未手调）时写入，用户调过的保留。
                 adj.sharpeningEnabled = false
                 adj.originalMode = true
                 adj.exposure = 0
                 camera.hdrEnabled = true
                 controlExpanded = false
+                // -0.3EV 由 CameraManager 油润预设统一叠加下发，
+                // 这里不再写用户曝光值，避免双重 -0.6
+                oilyDefaultEVApplied = false
+                oilyEVNote = "，曝光微降"
                 if camera.availableMaxMP + 6 >= 48 {
                     camera.setResolution(.mp48)
                 }
             default:   // 胶片：恢复上次模拟风格，锐化默认关（油润）
+                restoreOilyDefaultEV()
                 adj.originalMode = false
                 // 切到胶片强制默认关锐化；之后仍可在三级画质手动开，
                 // 下次再点胶片预设会再次回到默认关
@@ -4537,7 +4685,7 @@ struct ContentView: View {
         showToast(title == "胶片"
                   ? "胶片：\(stock.cameraName) · \(stock.name)，无锐化"
                   : title == "原生" ? "原生：锐化开，HDR 开"
-                  : "油润：48MP 无滤镜直出，无锐化，HDR 开")
+                  : "油润：48MP 无滤镜直出，无锐化，HDR 开\(oilyEVNote)")
     }
 
     /// 页签行：当前预设标题 + 样片 + 关闭。原生/油润/胶片三预设下
@@ -4727,7 +4875,11 @@ struct ContentView: View {
             Text("\(currentLookName)直拍：胶片与质感不生效，切胶片预设恢复模拟。防抖 / HDR / Live / 像素 / 画幅在主界面顶部调整")
                 .font(.caption).foregroundStyle(Color.appPrimaryText.opacity(0.6))
                 .fixedSize(horizontal: false, vertical: true)
-            SharpeningToggle(isOn: $adj.sharpeningEnabled)
+            // 锐化开关即原生/油润切换：走完整预设（锐化、曝光、
+            // 像素与成片记录名一起变），不留半套状态
+            SharpeningToggle(isOn: Binding(
+                get: { adj.sharpeningEnabled },
+                set: { applyPreset($0 ? "原生" : "油润") }))
         }
     }
 
@@ -5812,254 +5964,70 @@ struct VersionNotesView: View {
     @State private var expanded101 = false
     @State private var expanded100 = false
 
-    /// 1.0.2：续批十一至二十合并（光圈景深、视频修复、稳定性、液态玻璃）
+    /// 用户向更新说明：只写亮点，详细账见仓库 CHANGELOG-detail.md
     private let sections102: [(String, [String])] = [
-        ("续批三十三", [
-            "玻璃更通透：面板黑衬底大降，折射透出取景画面",
-            "拖动气泡色散彩边降噪，旧系统染色玻璃不再实心",
+        ("光圈景深", [
+            "ƒ/1.4–ƒ/8 实时预览虚化，点哪清哪，前后景自然渐虚",
+            "拍完还能在编辑里重调光圈；静物、宠物也能虚化",
         ]),
-        ("续批三十二", [
-            "模式胶囊锁定明示、气泡跟手去动画、顶栏菜单形变连贯、抽屉下滑只绑抓手、Live 震动去重",
+        ("油润直出", [
+            "点「油润」自动 48MP、无滤镜、无锐化，曝光微降保高光，保留自然油润质感",
+            "原生与油润分得更清：原生带锐化、油润更柔，照片信息里也写得明明白白",
         ]),
-        ("续批三十一", [
-            "变焦/模式胶囊拖动跟手：高优先级手势防外层抢拖，松手按落点吸附",
-            "模式气泡先收起再切管线，切 Live 状态一次收口不残留",
+        ("视频与 Live", [
+            "4K120 实时录制不再慢动作，HDR 杜比视界，打开视频更稳",
+            "Live 按下轻震、结束双震，静图信息与格式对齐原生相册",
         ]),
-        ("续批三十", [
-            "工程护栏：LUT 清单构建前自动校验，参考素材不进仓库",
-            "巨型文件纯结构拆分：玻璃组件与相机类型各抽独立文件，逻辑不变",
-            "油润直出：点油润自动 48MP、无滤镜旁路、无锐化，信息卡标油润直出",
+        ("液态玻璃与操作", [
+            "界面更通透紧凑，变焦与模式气泡拖动时横向拉成椭圆，松手弹回吸附",
+            "落日橙对焦框连着小太阳，上下拖动调明暗，看得清也顺手",
+            "原生、油润面板按内容收紧，不再占满屏幕",
         ]),
-        ("续批二十九", [
-            "4K120 不再慢动作：改实时写入管线，样本原始时间戳写 120 帧轨道",
-            "HDR 保持杜比口径（10-bit HLG），其余档位仍原生录制不动",
+        ("色彩与稳定", [
+            "几款相机性格再拉开，暗部更透、不过艳",
         ]),
-        ("续批二十八", [
-            "界面回退紧凑原生布局：顶/底栏去掉巨型玻璃 Dock，只保留按钮与胶囊玻璃",
-            "面板限高可滚动且打开时隐藏底栏，不再与快门/模式/导入重叠",
-            "变焦与模式标签恢复可见，选中橙字灰圆，拖动气泡缩小不压快门",
-        ]),
-        ("续批二十七", [
-            "变焦/模式拖动放大液态气泡：按下展开透明玻璃泡折射胶囊，档位标签放大",
-            "气泡跟手拖动、跨档轻震，松手收缩吸附；边缘色散彩边",
-        ]),
-        ("续批二十六", [
-            "变焦与模式胶囊可拖：液态 thumb 跟手横移，跨档轻震",
-            "松手吸附最近档，点按照常；捏合变焦 thumb 同步跟随",
-        ]),
-        ("续批二十五", [
-            "对焦曝光改原生式：黄色对焦框四边 tick，框右小黄太阳上下拖调明暗",
-            "去掉大竖条胶囊滑杆，太阳跟手移动松手回中，双击归零",
-        ]),
-        ("续批二十四", [
-            "液态大玻璃：顶/底 Dock、抽屉、菜单、编辑面板整块玻璃面，折射透取景",
-            "选中态落日橙染色玻璃，按钮到面板、选中胶囊液态形变",
-            "拍摄/编辑玻璃恒深色，浅色外观下也看得清",
-        ]),
-        ("续批二十三", [
-            "视频入口再收紧：卸下输出的连接不再硬设旋转/镜像/防抖",
-            "切视频先收敛输出再切预设，格式/帧时长相同不重复下发",
-        ]),
-        ("续批二十二", [
-            "Live 静图信息对齐原生：焦距不再 65535mm，镜头显示主相机与等效焦距",
-            "Live 静图改 HEIF 格式保存导出，不再 JPEG",
-        ]),
-        ("续批二十一", [
-            "滤镜管线加固：LUT 滤镜缓存有界+稳定指纹，导入多款不占内存不串色",
-            "HDR gain map 裁切后宽高比对齐，导出不再把 HEIF 转 JPEG 丢高光",
-            "调色微调：P9 鲜艳少死黑红橙更足、CN 绿回收、5s 古早蓝少青",
-        ]),
-        ("续批二十", [
-            "性能：处理缓存升级小 LRU，并发渲染/保存不串图",
-            "相册信息按需读元数据，左右滑不整图进内存；参数口径统一",
-            "批量导出主线程隔离；原片直通放宽不无谓重编码",
-            "液态玻璃：顶/底/浮层按钮组 iOS 26 玻璃容器分组",
-        ]),
-        ("续批十九", [
-            "视频懒加载守卫：管线就绪前占位，不绑未就绪会话",
-            "退出视频不再跑探针搜索，切档预览更快稳定",
-            "播放器与预览层销毁顺序收紧，临时文件用完即清",
-        ]),
-        ("续批十八", [
-            "稳定性：Live 音频与管线状态加锁/快照，跨线程不再竞态",
-            "编辑临时文件用完即清，反复编辑不占空间",
-            "异步保存不丢深度数据；导出与删除互斥不踩文件",
-            "照片参数补全更完整：光圈/快门缺失也能补回",
-        ]),
-        ("续批十七", [
-            "视频打开闪退修复：卸下的预览输出不再硬设 HDR 像素格式",
-            "格式不支持给安全预览画面，录制明示拦截不冒充",
-            "大变焦切视频自动钳制，录制设置只下发支持的键",
-        ]),
-        ("续批十六", [
-            "无深度/抠图时成片 Vision 主体兜底：静物宠物也能有限虚化",
-            "估计遮罩不冒充真实深度，强度半径封顶，失败保留原图",
-        ]),
-        ("续批十五", [
-            "语义抠图补发丝/皮肤/眼镜边缘保护，设备不支持自动降级",
-            "深度与抠图方向对齐照片，竖拍不再错位拉伸",
-            "预览主体识别失败自动降级，不卡不崩",
-        ]),
-        ("续批十四", [
-            "专业景深引擎：连续深度场光学弥散圆，4 层散景不同距离虚化不同",
-            "边缘引导精修贴合发丝，前景散景不漫过主体",
-            "非破坏保存原图+深度+参数，编辑重调不损原片",
-        ]),
-        ("续批十三", [
-            "光圈 ƒ/1.4...ƒ/8 实时预览虚化，点按焦平面前后景渐虚",
-            "深度随照片保存，编辑页可重调光圈；无深度明示不可调",
-            "对焦后曝光小太阳恢复，双击归零",
-        ]),
-        ("续批十二", [
-            "曝光按钮改回光圈：ƒ 钮呼出光圈滑杆 ƒ/1.4...关，双击关闭，曝光三杆面板删除",
-            "光圈景深虚化恢复：系统深度/抠图成片掩膜虚化，预览保持原生",
-        ]),
-        ("续批十一", [
-            "Live 后 1.5 秒画面完整：按下不关环形采集，快照冻结后才合成",
-            "Live 静图时刻改标准定时轨道，配对更可靠",
-            "4K120 帧率硬筛选，不支持明示不静默降级；HDR 分 SDR/HLG/杜比严格判定",
-            "Live 震动双路触发：按下即震",
+        ("相册与面板", [
+            "相册与面板更顺手：风格缩略图打开就有，不用等",
+            "切模式、相册、编辑更顺手，少闪退少卡顿",
         ]),
     ]
 
-    /// 1.0.1：本批 18 项（+ 光圈按钮图标居中）及续批至续批十
     private let sections101: [(String, [String])] = [
-        ("续批十", [
-            "视频 HDR 杜比视界：Main10+HLG 全套录制设置，格式评分帧率优先",
-            "4K120 正常速度录制，不再慢动作",
-            "拍摄信息对齐原生：机型名、主相机、等效焦距",
-            "Live 合成防偶发闪退；震动改按下即震、结束双震",
-        ]),
-        ("续批九", [
-            "视频编码修复：只选 420 format 并显式下发 HEVC，不再 ProRes",
-            "4K60 不闪退：纯视频只留原生 movie 管线",
-            "Live 合成音频参数对齐源格式，防偶发闪退",
-            "Live 长按震动加强：开始一下、结束两下",
-        ]),
-        ("续批八", [
-            "视频纯原生：格式菜单保留，只删防抖与滤镜，预览层直连会话、系统默认编码",
-            "视频录制去拦截：编码读回只记录不拦录制，全档位全镜头可录，4K 不闪退",
-            "Live 合成降内存防偶发闪退，震动主线程触发：开始一下结束两下",
-            "曝光面板缩小，竖竖横布局不变",
-            "视频套用原生管线：预览层直连会话+系统默认编码，不套帧处理，帧率与档位一致",
-        ]),
-        ("续批七", [
-            "视频编码真生效：HEVC 设置改到会话提交后下发并读回校验，不再落 ProRes，4K 30/60/120 不闪退，达不到档位降档明示",
-            "曝光面板整体上提，快门横杆不再与倍数胶囊重叠",
-            "Live 长按震动修复：开始轻震一下、松手弹跳两下，合成成功与否都有反馈",
-            "流畅度继续优化：视频预览帧封顶 30fps 处理、视频管线释放拍照连接，参数立即生效",
-        ]),
-        ("续批六", [
-            "视频无法录制与切视频闪退修复：格式逐档降档兜底，4K 120 恒 HEVC 杜比视界",
-            "照片档去掉 Live 图标，闪光灯移到原 Live 位置；Live 只在 Live 档拍",
-            "曝光按钮只要图标；曝光面板左 EV、右 ISO、下快门（短杆），双击恢复自动",
-            "Live 防抖移到设置与帧率之间，默认关闭手动开启",
-            "Live 长按开始轻震一下、结束弹跳两下（系统级轻震）",
-        ]),
-        ("修复", [
-            "光圈砍掉，位置换曝光补偿：竖滑杆调明暗、双击归零",
-            "4K 120 闪退修复，视频恒 HEVC 杜比视界不再 ProRes，拍摄信息补全",
-            "原生 HDR 预览与相册大图点亮对齐视频，胶片轻抬不洗色",
-            "胶片面板相机与滤镜双向滚动同步；相册删图后主界面缩略图刷新",
-            "相册 Live 播完不卡、下滑可返回；删除确认完整显示不被遮挡",
-            "Live 保存系统相册配对与静图信息补全，照片/Live/视频信息统一",
-            "流畅度再优化：编辑同帧渲染、相册滚动与页面切换更跟手，参数立即生效",
-        ]),
-        ("Live 相机", [
-            "底部模式改视频 / 照片 / Live：人像档换 Live 相机，光圈留照片档",
-            "Live 相机走视频管线防抖真生效，滤镜烘入片段，点按照片、长按合成前后各 1.5 秒 Live，默认 4K30，顶栏只留防抖/格式/设置",
-            "照片模式防抖不开、图标隐藏；视频预览原色不着色、无滤镜行",
-            "视频加 4K 120：格式菜单 1080 两档、4K 三档，120 防抖默认关闭变灰，切回恢复",
-            "HDR 预览点亮贴近视频界面，成片 gain map 补偿保留，不为 HDR 牺牲色彩",
-            "流畅度再优化：弹簧缩短、预览降宽、菜单打开降载、LUT 滤镜缓存；参数变化立即生效不缓存旧值",
-            "编辑自定义调色盘可返回/关闭/下滑收起；大图删除移右上角，保存与编辑拉开",
-        ]),
-        ("界面", [
-            "点选按钮统一过渡动画：选中态/菜单/预设/风格平滑切换，按下轻缩回弹，不再生硬",
-            "App 图标图形缩小一点，留白更协调（浅色/深色两张同步）",
-            "编辑页整体收缩协调：图片下移，取消/保存/风格标题下移不压状态栏，滤镜框与底部导航缩小，图片仍大",
-            "拍照顶栏 HDR 图标紧跟闪光灯后边",
-            "编辑风格大标题改模拟机型名，类型名在方框下",
-            "原生/油润预设下不出现原片按钮",
-            "胶片预设下也不出现原片开关",
-            "样片三预设对应全：原生对原生效果、油润对无锐化油润、胶片对当前相机当前风格且全部风格可达，整页上原始下效果、等高居中留空均衡",
-            "格式菜单脚注跟随实际预设/风格，选原生就显示原生",
-            "光圈按钮 ƒ 图标居中对齐圆心",
-        ]),
-        ("色彩", [
-            "删除富士 Provia，富士留 CC/CN/NN 三款",
-            "色彩力度再加：13 款 LUT 重烘、默认强度抬高，相机差异更明显，满格仍封顶不过艳",
-            "iPhone 5s 古早暖黄减弱，不再发黄",
-            "华为 P9 徕卡德味加强：红扎实深沉、绿沉、蓝青冷、影蓝紫高光橙黄、暗部更深",
-        ]),
-        ("拍摄", [
-            "光圈深度虚化改进：系统深度 + 人像/发丝/眼镜抠图喂虚化滤镜做边缘分离，无深度回退贴轮廓小羽化，近景前景也虚",
-            "胶片下 HDR 不再减弱：胶片基底压暗高光后逐像素补偿 gain map，高光峰值恢复原 HDR，编辑保存/水印/导出也保留",
-            "胶片预设锐化默认关、油润出图，切到胶片自动回关（可手动开）",
-            "曝光条对焦时出现、自动收起；调整后双击调节按钮恢复默认 0",
-        ]),
-        ("设置", [
-            "外观设置：跟随系统 / 浅色 / 深色，记住选择并全 App 生效（拍摄/相册/编辑/样片/版本页 chrome 全部跟随，取景与照片面保持深色看图）",
+        ("三模式", [
+            "视频 / 照片 / Live 三模式：Live 独立相机，长按合成前后各 1.5 秒，滤镜烘入片段",
+            "视频纯原生：不套滤镜、不要防抖，4K 各档可录，拍摄信息对齐原生",
         ]),
         ("画质与对焦", [
-            "画质修复：采集恒最高质量多帧融合，不再因无锐化/HDR 关降档；油润改后处理轻去锐化，原生无修改直通系统原文件不重编码（P3/HDR/EXIF/Live 原样），胶片/编辑编码质量提到 0.98，导出不再二次重编码",
-            "点按对焦灵敏：对焦框立即出现、点哪对哪（扣取景裁切/前置镜像），单次对焦后同点恢复连续对焦跟随主体，场景大变自动恢复中心连续对焦",
-            "光圈虚化再修：深度/抠图原点对齐、焦点框跟点按对焦点、HDR 高光层一并虚化、焦点深度实测（不再写死距离），半径/峰值档位渐进不光晕",
-            "Live 开启后防抖图标紧跟 Live 显示实际生效档，关闭隐藏不留空",
-            "编辑页图片再下移约 2mm、图框上下收紧，取消/保存与图片错开，底部导航两边完整不裁切",
-            "对焦后曝光条整体缩小，双击恢复默认与自动收起不变",
+            "最高质量采集，油润不降画质；点按对焦灵敏并跟随主体",
+            "HDR 预览与相册大图更亮堂，胶片下也不减弱",
         ]),
-        ("流畅与相册", [
-            "页面切换不再生硬：相册/编辑/设置/样片/菜单统一弹簧过渡，预览重复帧跳过、减少无谓重绘，操作更跟手",
-            "相册大图长按播放 Live，网格长按滑动拖选多张",
-            "编辑页图片可捏合放大拖动看颗粒细节，双击复位；RAW 方向修复",
-            "理光 GR 正片发灰过曝修复；滤镜强度默认在约三分之二处即达旧版九十多效果，右侧留加力、满格不过艳",
-            "Live 防抖改防抖优先选格式并核对真生效，无解时隐藏图标不假装",
+        ("色彩", [
+            "13 种风格差异更明显，满格不过艳；强度默认在约三分之二处",
+            "华为 P9 德味加强，iPhone 5s 不再发黄，理光正片不再发灰过曝",
         ]),
-        ("相册与光圈", [
-            "APP 相册可删除（大图单删、多选/全选批量删，均含 Live/RAW 配对并确认），可导入系统照片加滤镜（原数据保 EXIF/HDR）",
-            "新手引导卡垂直居中；编辑页图片按宽高比拟合居中下移、取消/保存独立行不压图；编辑参数页整页可上下滑（滑杆改原生方向判定）",
-            "光圈虚化重做：深度+对焦点焦平面为主、抠图为辅，宽容差同平面物体全清，引导滤波细化边缘保发丝，深度不可靠时减弱不乱虚主体（人物/物体同一套）",
-            "Live 防抖真生效：重配提交后重申连接防抖档位（旧版提交后档位回落）",
-            "色彩细节：黑位锚定收敛、轻 vibrance 补低饱和区护肤色，不改性格与强度",
+        ("相册与编辑", [
+            "长按播放 Live、滑动拖选、导入照片、批量删除与导出",
+            "编辑可放大看细节，调色盘可返回，参数页整页可滑",
+        ]),
+        ("外观与流畅", [
+            "浅色 / 深色 / 跟随系统，全 App 生效",
+            "页面过渡与点选动画更顺滑，操作更跟手",
         ]),
     ]
 
-    /// 1.0.0：此前全部修改合并去重（原 1.0.1 大批次 / 1.0.2 全批优化 / 1.0.3 界面收尾及各续批）
     private let sections100: [(String, [String])] = [
-        ("模拟相机与色彩", [
-            "模拟相机：诺基亚 808、哈苏 X2D、iPhone 5s、理光 GR 正负片、富士 Provia/CC/CN/NN、华为 P9 徕卡标准/鲜艳，照成品图分析烘焙 33 格 .cube LUT 进包",
-            "每款相机有自己的色彩性格：色相方向、选择性饱和、曲线、分离色调拉开差异（808 绿往青、5s 绿往黄、CN 影青、NN 高光琥珀、P9 影蓝紫高光橙黄、CC 选择性去饱和、哈苏亮净）",
-            "色彩管线统一显式 sRGB：烘焙/预览/成片/导出同一声明，对比图与相机里一致，差异不再被洗掉",
-            "模拟强度默认克制偏高、满格封顶在好看上限，拉满也不过艳发红；第二风格是独立性格不是缩放版",
-            "导入 .cube LUT：文件选择、列表可选可删；收藏风格长按星标置顶，风格条/相机条即时同步",
-            "样片固定图整页对比：上原始、下当前滤镜，放不满居中，横滑切相机跟随；缩略图固定样片预缓存打开即显",
+        ("模拟相机", [
+            "诺基亚 808、哈苏 X2D、iPhone 5s、理光 GR、富士、华为 P9 徕卡，13 种风格各有性格",
+            "可导入自己的滤镜文件，收藏常用风格置顶，样片上下对比看效果",
         ]),
         ("拍摄", [
-            "原生取景不套处理；一键预设「原生 / 油润 / 胶片」，原片模式独立开关",
-            "HDR 默认开且真生效：成片保留 gain map 高光（Adaptive HDR HEIF），视频 HLG/Dolby Vision、预览 EDR 显示高亮",
-            "锐化开关真有效：采集恒最高质量多帧融合，开=原生亮堂，关=后处理轻去锐化油润出图；按钮文字标明「锐化开/无锐化」",
-            "Live 真生效：原生拍照格式优先、自动切真支持档位、导出配对标识齐全，Live 咔嚓声不录入；照片防抖 Live 开才生效，防抖图标紧跟 Live 后、关时隐藏不留空",
-            "防抖分级真生效并提示实际档位；视频防抖收进视频格式菜单，整体减弱、三级差距拉开",
-            "光圈模拟景深：拍摄时系统深度采集 + 人像抠图虚化，调节一键恢复默认 ƒ/8；液态阻尼滑杆全套（光圈/曝光/强度/颗粒）",
-            "12/24/48MP 与普通/RAW 格式菜单，照片命名与系统一致 IMG_XXXX；地理位置权限 + EXIF GPS，相机/镜头/ISO/焦距/EV/光圈/快门写回成片",
-            "前置多画幅 + 竖握横构图模拟，双箭头扩/收视野与旋转取景框；照片方向彻底修复（竖/横拍、前置镜像、RAW）",
-            "视频原始录制不套滤镜，格式 1080P 30/60、4K 30/60；取景只套色彩、预览 60 帧，少发热不卡顿",
-            "按住取景看原图；定时拍摄；水印/时间戳样式位置可选、文字可自定义，只在设置里出现且默认关闭",
+            "原生 / 油润 / 胶片一键切换，HDR 默认开，锐化可开可关",
+            "Live、防抖、光圈虚化、12/24/48MP 与 RAW，拍摄信息完整",
+            "按住取景看原图，定时拍摄，水印与时间戳可选",
         ]),
-        ("界面与交互", [
-            "液态玻璃真用 iOS 26 交互式玻璃，点选形变高光；菜单隐藏呼出、互不重叠，层级淡化，任何菜单下滑返回上一级或隐藏",
-            "取景框顶部按钮都有二级菜单（防抖/闪光/Live/画幅/格式像素/HDR/常亮灯/视频格式），单层简化不套胶囊，一次只开一个",
-            "六点菜单：胶片·质感合并一页、模拟相机栏在最上、颗粒只留一个调节、六点图标横向两行三列、页面按内容收紧无空缺",
-            "胶片选择不重复相机名；原片横向、样片靠右，面板选中收橙改白；落日橙黄统一界面色",
-            "编辑页：图片占大头、取消/保存固定好点、风格/质感/调整三面板统一高度内部滚动不遮图、调色盘正方形缩小居中、滑杆防误触",
-            "版本更新页每版可折叠展开；设置作者 Fu × Muse + 简单介绍",
-        ]),
-        ("相册与权限", [
-            "APP 内置相册：拍摄先存 APP 内，点保存才导出系统相册，保存目的地自选；编辑导出尺寸与原图一致",
-            "大图左右滑动看图、放大拖动平移、空白下拉返回；上滑信息卡：滤镜名置顶 + 尺寸/时间/拍摄参数，左右滑跟随刷新快速对比",
-            "批量多选导出系统相册（含 Live/RAW 配对）；原片照片进编辑选滤镜即套用",
-            "权限开关与系统授权同步：相册/地理位置未授权弹授权、已拒绝提示去系统设置，回来自动刷新",
+        ("界面与相册", [
+            "液态玻璃界面，菜单呼出隐藏、互不重叠，下滑返回",
+            "内置相册先存后导出，信息卡看滤镜与参数，批量导出到系统相册",
         ]),
     ]
 
@@ -6089,11 +6057,11 @@ struct VersionNotesView: View {
 
                 ScrollView {
                     VStack(spacing: 16) {
-                        versionGroup(title: "1.0.2 · 2026-12-28 光圈景深与视频修复批",
+                        versionGroup(title: "1.0.2 · 光圈景深 · 油润直出",
                                      sections: sections102, expanded: $expanded102)
-                        versionGroup(title: "1.0.1 · 2026-12-27 打磨批",
+                        versionGroup(title: "1.0.1 · 三模式 · 画质色彩",
                                      sections: sections101, expanded: $expanded101)
-                        versionGroup(title: "1.0.0 · 初版（此前全部修改合并）",
+                        versionGroup(title: "1.0.0 · 初版",
                                      sections: sections100, expanded: $expanded100)
                         Text("Fu × Muse")
                             .font(.caption).foregroundStyle(primaryText.opacity(0.45))

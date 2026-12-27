@@ -513,10 +513,14 @@ enum PhotoSaver {
             // 必须走下方清洗/覆盖，不能短路原样返回
             let focalSane = (existing.focalLength35MM ?? 0) <= 400
                 && (existing.focalLengthMM ?? 0) <= 400
+            // 英文 LensModel（Back Triple Camera 等）不算齐：
+            // 必须走下方改写中文镜头名，不能短路原样返回
+            let lensChinese = existing.lensModel?
+                .contains("摄像头") ?? false
             if existing.model != nil, existing.lensModel != nil,
                existing.iso != nil, existing.fNumber != nil,
                existing.exposureTimeSeconds != nil, hasMakerApple,
-               focalSane {
+               focalSane, lensChinese {
                 captureMetadata = nil
             }
         }
@@ -526,9 +530,15 @@ enum PhotoSaver {
         }
         let comment = userCommentToWrite?.trimmingCharacters(
             in: .whitespacesAndNewlines)
+        // 仅英文镜头名待改写时也要进重编码（无 GPS/滤镜/
+        // captureMetadata 时旧 guard 会原样返回英文名）
+        let existingLens = shootingInfo(from: data).lensModel
+        let lensNeedsChinese = existingLens != nil
+            && !(existingLens?.contains("摄像头") ?? true)
         guard validLocation != nil || !(comment?.isEmpty ?? true)
                 || !(captureMetadata?.isEmpty ?? true)
-                || liveIdentifierToWrite != nil,
+                || liveIdentifierToWrite != nil
+                || lensNeedsChinese,
               let source = CGImageSourceCreateWithData(data as CFData, nil),
               let type = CGImageSourceGetType(source) else { return data }
         let count = CGImageSourceGetCount(source)
@@ -640,6 +650,28 @@ enum PhotoSaver {
                 exif.removeValue(
                     forKey: kCGImagePropertyExifFocalLength)
             }
+            // 中文镜头名（Fu 定版）：系统 AVCapturePhoto
+            // .metadata 的 LensModel 是英文（iPhone 16 Pro
+            // back triple camera 6.765mm f/1.78），相册显示
+            // Back Triple Camera；改写「主摄像头 24mm
+            // f/1.78」式原样显示。基础等效焦距由物理焦距
+            // 判定（主摄 ~6.8mm->24/超广 ~2.2->13/前置
+            // ~2.7->23/长焦 >8 用等效焦距），2/5x 数码
+            // 变焦不改镜头名，有效焦距仍在 FocalLen35。
+            if let lens = exif[kCGImagePropertyExifLensModel]
+                as? String, !lens.contains("摄像头") {
+                exif[kCGImagePropertyExifLensModel] =
+                    chineseLensModel(
+                        existing: lens,
+                        focal35: (exif[
+                            kCGImagePropertyExifFocalLenIn35mmFilm]
+                            as? NSNumber)?.doubleValue,
+                        physical: (exif[
+                            kCGImagePropertyExifFocalLength]
+                            as? NSNumber)?.doubleValue,
+                        fNumber: (exif[kCGImagePropertyExifFNumber]
+                            as? NSNumber)?.doubleValue)
+            }
             // 相机信息兜底：metadata 缺 Make/Model 时补本机，
             // 至少系统相册不显示「无相机信息」
             if tiff[kCGImagePropertyTIFFMake] == nil {
@@ -714,6 +746,48 @@ enum PhotoSaver {
         }
         guard CGImageDestinationFinalize(dest), out.length > 0 else { return data }
         return out as Data
+    }
+
+    /// 英文 LensModel -> 中文镜头名：按原名关键词分
+    /// 前置/超广角/长焦/主摄，基础等效焦距优先由物理
+    /// 焦距吸附原生档位，缺物理焦距时用等效焦距，
+    /// 光圈有值才拼 f/，不编造参数。
+    private static func chineseLensModel(
+        existing: String, focal35: Double?,
+        physical: Double?, fNumber: Double?) -> String {
+        let lower = existing.lowercased()
+        let name: String
+        let baseMM: Int
+        if lower.contains("front") || lower.contains("truedepth") {
+            name = "前置摄像头"; baseMM = 23
+        } else if lower.contains("ultra") {
+            name = "超广角摄像头"; baseMM = 13
+        } else if lower.contains("telephoto") {
+            name = "长焦摄像头"
+            baseMM = focal35.map { Int($0.rounded()) } ?? 0
+        } else {
+            // back triple/dual/wide 一律主摄；物理焦距
+            // ~2.2 是超广角（原名未带 ultra 时兜底判定）
+            if let physical, physical > 0, physical < 2.5 {
+                name = "超广角摄像头"; baseMM = 13
+            } else if let physical, physical > 8 {
+                name = "长焦摄像头"
+                baseMM = focal35.map { Int($0.rounded()) } ?? 0
+            } else {
+                name = "主摄像头"; baseMM = 24
+            }
+        }
+        var lens = name
+        if baseMM > 0 { lens += " \(baseMM)mm" }
+        if let fNumber, fNumber > 0 {
+            let text = String(format: "%.2f", fNumber)
+                .replacingOccurrences(of: "0+$", with: "",
+                                      options: .regularExpression)
+                .replacingOccurrences(of: "\\.$", with: "",
+                                      options: .regularExpression)
+            lens += " f/\(text)"
+        }
+        return lens
     }
 
     /// 元数据字典键归一化为 String（AVCapturePhoto.metadata 是

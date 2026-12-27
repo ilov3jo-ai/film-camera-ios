@@ -936,7 +936,7 @@ final class FilmProcessor {
                     .applyingFilter("CIGaussianBlur", parameters: [
                         kCIInputRadiusKey: max(0.8, maxSide * 0.0009)])
                     .cropped(to: extent)
-                out = blend(blurred, over: out, alpha: 0.38, extent: extent)
+                out = blend(blurred, over: out, alpha: 0.24, extent: extent)
             }
             out = applyApertureBlur(
                 out, adj: adj, extent: extent,

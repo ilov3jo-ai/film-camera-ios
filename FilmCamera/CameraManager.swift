@@ -168,6 +168,12 @@ final class CameraManager: NSObject, ObservableObject {
     private var writer120LastPTS = CMTime.invalid
     private var writer120Frames = 0
     private var writer120Dropped = 0
+    /// 首帧定版尺寸/音频末 PTS（writerQueue 独占）：后续样本
+    /// 尺寸变化（录制中换镜头/旋转）或 PTS 非单调时 append
+    /// 会抛 ObjC 异常闪退，逐帧比对拦截、优雅收尾保已录部分
+    private var writer120Dims = CMVideoDimensions(width: 0, height: 0)
+    private var writer120LastAudioPTS = CMTime.invalid
+    private var writer120AudioFrames = 0
     private let liveQueue = DispatchQueue(label: "film.camera.live")
     private var audioInput: AVCaptureDeviceInput?
     private var recordTimer: Timer?
@@ -206,6 +212,15 @@ final class CameraManager: NSObject, ObservableObject {
     private var queueVideoFormat: VideoFormatOption = .hd30
     private var queueOriginalMode = false
     private var queueSharpeningEnabled = false
+    /// 油润预设判定（会话队列）：油润=原片+无锐化、原生=
+    /// 原片+锐化、胶片=非原片（ContentView 预设口径，经
+    /// setOriginalMode 同步，无需 UI 新增钩子）。油润高光
+    /// 易过曝，设备曝光补偿叠加 -0.3EV（见
+    /// applyExposureBiasToDevice），原生/胶片不叠加。
+    private var queueOilyPreset: Bool {
+        queueOriginalMode && !queueSharpeningEnabled
+    }
+    private static let oilyExposureOffsetEV: Float = -0.3
     private var queueVideoHDRActive = false
     /// 视频 HDR 模式（GPT 审查 P1）：SDR/HLG/Dolby Vision
     /// 8.4 分开判定，不再一个 Bool 包打天下。DV 只在
@@ -465,10 +480,17 @@ final class CameraManager: NSObject, ObservableObject {
         sharpeningEnabled = sharpen
         let frontSim = frontLandscapeSim
         sessionQueue.async {
+            let wasOily = self.queueOilyPreset
             self.queueOriginalMode = original
             self.queueSharpeningEnabled = sharpen
             self.queueFrontLandscapeSim = frontSim
             self.publishFrameState()
+            // 预设切换即重下发曝光：进油润叠 -0.3EV 压高光，
+            // 切原生/胶片撤销，不等下次动 EV 滑杆才生效
+            if wasOily != self.queueOilyPreset {
+                BootLog.write("preset oily=\(self.queueOilyPreset) original=\(original) sharpen=\(sharpen) exposureOffset=\(self.queueOilyPreset ? Self.oilyExposureOffsetEV : 0)")
+                self.applyExposureBiasToDevice(force: true)
+            }
         }
     }
 
@@ -775,8 +797,7 @@ final class CameraManager: NSObject, ObservableObject {
         // 最终探针与降级搜索统一在 commit 后、startRunning 前的
         // reconcilePhotoFeatures 里做（Apple 建议 Live/高分辨率在
         // startRunning 前开启，避免运行中重配打断管线）。
-        Self.applyFormat(to: device, photoOutput: photoOutput, resolution: queueResolution)
-        actualPhotoTier = queueResolution
+        applyPhotoTier(device: device, reason: "configure")
         refreshCapabilities(device: device)
         BootLog.write("configure: format applied maxPhoto=\(photoOutput.maxPhotoDimensions.width)x\(photoOutput.maxPhotoDimensions.height)")
         // HDR：iOS 17 上照片 HDR 由系统 Smart HDR + 质量优先共同决定，
@@ -818,6 +839,7 @@ final class CameraManager: NSObject, ObservableObject {
             }
         }
         session.commitConfiguration()
+        applyExposureBiasToDevice(force: true)
         // 最终配置（format/maxPhotoDimensions/防抖/质量优先/输出集合
         // 全部定版）下探针 Live，不支持则自动降档搜索真支持配置；
         // 视频模式下 movie 输出在会话内，Live 本就 false（Apple 文档），
@@ -988,8 +1010,65 @@ final class CameraManager: NSObject, ObservableObject {
                              photoOutput: photoOutput) else {
             return nil
         }
-        BootLog.write("applyFormat colorSpace=\(device.activeColorSpace.rawValue) videoHDR=\(device.isVideoHDREnabled) maxPhoto=\(best.dim.width)x\(best.dim.height)")
+        BootLog.write("applyFormat colorSpace=\(device.activeColorSpace.rawValue) videoHDR=\(device.isVideoHDREnabled) maxPhoto=\(best.dim.width)x\(best.dim.height) device=\(device.deviceType.rawValue) tier=\(resolution.label)")
         return best.dim
+    }
+
+    /// 镜头像素上限档：48MP 只给后置主摄（wideAngle）；
+    /// 超广角/长焦/前置封顶 24MP 再逐档回退（达不到
+    /// 24 自动 12）。偏好档不改，切回主摄恢复 48。
+    private static func tierCap(for device: AVCaptureDevice)
+        -> PhotoResolution {
+        device.position == .back
+            && device.deviceType == .builtInWideAngleCamera
+            ? .mp48 : .mp24
+    }
+
+    /// 按当前镜头重申像素档（会话队列、调用方 begin/commit
+    /// 内）：偏好档先按镜头上限钳制，达不到逐档回退可达
+    /// 最高档，actualPhotoTier 与 maxPhotoDimensions 同步
+    /// 更新并记日志。换镜头/退视频/切档/拍照兜底共用，
+    /// 杜绝旧版 actualPhotoTier 残留旧镜头档位、maxPhoto
+    /// 已被视频 format/回退冲成 12MP 却因「档位没变」
+    /// 不重配、切回 1/2/5x 仍卡 12MP。
+    @discardableResult
+    private func applyPhotoTier(device: AVCaptureDevice,
+                                reason: String) -> PhotoResolution {
+        let cap = Self.tierCap(for: device)
+        let wanted = PhotoResolution(
+            rawValue: min(queueResolution.rawValue, cap.rawValue))
+            ?? .mp12
+        var tiers = [wanted]
+        for fallback in [PhotoResolution.mp24, .mp12]
+        where fallback.rawValue < wanted.rawValue {
+            tiers.append(fallback)
+        }
+        for tier in tiers {
+            if let dim = Self.applyFormat(
+                to: device, photoOutput: photoOutput,
+                resolution: tier) {
+                actualPhotoTier = tier
+                BootLog.write("photoTier reason=\(reason) device=\(device.deviceType.rawValue) pos=\(device.position.rawValue) pref=\(queueResolution.label) cap=\(cap.label) actual=\(tier.label) dim=\(dim.width)x\(dim.height)")
+                return tier
+            }
+        }
+        // 全档达不到（异常设备）：保留现 maxPhoto 不硬设
+        // 不支持尺寸，actual 按现尺寸就近标注供日志定位
+        let dim = photoOutput.maxPhotoDimensions
+        BootLog.write("photoTier FAILED reason=\(reason) device=\(device.deviceType.rawValue) pref=\(queueResolution.label) cap=\(cap.label) keptDim=\(dim.width)x\(dim.height)")
+        return actualPhotoTier
+    }
+
+    /// 现 maxPhotoDimensions 是否与 actualPhotoTier 相符
+    /// （像素偏差 >20% 视为被冲掉）：拍照/变焦兜底据此
+    /// 自愈重申，不再只信 actualPhotoTier 记忆值。
+    private var photoTierDimMismatch: Bool {
+        guard session.outputs.contains(photoOutput) else { return false }
+        let dim = photoOutput.maxPhotoDimensions
+        let pixels = Double(dim.width) * Double(dim.height)
+        guard pixels > 0 else { return true }
+        return abs(pixels - actualPhotoTier.targetPixels)
+            / actualPhotoTier.targetPixels > 0.2
     }
 
     // MARK: 照片最终配置（深度交付）
@@ -1056,27 +1135,18 @@ final class CameraManager: NSObject, ObservableObject {
         if photoOutput.isAppleProRAWSupported {
             photoOutput.isAppleProRAWEnabled = queueRawEnabled
         }
-        // 像素档应用：切档（setResolution 靠这里换 format，
-        // 旧快速路径漏应用是续批十九隐患）或强制刷新时才
-        // 动 format，拍照前兜底同档不重配不加延迟。
-        if forceSearch || actualPhotoTier != queueResolution {
-            if Self.applyFormat(to: currentDevice,
-                                photoOutput: photoOutput,
-                                resolution: queueResolution) != nil {
-                actualPhotoTier = queueResolution
-            } else {
-                // 达不到偏好档（超广角/前置）：逐档回退可达
-                // 最高档，偏好不改，切回主摄自动恢复
-                for fallback in [PhotoResolution.mp24, .mp12]
-                where fallback.rawValue < queueResolution.rawValue {
-                    if Self.applyFormat(to: currentDevice,
-                                        photoOutput: photoOutput,
-                                        resolution: fallback) != nil {
-                        actualPhotoTier = fallback
-                        break
-                    }
-                }
-            }
+        // 像素档应用：切档/强制刷新/实际档与偏好（按镜头
+        // 上限钳制后）不符/maxPhotoDimensions 已被冲掉
+        // （视频 format、换镜头回退残留 12MP）任一成立即
+        // 重申；全相符才走快速路径不加延迟。旧版只比
+        // actualPhotoTier 记忆值，记忆与实际尺寸脱节时
+        // 拍照兜底不重配，卡 12MP 自愈不了。
+        let cap = Self.tierCap(for: currentDevice)
+        let wantedTier = min(queueResolution.rawValue, cap.rawValue)
+        if forceSearch || actualPhotoTier.rawValue != wantedTier
+            || photoTierDimMismatch {
+            applyPhotoTier(device: currentDevice,
+                           reason: "reconcile:\(reason)")
         }
         photoOutput.maxPhotoQualityPrioritization = .quality
         photoOutput.isLivePhotoCaptureEnabled = false
@@ -1105,10 +1175,13 @@ final class CameraManager: NSObject, ObservableObject {
 
     /// 设备最高可达像素 + RAW/ProRAW 支持情况（会话队列调用，结果发布到主线程）
     private func refreshCapabilities(device: AVCaptureDevice) {
-        let maxPixels = device.formats
+        // 48MP 只给主摄：非主摄 availableMaxMP 按 24 封顶，
+        // UI 档位置灰与 applyPhotoTier 上限口径一致
+        let capPixels = Self.tierCap(for: device).targetPixels * 1.2
+        let maxPixels = min(device.formats
             .flatMap { $0.supportedMaxPhotoDimensions }
             .map { Double($0.width) * Double($0.height) }
-            .max() ?? 0
+            .max() ?? 0, capPixels)
         // photoOutput 卸下时（纯视频）不读其能力状态，
         // RAW 支持保留上次发布值不误报关闭
         let photoAttached = session.outputs.contains(photoOutput)
@@ -1389,16 +1462,16 @@ final class CameraManager: NSObject, ObservableObject {
         // 回照片时 reconcile 重新探针定版。
         if !session.outputs.contains(photoOutput) {
             BootLog.write("replaceInput skip photo format probe: photoOutput detached videoMode=\(queueVideoMode)")
-        } else if Self.applyFormat(to: newDevice, photoOutput: photoOutput,
-                            resolution: queueResolution) == nil {
-            for fallback in [PhotoResolution.mp24, .mp12]
-            where Self.applyFormat(to: newDevice, photoOutput: photoOutput,
-                                   resolution: fallback) != nil {
-                let actual = fallback
+        } else {
+            // 换镜头必重申像素档并同步 actualPhotoTier
+            // （旧版回退成功不更新 actual，切回主摄后
+            // 记忆档与实际尺寸脱节、卡 12MP）
+            let actual = applyPhotoTier(
+                device: newDevice, reason: "replaceInput")
+            if actual.rawValue < queueResolution.rawValue {
                 DispatchQueue.main.async {
                     self.onResolutionMessage?("当前镜头最高 \(actual.label)，切回主摄恢复 \(self.queueResolution.label)")
                 }
-                break
             }
         }
         refreshCapabilities(device: newDevice)
@@ -1506,7 +1579,34 @@ final class CameraManager: NSObject, ObservableObject {
         guard state == .running else { return }
         let clampedTarget = min(max(target, hasUltraWide && position == .back ? 0.5 : 1.0), 10)
         let wantUltraWide = clampedTarget < 0.8 && position == .back && hasUltraWide
+        // 录制中禁换物理镜头（样本尺寸突变会让 writer/
+        // movie 管线异常）；同镜头 1/2/5x 变焦照常
+        if isRecording, wantUltraWide != isUltraWideActive {
+            BootLog.write("setDisplayZoom lens switch blocked while recording target=\(clampedTarget)")
+            return
+        }
         if wantUltraWide == isUltraWideActive {
+            // 同镜头 1/2/5x 不换输入，但像素档可能已被
+            // 视频 format/上一镜头回退冲成 12MP：先在会话
+            // 队列核对尺寸、脱节即重申（FIFO 在 setZoom
+            // 的异步块之前），相符零开销不重配
+            sessionQueue.async {
+                guard !self.queueVideoMode, self.isConfigured,
+                      let device = self.device,
+                      self.session.outputs.contains(self.photoOutput)
+                else { return }
+                let cap = Self.tierCap(for: device)
+                let wanted = min(self.queueResolution.rawValue,
+                                 cap.rawValue)
+                if self.actualPhotoTier.rawValue != wanted
+                    || self.photoTierDimMismatch {
+                    self.session.beginConfiguration()
+                    self.applyPhotoTier(
+                        device: device, reason: "setDisplayZoom")
+                    self.session.commitConfiguration()
+                    self.updateMaxPhotoText()
+                }
+            }
             setZoom(isUltraWideActive ? clampedTarget / 0.5 : clampedTarget)
             return
         }
@@ -1586,18 +1686,27 @@ final class CameraManager: NSObject, ObservableObject {
         DispatchQueue.main.async {
             self.exposureBiasLimits = lower...upper
         }
-        if !force, abs(clamped - lastExposureApplied) < 0.01 {
+        // 油润 -0.3EV 只叠加到设备下发值：用户滑杆值
+        // queueExposureBias/发布值不变（滑杆不跳、切走
+        // 预设即恢复），EXIF 读 device 实际值如实含偏移。
+        // 手动 ISO/快门 custom 曝光时 setExposureTargetBias
+        // 本就不参与测光，偏移自然不生效，不强改手动值。
+        // 偏移只限照片模式：切视频/Live 原生管线不带
+        // -0.3（setPipelineMode 切模式时重下发撤销/恢复）
+        let deviceBias = min(max(clamped
+            + (queueOilyPreset && !queueVideoMode
+                ? Self.oilyExposureOffsetEV : 0),
+            lower), upper)
+        if !force, abs(deviceBias - lastExposureApplied) < 0.01 {
             publishExposureBias(clamped)
             return
         }
-        lastExposureApplied = clamped
+        lastExposureApplied = deviceBias
         do {
             try device.lockForConfiguration()
-            device.setExposureTargetBias(clamped) { [weak self] _ in
-                guard let self else { return }
-                self.publishExposureBias(device.exposureTargetBias)
-            }
+            device.setExposureTargetBias(deviceBias) { _ in }
             device.unlockForConfiguration()
+            BootLog.write("exposureBias user=\(clamped) device=\(deviceBias) oily=\(queueOilyPreset) video=\(queueVideoMode)")
         } catch {
             lastExposureApplied = .nan
             BootLog.write("applyExposureBias lock failed: \(error)")
@@ -1865,6 +1974,12 @@ final class CameraManager: NSObject, ObservableObject {
             // 会打断 Live 预录/翻转 Live 支持
             self.publishActualStabilization()
             BootLog.write("capture stabilization live=\(liveReady) photoLiveActive=\(self.photoLiveActiveStabilizationMode.rawValue) previewActive=\(self.videoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1)")
+            // 原生/油润/胶片采集口径明示：三者恒 .quality
+            // 最高融合不降档（降档曾致油润画质差一截）；
+            // 区别只在油润设备曝光 -0.3EV（见
+            // applyExposureBiasToDevice）与后处理去锐化
+            // （FilmProcessor originalMode&&!sharpening）。
+            BootLog.write("capture preset=\(self.queueOilyPreset ? "oily" : self.queueOriginalMode ? "native" : "film") tier=\(self.actualPhotoTier.label) pref=\(self.queueResolution.label) maxPhoto=\(self.photoOutput.maxPhotoDimensions.width)x\(self.photoOutput.maxPhotoDimensions.height) device=\(self.device?.deviceType.rawValue ?? "nil") zoom=\(self.queueDisplayZoom)")
             self.pendingLocation = captureLocation
             self.pendingCropAspect = aspect
             // RAW/ProRAW：raw 像素格式 + 处理后 HEVC 双路输出，编辑页用 RAW 重新影调。
@@ -2493,8 +2608,10 @@ extension CameraManager {
                     self.audioInput = nil
                 }
                 if let device = self.device {
-                    Self.applyFormat(to: device, photoOutput: self.photoOutput,
-                                     resolution: self.queueResolution)
+                    // 退视频必重申像素档（视频 format 已冲掉
+                    // maxPhotoDimensions）并同步 actualPhotoTier
+                    self.applyPhotoTier(device: device,
+                                        reason: "exitVideoMode")
                     self.refreshCapabilities(device: device)
                 }
                 self.applyConnectionSettings()
@@ -2524,6 +2641,9 @@ extension CameraManager {
                     self.videoPipelineReady = ready
                 }
             }
+            // 切模式重下发曝光：油润 -0.3 只在照片模式，
+            // 进视频撤销、回照片恢复
+            self.applyExposureBiasToDevice(force: true)
             if video {
                 self.publishPhotoFeatureState()
             } else if wasVideoPipeline {
@@ -3017,9 +3137,9 @@ extension CameraManager {
     /// 65535（-1 哨兵），物理焦距又写成等效值，相册底栏
     /// 显示「65535 mm」、镜头行只剩 localizedName 的
     /// 「Back Camera」。现三值分开：等效焦距取整 Int、
-    /// 物理焦距按镜头类型换算、镜头名按原生格式拼
-    /// 「iPhone 16 Pro back triple camera 6.765mm f/1.78」，
-    /// 相册据此映射「主相机 — 24 mm」。
+    /// 物理焦距按镜头类型换算、镜头名写中文
+    /// 「主摄像头 24mm f/1.78」（Fu 定版，相册原样显示，
+    /// 不再靠英文名映射）。
     ///
     /// 基础等效焦距由 format 水平 FOV 推算
     /// （18/tan(FOV/2)÷变焦），视频 format 有裁切 FOV
@@ -3040,45 +3160,44 @@ extension CameraManager {
             ? 18 / tan(fov * .pi / 360) / zoom : 0
         let isFront = device.position == .front
         let isUltraWide = device.deviceType == .builtInUltraWideCamera
-        let snapBase: Double = isFront ? 23 : isUltraWide ? 13 : 24
+        let isTelephotoDevice = device.deviceType
+            == .builtInTelephotoCamera
+        let snapBase: Double = isFront ? 23 : isUltraWide ? 13
+            : isTelephotoDevice ? 120 : 24
         let baseFocal35 = estimatedBase > 0
             && abs(estimatedBase - snapBase) <= snapBase * 0.22
             ? snapBase : estimatedBase
         let focal35 = baseFocal35 > 0
             ? min(max(Int((baseFocal35 * zoom).rounded()), 1), 400)
             : 0
-        let cropRatio = isFront ? 8.55 : isUltraWide ? 5.856 : 3.547
+        let cropRatio = isFront ? 8.55 : isUltraWide ? 5.856
+            : isTelephotoDevice ? 7.66 : 3.547
         let physicalFocal = baseFocal35 > 0
             ? baseFocal35 / cropRatio : 0
         let fNumber = Double(device.lensAperture)
-        // 原生式镜头名：机型 + 镜头组 + 物理焦距 + 光圈。
-        // Pro 机型后置三摄、非 Pro 后置双摄（单摄机型
-        // localizedName 兜底不冒充）；物理焦距/光圈任一
-        // 缺失时回退 localizedName，不拼半截假名。
-        let model = Self.deviceModelName()
-        var lens = device.localizedName
-        if physicalFocal > 0, fNumber > 0 {
-            let physicalText = String(
-                format: "%.3f", physicalFocal)
-                .replacingOccurrences(of: "0+$", with: "",
-                                      options: .regularExpression)
-                .replacingOccurrences(of: "\\.$", with: "",
-                                      options: .regularExpression)
+        // 中文镜头名（Fu 定版）：EXIF LensModel/视频
+        // lens_model 直接写「主摄像头 24mm f/1.78」式，
+        // 系统相册原样显示，不再写英文 back triple
+        // camera 让相册显示 Back Triple Camera。等效
+        // 焦距用镜头基础档（主 24/超广 13/前置 23/长焦
+        // 按基础推算），2/5x 数码变焦不改镜头名（有效
+        // 等效焦距另由 FocalLenIn35mmFilm 表达）；物理
+        // 焦距/光圈缺失时仍按镜头类型拼中文名，不回退
+        // 英文 localizedName。
+        let lensName = isFront ? "前置摄像头"
+            : isUltraWide ? "超广角摄像头"
+            : isTelephotoDevice ? "长焦摄像头" : "主摄像头"
+        let baseMM = baseFocal35 > 0
+            ? Int(baseFocal35.rounded()) : 0
+        var lens = lensName
+        if baseMM > 0 { lens += " \(baseMM)mm" }
+        if fNumber > 0 {
             let apertureText = String(format: "%.2f", fNumber)
                 .replacingOccurrences(of: "0+$", with: "",
                                       options: .regularExpression)
                 .replacingOccurrences(of: "\\.$", with: "",
                                       options: .regularExpression)
-            let group: String
-            if isFront {
-                group = "front TrueDepth camera"
-            } else if model.contains("Pro") {
-                group = "back triple camera"
-            } else {
-                group = "back dual camera"
-            }
-            lens = "\(model) \(group) \(physicalText)mm"
-                + " f/\(apertureText)"
+            lens += " f/\(apertureText)"
         }
         return (lens, focal35, physicalFocal, fNumber,
                 Double(device.iso),
@@ -3287,7 +3406,17 @@ extension CameraManager {
                               colorSpace: AVCaptureColorSpace) {
         writerQueue.async {
             guard self.writer120Pending == nil, self.writer120 == nil else {
-                BootLog.write("writer120 arm ignored: already active")
+                // 已有录制未收尾：明示并复位 UI，不让调用方
+                // 已置的 isRecording 假录（旧版只记日志）
+                BootLog.write("writer120 arm REJECTED already active pending=\(self.writer120Pending != nil) writer=\(self.writer120 != nil) finishing=\(self.writer120Finishing)")
+                try? FileManager.default.removeItem(at: url)
+                DispatchQueue.main.async {
+                    self.isRecording = false
+                    self.recordTimer?.invalidate()
+                    self.recordTimer = nil
+                    self.recordingSeconds = 0
+                    self.onVideoMessage?("上一段录制尚未结束，请稍候再录")
+                }
                 return
             }
             self.writer120Pending = (url, metadata, hdrMode, withAudio,
@@ -3298,9 +3427,12 @@ extension CameraManager {
             self.writer120Finishing = false
             self.writer120Frames = 0
             self.writer120Dropped = 0
+            self.writer120AudioFrames = 0
+            self.writer120Dims = CMVideoDimensions(width: 0, height: 0)
             self.writer120StartPTS = .invalid
             self.writer120LastPTS = .invalid
-            BootLog.write("writer120 armed hdrMode=\(hdrMode) audio=\(withAudio)")
+            self.writer120LastAudioPTS = .invalid
+            BootLog.write("writer120 arm ok hdrMode=\(hdrMode) audio=\(withAudio) rate=\(audioSampleRate) ch=\(audioChannels) metadata=\(metadata.count) file=\(url.lastPathComponent)")
         }
     }
 
@@ -3308,13 +3440,53 @@ extension CameraManager {
     /// 动态 HDR 元数据保留与 MovieFileOutput 路径同口径；
     /// 压缩期望帧率 120、码率按原生 4K120 量级（约
     /// 90Mbps），样本 PTS 原样写入即实时 120 轨道，
-    /// 不做任何重定时。失败清状态并明示，不假录。
+    /// 不做任何重定时。防御（4K120 闪退审计）：PTS 无效/
+    /// 尺寸异常/像素格式与 HDR 声明不符/音频参数越界/
+    /// metadata 无效项一律先拦截或降级，失败清状态并
+    /// toast 明示，绝不把非法参数喂给 startSession/
+    /// AVAssetWriterInput 抛 ObjC 异常闪退。
     private func makeWriter120(firstSample: CMSampleBuffer) -> Bool {
-        guard let pending = writer120Pending,
-              let formatDesc = CMSampleBufferGetFormatDescription(firstSample)
-        else { return false }
+        guard let pending = writer120Pending else {
+            BootLog.write("writer120 make skipped: no pending")
+            return false
+        }
+        let pts = CMSampleBufferGetPresentationTimeStamp(firstSample)
+        guard let formatDesc = CMSampleBufferGetFormatDescription(firstSample)
+        else {
+            BootLog.write("writer120 make FAIL no formatDescription pts=\(pts.seconds)")
+            failWriter120(message: "4K120 录制初始化失败，请重试")
+            return false
+        }
         let dims = CMVideoFormatDescriptionGetDimensions(formatDesc)
-        guard dims.width > 0, dims.height > 0 else { return false }
+        let subtype = CMFormatDescriptionGetMediaSubType(formatDesc)
+        BootLog.write("writer120 make begin dims=\(dims.width)x\(dims.height) subtype=\(subtype) pts=\(pts.seconds) ptsValid=\(pts.isValid) numeric=\(pts.isNumeric) hdrMode=\(pending.hdrMode) audio=\(pending.withAudio) samples=\(CMSampleBufferGetNumSamples(firstSample)) dataReady=\(CMSampleBufferDataIsReady(firstSample))")
+        // startSession(atSourceTime:) 喂 invalid/indefinite
+        // PTS 直接抛异常；尺寸奇数/超界 HEVC 设置与样本
+        // 不符 append 时抛异常。任一异常优雅失败不闪退。
+        guard pts.isValid, pts.isNumeric,
+              dims.width >= 16, dims.height >= 16,
+              dims.width <= 8192, dims.height <= 8192,
+              dims.width % 2 == 0, dims.height % 2 == 0,
+              CMSampleBufferGetNumSamples(firstSample) > 0,
+              CMSampleBufferDataIsReady(firstSample) else {
+            BootLog.write("writer120 make FAIL invalid first sample dims=\(dims.width)x\(dims.height) ptsValid=\(pts.isValid) numeric=\(pts.isNumeric)")
+            failWriter120(message: "4K120 录制初始化失败，请重试")
+            return false
+        }
+        // HDR 声明与样本像素格式对齐：声明 HLG/DV 却拿到
+        // 8-bit 420v（configureWriter120Output 目标格式
+        // 不可用时走系统默认）时，Main10/PreserveDynamic
+        // HDRMetadata 与样本不符是 startWriting/append
+        // 异常面——降级 SDR 设置如实录，不冒充 HDR。
+        let is10Bit = subtype
+            == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || subtype
+            == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        let effectiveHDR: VideoHDRMode =
+            pending.hdrMode != .sdr && !is10Bit ? .sdr : pending.hdrMode
+        if effectiveHDR != pending.hdrMode {
+            BootLog.write("writer120 HDR downgraded to SDR: subtype=\(subtype) not 10-bit")
+        }
         let writer: AVAssetWriter
         do {
             writer = try AVAssetWriter(outputURL: pending.url,
@@ -3343,11 +3515,11 @@ extension CameraManager {
             AVVideoWidthKey: Int(dims.width),
             AVVideoHeightKey: Int(dims.height),
         ]
-        if pending.hdrMode == .dolbyVision84 {
+        if effectiveHDR == .dolbyVision84 {
             settings[AVVideoProfileLevelKey] =
                 kVTProfileLevel_HEVC_Main10_AutoLevel as String
         }
-        if pending.hdrMode != .sdr {
+        if effectiveHDR != .sdr {
             settings[AVVideoColorPropertiesKey] = [
                 AVVideoColorPrimariesKey:
                     AVVideoColorPrimaries_ITU_R_2020,
@@ -3388,41 +3560,59 @@ extension CameraManager {
             sourceFormatHint: formatDesc)
         videoInput.expectsMediaDataInRealTime = true
         guard writer.canAdd(videoInput) else {
-            BootLog.write("writer120 canAdd video=false")
+            BootLog.write("writer120 canAdd video=false status=\(writer.status.rawValue) error=\(String(describing: writer.error))")
             failWriter120(message: "4K120 录制初始化失败，请重试")
             return false
         }
         writer.add(videoInput)
         var audioInput: AVAssetWriterInput?
         if pending.withAudio {
-            let input = AVAssetWriterInput(
-                mediaType: .audio, outputSettings: [
-                    AVFormatIDKey: kAudioFormatMPEG4AAC,
-                    AVSampleRateKey: pending.audioSampleRate,
-                    AVNumberOfChannelsKey: pending.audioChannels,
-                    AVEncoderBitRateKey: 128_000])
-            input.expectsMediaDataInRealTime = true
-            if writer.canAdd(input) {
-                writer.add(input)
-                audioInput = input
+            // AAC 参数钳制：采样率/声道越界的 outputSettings
+            // 会让 writer 初始化/append 抛异常，越界直接
+            // 无声录制不拖垮视频轨
+            let rate = pending.audioSampleRate
+            let channels = pending.audioChannels
+            if rate.isFinite, rate >= 8000, rate <= 96000,
+               channels >= 1, channels <= 2 {
+                let input = AVAssetWriterInput(
+                    mediaType: .audio, outputSettings: [
+                        AVFormatIDKey: kAudioFormatMPEG4AAC,
+                        AVSampleRateKey: rate,
+                        AVNumberOfChannelsKey: channels,
+                        AVEncoderBitRateKey: 128_000])
+                input.expectsMediaDataInRealTime = true
+                if writer.canAdd(input) {
+                    writer.add(input)
+                    audioInput = input
+                } else {
+                    BootLog.write("writer120 canAdd audio=false, silent")
+                }
             } else {
-                BootLog.write("writer120 canAdd audio=false, silent")
+                BootLog.write("writer120 audio settings invalid rate=\(rate) ch=\(channels), silent")
             }
         }
-        writer.metadata = pending.metadata
+        // metadata 只留有 identifier/key 且有值的项：
+        // 无效项喂 writer.metadata 可能抛异常
+        let validMetadata = pending.metadata.filter {
+            ($0.identifier != nil || $0.key != nil) && $0.value != nil
+        }
+        if validMetadata.count != pending.metadata.count {
+            BootLog.write("writer120 metadata filtered \(pending.metadata.count)->\(validMetadata.count)")
+        }
+        writer.metadata = validMetadata
         guard writer.startWriting() else {
-            BootLog.write("writer120 startWriting failed: \(String(describing: writer.error))")
+            BootLog.write("writer120 startWriting failed status=\(writer.status.rawValue) error=\(String(describing: writer.error))")
             failWriter120(message: "4K120 录制初始化失败，请重试")
             return false
         }
-        let pts = CMSampleBufferGetPresentationTimeStamp(firstSample)
         writer.startSession(atSourceTime: pts)
         writer120 = writer
         writer120VideoInput = videoInput
         writer120AudioInput = audioInput
         writer120Started = true
         writer120StartPTS = pts
-        BootLog.write("writer120 started \(dims.width)x\(dims.height) subtype=\(CMFormatDescriptionGetMediaSubType(formatDesc)) hdrMode=\(pending.hdrMode) audio=\(audioInput != nil) timescale=\(writer.movieTimeScale)")
+        writer120Dims = dims
+        BootLog.write("writer120 make ok started \(dims.width)x\(dims.height) subtype=\(subtype) hdrMode=\(effectiveHDR) audio=\(audioInput != nil) timescale=\(writer.movieTimeScale) status=\(writer.status.rawValue)")
         return true
     }
 
@@ -3431,22 +3621,66 @@ extension CameraManager {
         if writer120 == nil {
             guard makeWriter120(firstSample: sampleBuffer) else { return }
         }
-        guard let writer = writer120, let input = writer120VideoInput,
-              writer.status == .writing else { return }
+        guard let writer = writer120, let input = writer120VideoInput
+        else { return }
+        // writer 已失败/取消/完成：不再 append（抛异常面），
+        // 立即收尾保已录部分并 toast，不假录到用户停录
+        guard writer.status == .writing else {
+            BootLog.write("writer120 append abort status=\(writer.status.rawValue) frames=\(writer120Frames) error=\(String(describing: writer.error))")
+            finishWriter120(salvage: true)
+            return
+        }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        // PTS 无效/早于 session 起点/非单调、样本未就绪、
+        // 尺寸与首帧定版不符（录制中换镜头/旋转）：
+        // append 任一都会抛 ObjC 异常，逐帧拦截丢弃；
+        // 尺寸变化说明管线已变，收尾保已录部分。
+        guard pts.isValid, pts.isNumeric,
+              CMSampleBufferDataIsReady(sampleBuffer),
+              CMSampleBufferGetNumSamples(sampleBuffer) > 0,
+              CMTimeCompare(pts, writer120StartPTS) >= 0,
+              !writer120LastPTS.isValid
+                || CMTimeCompare(pts, writer120LastPTS) > 0 else {
+            writer120Dropped += 1
+            if writer120Dropped <= 3 || writer120Dropped % 120 == 0 {
+                BootLog.write("writer120 append drop invalid/nonmonotonic pts=\(pts.seconds) last=\(writer120LastPTS.seconds) dropped=\(writer120Dropped)")
+            }
+            return
+        }
+        if let desc = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            let dims = CMVideoFormatDescriptionGetDimensions(desc)
+            if dims.width != writer120Dims.width
+                || dims.height != writer120Dims.height {
+                BootLog.write("writer120 append abort dims changed \(writer120Dims.width)x\(writer120Dims.height)->\(dims.width)x\(dims.height) frames=\(writer120Frames)")
+                finishWriter120(salvage: true)
+                DispatchQueue.main.async {
+                    self.onVideoMessage?("录制中画面尺寸变化，已保存已录部分")
+                }
+                return
+            }
+        } else {
+            writer120Dropped += 1
+            return
+        }
         // 背压丢帧不排队：编码跟不上时丢帧保实时性，
         // 轨道时长仍按 PTS 走，不变成慢动作
         guard input.isReadyForMoreMediaData else {
             writer120Dropped += 1
+            if writer120Dropped % 240 == 0 {
+                BootLog.write("writer120 append backpressure dropped=\(writer120Dropped) frames=\(writer120Frames)")
+            }
             return
         }
         if input.append(sampleBuffer) {
             writer120Frames += 1
-            writer120LastPTS =
-                CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            writer120LastPTS = pts
+            if writer120Frames == 1 || writer120Frames % 600 == 0 {
+                BootLog.write("writer120 append ok frames=\(writer120Frames) dropped=\(writer120Dropped) pts=\(pts.seconds) status=\(writer.status.rawValue)")
+            }
         } else {
             writer120Dropped += 1
-            if writer.status == .failed {
-                BootLog.write("writer120 append failed: \(String(describing: writer.error))")
+            BootLog.write("writer120 append returned false status=\(writer.status.rawValue) frames=\(writer120Frames) error=\(String(describing: writer.error))")
+            if writer.status == .failed || writer.status == .cancelled {
                 finishWriter120(salvage: true)
             }
         }
@@ -3454,18 +3688,47 @@ extension CameraManager {
 
     private func appendWriter120Audio(_ sampleBuffer: CMSampleBuffer) {
         guard writer120Started, !writer120Finishing,
-              let writer = writer120, let input = writer120AudioInput,
-              writer.status == .writing,
-              input.isReadyForMoreMediaData else { return }
+              let writer = writer120, let input = writer120AudioInput
+        else { return }
+        guard writer.status == .writing else {
+            BootLog.write("writer120 audio append abort status=\(writer.status.rawValue) audioFrames=\(writer120AudioFrames) error=\(String(describing: writer.error))")
+            finishWriter120(salvage: true)
+            return
+        }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard CMTimeCompare(pts, writer120StartPTS) >= 0 else { return }
-        _ = input.append(sampleBuffer)
+        // 音频同视频：PTS 无效/早于起点/非单调/未就绪
+        // 一律丢弃不 append；背压丢弃不排队
+        guard pts.isValid, pts.isNumeric,
+              CMSampleBufferDataIsReady(sampleBuffer),
+              CMSampleBufferGetNumSamples(sampleBuffer) > 0,
+              CMTimeCompare(pts, writer120StartPTS) >= 0,
+              !writer120LastAudioPTS.isValid
+                || CMTimeCompare(pts, writer120LastAudioPTS) > 0,
+              input.isReadyForMoreMediaData else { return }
+        if input.append(sampleBuffer) {
+            writer120AudioFrames += 1
+            writer120LastAudioPTS = pts
+            if writer120AudioFrames == 1 {
+                BootLog.write("writer120 audio append ok first pts=\(pts.seconds)")
+            }
+        } else {
+            BootLog.write("writer120 audio append returned false status=\(writer.status.rawValue) audioFrames=\(writer120AudioFrames) error=\(String(describing: writer.error))")
+            if writer.status == .failed || writer.status == .cancelled {
+                finishWriter120(salvage: true)
+            }
+        }
     }
 
-    /// writer 失败清场（writerQueue）：删残片、UI 复位明示
+    /// writer 失败清场（writerQueue）：删残片、UI 复位明示。
+    /// cancelWriting 只对 writing/unknown 状态调用，
+    /// 已完成/已取消再 cancel 是异常面。
     private func failWriter120(message: String) {
         let url = writer120URL
-        writer120?.cancelWriting()
+        if let writer = writer120,
+           writer.status == .writing || writer.status == .unknown {
+            writer.cancelWriting()
+        }
+        BootLog.write("writer120 fail message=\(message) frames=\(writer120Frames) dropped=\(writer120Dropped) audioFrames=\(writer120AudioFrames) status=\(writer120?.status.rawValue ?? -1)")
         writer120 = nil
         writer120VideoInput = nil
         writer120AudioInput = nil
@@ -3473,6 +3736,8 @@ extension CameraManager {
         writer120URL = nil
         writer120Started = false
         writer120Finishing = false
+        writer120Dims = CMVideoDimensions(width: 0, height: 0)
+        writer120LastAudioPTS = .invalid
         if let url { try? FileManager.default.removeItem(at: url) }
         DispatchQueue.main.async {
             self.isRecording = false
@@ -3485,28 +3750,63 @@ extension CameraManager {
 
     /// 停录收尾（writerQueue）：帧数/时长/实际 fps 记
     /// BootLog 供真机核对实时 120；成片走与 movie 相同
-    /// 的保存链（相册权限/空文件校验一致）。
+    /// 的保存链（相册权限/空文件校验一致）。writer 已
+    /// 失败时不 markAsFinished/finishWriting（异常面），
+    /// 直接走保存链尝试保住部分文件并 toast。
     private func finishWriter120(salvage: Bool = false) {
         guard writer120Pending != nil || writer120 != nil,
-              !writer120Finishing else { return }
+              !writer120Finishing else {
+            BootLog.write("writer120 finish ignored pending=\(writer120Pending != nil) writer=\(writer120 != nil) finishing=\(writer120Finishing)")
+            return
+        }
         writer120Finishing = true
+        BootLog.write("writer120 finish begin salvage=\(salvage) frames=\(writer120Frames) dropped=\(writer120Dropped) audioFrames=\(writer120AudioFrames) status=\(writer120?.status.rawValue ?? -1)")
         guard let writer = writer120, let url = writer120URL,
               writer120Frames > 0 else {
             BootLog.write("writer120 finish no frames salvage=\(salvage)")
             failWriter120(message: "录制失败，请重试")
             return
         }
-        writer120VideoInput?.markAsFinished()
-        writer120AudioInput?.markAsFinished()
         let frames = writer120Frames
         let dropped = writer120Dropped
         let duration = writer120LastPTS.isValid
             && writer120StartPTS.isValid
             ? CMTimeSubtract(writer120LastPTS, writer120StartPTS).seconds
             : 0
+        guard writer.status == .writing else {
+            let status = writer.status
+            let error = writer.error
+            BootLog.write("writer120 finish writer not writing status=\(status.rawValue) frames=\(frames) error=\(String(describing: error)), salvage save")
+            writer120 = nil
+            writer120VideoInput = nil
+            writer120AudioInput = nil
+            writer120Pending = nil
+            writer120URL = nil
+            writer120Started = false
+            writer120Finishing = false
+            writer120Dims = CMVideoDimensions(width: 0, height: 0)
+            writer120LastAudioPTS = .invalid
+            DispatchQueue.main.async {
+                self.isRecording = false
+                self.recordTimer?.invalidate()
+                self.recordTimer = nil
+                self.recordingSeconds = 0
+                self.onVideoMessage?("录制中断，正在保存已录部分")
+            }
+            saveRecordedVideo(url: url,
+                              error: error ?? NSError(
+                                domain: "LumenFilm.Writer120",
+                                code: status.rawValue))
+            return
+        }
+        writer120VideoInput?.markAsFinished()
+        writer120AudioInput?.markAsFinished()
         writer.finishWriting {
             let status = writer.status
             let error = writer.error
+            // 状态先在 writerQueue 清干净再保存/UI 复位：
+            // 旧版异步清状态，保存期间新录制 arm 会撞上
+            // 未清的 pending 被拒
             self.writerQueue.async {
                 self.writer120 = nil
                 self.writer120VideoInput = nil
@@ -3515,19 +3815,22 @@ extension CameraManager {
                 self.writer120URL = nil
                 self.writer120Started = false
                 self.writer120Finishing = false
-            }
-            let fps = duration > 0 ? Double(frames) / duration : 0
-            BootLog.write("writer120 finished status=\(status.rawValue) frames=\(frames) dropped=\(dropped) duration=\(duration) fps=\(fps) error=\(String(describing: error))")
-            DispatchQueue.main.async {
-                self.isRecording = false
-                self.recordTimer?.invalidate()
-                self.recordTimer = nil
-                self.recordingSeconds = 0
-            }
-            if status == .completed {
-                self.saveRecordedVideo(url: url, error: nil)
-            } else {
-                self.saveRecordedVideo(url: url, error: error)
+                self.writer120Dims = CMVideoDimensions(width: 0, height: 0)
+                self.writer120LastAudioPTS = .invalid
+                let fps = duration > 0 ? Double(frames) / duration : 0
+                BootLog.write("writer120 finished status=\(status.rawValue) frames=\(frames) dropped=\(dropped) duration=\(duration) fps=\(fps) error=\(String(describing: error))")
+                DispatchQueue.main.async {
+                    self.isRecording = false
+                    self.recordTimer?.invalidate()
+                    self.recordTimer = nil
+                    self.recordingSeconds = 0
+                    if status != .completed {
+                        self.onVideoMessage?("录制中断，正在保存已录部分")
+                    }
+                }
+                self.saveRecordedVideo(
+                    url: url,
+                    error: status == .completed ? nil : error)
             }
         }
     }
@@ -3945,7 +4248,7 @@ extension CameraManager {
         liveFilterLock.unlock()
         guard let stock else { return nil }
         return adj.originalMode
-            ? "原片"
+            ? (adj.sharpeningEnabled ? "原生" : "油润直出")
             : "\(stock.cameraName) · \(stock.name)"
                 + " · 强度 \(Int((adj.strength * 100).rounded()))%"
     }

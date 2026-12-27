@@ -53,6 +53,8 @@ struct EditView: View {
     /// 捏合/平移每帧不重算整个编辑页；这里只记放大与否，
     /// 供渲染升采样判断）
     @State private var editZoomed = false
+    /// 首帧渲染失败重试次数（上限 2，防无限重试耗电）
+    @State private var renderFailureRetries = 0
 
     init(capture: CapturedPhoto, cubeCache: [String: CubeLUT],
          stock: FilmStock, adj: FilmAdjustments) {
@@ -186,6 +188,13 @@ struct EditView: View {
         .appAppearance()
         .buttonStyle(TapPressButtonStyle())
         .onAppear { scheduleRender() }
+        // 首帧兜底：onAppear 时机/首渲染被丢弃时，task 再确保
+        // 一次——先垫一张底图预览（非空白），胶片渲染随后覆盖；
+        // 旧版首进编辑页空白、点一下才出图（3b）
+        .task {
+            scheduleRender()
+            seedPreviewIfNeeded()
+        }
         .onDisappear {
             // 取消/退出清理 live-edit- 临时配对视频（P0）；
             // 保存进行中不删（后台保存还在复制它），
@@ -220,6 +229,7 @@ struct EditView: View {
                 .frame(maxWidth: 140)
                 .id(showsPalette && panelTab == .style ? "自定义" : panelTab.label)
                 .transition(.opacity)
+                .allowsHitTesting(false)
             HStack {
                 Button {
                     if showsPalette && panelTab == .style {
@@ -282,11 +292,16 @@ struct EditView: View {
                                 .foregroundStyle(Color.appPrimaryText)
                                 .frame(width: 32, height: 32)
                                 .liquidGlass(cornerRadius: 999, interactive: true)
+                                // 热区扩到 44：图标字形外透明圈也可点
+                                .frame(width: 44, height: 44)
+                                .contentShape(Circle())
                         }
                         .padding(8)
                         .accessibilityLabel("返回风格列表")
                     }
-                    .gesture(DragGesture(minimumDistance: 30).onEnded { value in
+                    // simultaneous：父级下滑手势不抢子按钮单点
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 30).onEnded { value in
                         if value.translation.height > 50,
                            value.translation.height > abs(value.translation.width) {
                             withAnimation(.tapSelect) { showsPalette = false }
@@ -416,6 +431,7 @@ struct EditView: View {
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .liquidGlass(cornerRadius: 999)
                 .padding(8)
+                .allowsHitTesting(false)
         }
         .overlay(alignment: .top) {
             if let toast {
@@ -426,6 +442,7 @@ struct EditView: View {
                     .liquidGlass(cornerRadius: 999)
                     // 提示语在固定顶栏下方，不遮挡取消/保存
                 .padding(.horizontal, 16).padding(.top, 12)
+                .allowsHitTesting(false)
             }
         }
     }
@@ -484,6 +501,7 @@ struct EditView: View {
                     .lineLimit(1)
                     .padding(.horizontal, 16).padding(.vertical, 8)
                     .liquidGlass(cornerRadius: 999, interactive: true)
+                    .contentShape(Capsule())
             }
             .foregroundStyle(Color.sunset)
             .frame(height: 36)
@@ -574,10 +592,45 @@ struct EditView: View {
                 // 只认最新一代：拖动中途的旧帧不覆盖新画面
                 if generation == renderGeneration, let ui {
                     previewImage = ui
+                    renderFailureRetries = 0
                 }
                 if renderPending {
                     renderPending = false
                     scheduleRender()
+                } else if previewImage == nil {
+                    // 首帧被旧代丢弃/渲染出空图且无人补排：
+                    // 立即补渲染，绝不留空白等用户点按（3b）；
+                    // 空图失败最多重试 2 次防死循环
+                    if ui == nil {
+                        renderFailureRetries += 1
+                        guard renderFailureRetries <= 2 else { return }
+                        lastRenderAdj = nil
+                    }
+                    scheduleRender()
+                }
+            }
+        }
+    }
+
+    /// 首帧垫图：底图降采样直出（无胶片效果），只在预览
+    /// 仍为空时写入，胶片首渲染一到即覆盖——进编辑页
+    /// 第一眼有图，不等整条处理管线（3b）
+    private func seedPreviewIfNeeded() {
+        guard previewImage == nil else { return }
+        let base = baseImage
+        Task.detached(priority: .userInitiated) {
+            var image = base
+            if image.extent.width > 900 {
+                let scale = 900 / image.extent.width
+                image = image.transformed(
+                    by: CGAffineTransform(scaleX: scale, y: scale))
+            }
+            let ui = FilmProcessor.shared.context.createCGImage(
+                image, from: image.extent)
+                .map { UIImage(cgImage: $0) }
+            await MainActor.run {
+                if previewImage == nil, let ui {
+                    previewImage = ui
                 }
             }
         }
@@ -1058,8 +1111,6 @@ struct AlbumView: View {
             .padding(.top, 10).padding(.bottom, 12)
             .offset(y: albumPullOffset * 0.4)
         }
-        .contentShape(Rectangle())
-        .simultaneousGesture(albumPullDownGesture)
         .appAppearance()
         .buttonStyle(TapPressButtonStyle())
         // 多选模式/选中数切换平滑过渡，不生硬跳变
@@ -1118,6 +1169,7 @@ struct AlbumView: View {
                         .lineLimit(1)
                         .frame(width: 64, height: 38)
                         .liquidGlass(cornerRadius: 999, interactive: true)
+                        .contentShape(Capsule())
                 }
                 .disabled(isExportingBatch)
                 .accessibilityLabel("取消多选")
@@ -1139,6 +1191,7 @@ struct AlbumView: View {
                         .lineLimit(1)
                         .frame(width: 76, height: 38)
                         .liquidGlass(cornerRadius: 999, interactive: true)
+                        .contentShape(Capsule())
                 }
                 .disabled(isExportingBatch || items.isEmpty)
                 .accessibilityLabel(allSelected ? "取消全选" : "全选")
@@ -1150,6 +1203,8 @@ struct AlbumView: View {
                         .font(.system(size: 15, weight: .bold)).foregroundStyle(Color.appPrimaryText)
                         .frame(width: 38, height: 38)
                         .liquidGlass(cornerRadius: 999, interactive: true)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
                 .accessibilityLabel("关闭相册")
                 VStack(alignment: .leading, spacing: 2) {
@@ -1172,6 +1227,8 @@ struct AlbumView: View {
                     }
                     .frame(width: 38, height: 38)
                     .liquidGlass(cornerRadius: 999, interactive: true)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
                 }
                 .disabled(isImporting)
                 .accessibilityLabel("导入系统照片到 APP 相册加滤镜")
@@ -1183,13 +1240,14 @@ struct AlbumView: View {
                         .lineLimit(1)
                         .frame(width: 64, height: 38)
                         .liquidGlass(cornerRadius: 999, interactive: true)
+                        .contentShape(Capsule())
                 }
                 .disabled(isLoading || items.isEmpty)
                 .opacity(isLoading || items.isEmpty ? 0.4 : 1)
                 .accessibilityLabel("选择多张照片批量导出或删除")
             }
         }
-        .frame(height: 38)
+        .frame(height: 44)
         .padding(.horizontal, 16)
     }
 
@@ -1204,6 +1262,7 @@ struct AlbumView: View {
                 .font(.headline).foregroundStyle(.red)
                 .frame(width: 104, height: 50)
                 .liquidGlass(cornerRadius: 999, interactive: true)
+                .contentShape(Capsule())
         }
         .disabled(isExportingBatch || selectedPaths.isEmpty)
         .opacity(selectedPaths.isEmpty ? 0.4 : 1)
@@ -1231,6 +1290,7 @@ struct AlbumView: View {
             .frame(maxWidth: .infinity)
             .frame(height: 50)
             .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
+            .contentShape(Capsule())
         }
         .disabled(isExportingBatch || selectedPaths.isEmpty)
         .opacity(selectedPaths.isEmpty && !isExportingBatch ? 0.4 : 1)
@@ -1381,9 +1441,12 @@ struct AlbumView: View {
             .scrollDisabled(dragSelecting)
             .gesture(dragSelectGesture(proxy: proxy))
             }
-            // 网格下方空白区也属 ScrollView 区域，下拉手势可达
+            // 网格下方空白区也属 ScrollView 区域，下拉手势可达；
+            // 下拉返回只挂网格区：顶栏/底栏按钮不再被祖先
+            // DragGesture 抢单点（旧版挂根视图+整屏 contentShape）
             .background(Color.black)
             .contentShape(Rectangle())
+            .simultaneousGesture(albumPullDownGesture)
         }
     }
 
@@ -1686,6 +1749,7 @@ private struct AlbumThumbnailView: View, Equatable {
                         // 模糊是网格滚动掉帧大户，实色视觉几乎无差
                         .background(.black.opacity(0.45), in: Capsule())
                         .padding(5)
+                        .allowsHitTesting(false)
                 }
             }
             .overlay(alignment: .topTrailing) {
@@ -1919,6 +1983,13 @@ private struct PhotoViewerView: View {
         }
     }
 
+    private var infoFilterLabel: String {
+        guard let info else { return "读取信息…" }
+        return info.filterName
+            ?? (info.isVideo ? "视频（原始录制）"
+                             : "滤镜未记录（旧照片）")
+    }
+
     /// 信息卡（统一版式，照片/Live/视频同一套行序，左右滑
     /// 对比时不跳版）：滤镜名置顶 + 类型徽标行（LIVE/RAW/
     /// HDR/视频），下方固定行 类型/文件/尺寸/时间/参数/设备/
@@ -1928,9 +1999,9 @@ private struct PhotoViewerView: View {
             Spacer()
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Label(info?.filterName
-                          ?? (info?.isVideo == true
-                              ? "视频（原始录制）" : "滤镜未记录（旧照片）"),
+                    // 加载中不误报「滤镜未记录」；原生照片的
+                    // 「原生」判定在 PhotoInfo.fillPhoto（9/10）
+                    Label(infoFilterLabel,
                           systemImage: "camera.filters")
                         .font(.headline).foregroundStyle(Color.appPrimaryText)
                         .lineLimit(2)
@@ -1943,6 +2014,10 @@ private struct PhotoViewerView: View {
                             .foregroundStyle(Color.appPrimaryText)
                             .frame(width: 32, height: 32)
                             .liquidGlass(cornerRadius: 999, interactive: true)
+                            // 热区扩到 44 全圆：旧版只有 × 字形
+                            // 可点，点圆圈边缘无反应（item 2）
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
                     }
                     .accessibilityLabel("关闭信息")
                 }
@@ -1985,7 +2060,12 @@ private struct PhotoViewerView: View {
             .liquidGlass(cornerRadius: 28)
             .padding(.horizontal, 14)
             .padding(.bottom, 14)
-            .gesture(DragGesture(minimumDistance: 24).onEnded { value in
+            .contentShape(RoundedRectangle(cornerRadius: 28,
+                                           style: .continuous))
+            // simultaneous：卡片下滑关闭手势不抢 X 单点
+            // （旧版 .gesture 挂整卡，X 点按被拖动手势吞）
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24).onEnded { value in
                 if value.translation.height > 50 { showInfo = false }
             })
         }
@@ -2023,6 +2103,10 @@ private struct PhotoViewerView: View {
                         .foregroundStyle(Color.appPrimaryText)
                         .frame(width: 40, height: 40)
                         .liquidGlass(cornerRadius: 999, interactive: true)
+                        // 热区 44 全圆（旧版仅字形可点，单点
+                        // 圆圈边缘落到图片手势上无反应）
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
                 .accessibilityLabel("返回相册")
                 Spacer()
@@ -2034,6 +2118,10 @@ private struct PhotoViewerView: View {
                         .foregroundStyle(Color.appPrimaryText)
                         .frame(width: 40, height: 40)
                         .liquidGlass(cornerRadius: 999, interactive: true)
+                        // 热区 44 全圆（旧版仅字形可点，单点
+                        // 圆圈边缘落到图片手势上无反应）
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
                 .accessibilityLabel("照片信息（也可上滑打开）")
                 Button(role: .destructive) {
@@ -2046,6 +2134,10 @@ private struct PhotoViewerView: View {
                         .foregroundStyle(.red)
                         .frame(width: 40, height: 40)
                         .liquidGlass(cornerRadius: 999, interactive: true)
+                        // 热区 44 全圆（旧版仅字形可点，单点
+                        // 圆圈边缘落到图片手势上无反应）
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
                 .disabled(currentURL == nil)
                 .accessibilityLabel("删除这张照片")
@@ -2055,6 +2147,7 @@ private struct PhotoViewerView: View {
                         .foregroundStyle(Color.appPrimaryText)
                         .padding(.horizontal, 10).padding(.vertical, 5)
                         .liquidGlass(cornerRadius: 999)
+                        .allowsHitTesting(false)
                         .accessibilityLabel("第 \(currentIndex + 1) 张，共 \(urls.count) 张")
                 }
             }
@@ -2065,6 +2158,7 @@ private struct PhotoViewerView: View {
                     .lineLimit(2).multilineTextAlignment(.center)
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .liquidGlass(cornerRadius: 999)
+                    .allowsHitTesting(false)
                     .padding(.bottom, 10)
             }
             HStack {
@@ -2082,6 +2176,7 @@ private struct PhotoViewerView: View {
                     }
                     .padding(.horizontal, 22).padding(.vertical, 13)
                     .liquidGlass(cornerRadius: 999, interactive: true)
+                    .contentShape(Capsule())
                 }
                 .disabled(isExporting || currentURL == nil)
                 .accessibilityLabel("保存")
@@ -2093,6 +2188,7 @@ private struct PhotoViewerView: View {
                         .font(.headline).foregroundStyle(.black)
                         .padding(.horizontal, 30).padding(.vertical, 13)
                         .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
+                        .contentShape(Capsule())
                 }
                 .disabled(currentURL == nil)
                 .accessibilityLabel("编辑这张照片")
@@ -2180,12 +2276,18 @@ private struct PhotoViewerPage: View, Equatable {
                         .scaleEffect(scale)
                         .offset(x: offset.width,
                                 y: offset.height + dismissOffset)
+                        // 整框（含黑边）都是手势区，上滑/下滑
+                        // 从黑边起手也认；chrome 按钮在上层
+                        // 且热区完整，单点优先于本页手势
+                        .contentShape(Rectangle())
                         .simultaneousGesture(dragGesture(
                             container: geo.size, image: image))
                         .simultaneousGesture(magnificationGesture(
                             container: geo.size, image: image))
                         .onTapGesture(count: 2) { toggleZoom() }
-                        .gesture(livePressGesture)
+                        // simultaneous：长按 Live 不再以独占
+                        // .gesture 压住分页/下滑/按钮单点
+                        .simultaneousGesture(livePressGesture)
                     // Live 播放层盖在静图上但不吃手势：下滑关闭/
                     // 横滑分页/松手停止全部穿透到静图手势
                     if livePlaying, let livePlayer {
@@ -2497,7 +2599,23 @@ struct PhotoInfo {
                                   fileSize: Int) {
         info.hasHDR = PhotoSaver.hasGainMap(source)
         let shot = PhotoSaver.shootingInfo(from: source)
-        info.filterName = shot.filterName
+        // 原生判定（9/10）：写了「原片」或无滤镜名但有
+        // 拍摄元数据（设备/镜头/参数/时间任一）= 原生无
+        // 模拟，不再误报「滤镜未记录（旧照片）」；两者皆
+        // 无才是真旧照片。导入的系统原图同理显示原生。
+        let recorded = shot.filterName?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasMetadata = shot.make != nil || shot.model != nil
+            || shot.lensModel != nil
+            || !shot.summaryLine.isEmpty
+            || shot.dateTimeOriginal != nil
+        if recorded == "原片" || recorded == "原生" {
+            info.filterName = "原生"
+        } else if let recorded, !recorded.isEmpty {
+            info.filterName = recorded
+        } else {
+            info.filterName = hasMetadata ? "原生" : nil
+        }
         var sizeParts: [String] = []
         if let w = shot.pixelWidth, let h = shot.pixelHeight,
            w > 0, h > 0 {
@@ -2514,7 +2632,7 @@ struct PhotoInfo {
         info.paramsText = shot.summaryLine.isEmpty
             ? nil : shot.summaryLine
         info.deviceText = shot.cameraLine.isEmpty
-            ? nil : shot.cameraLine
+            ? nil : Self.localizedDevice(shot.cameraLine)
         if let lat = shot.latitude, let lon = shot.longitude {
             info.gpsText = String(format: "%.5f, %.5f", lat, lon)
         }
@@ -2565,7 +2683,8 @@ struct PhotoInfo {
                 }
             }
             if !deviceParts.isEmpty {
-                info.deviceText = deviceParts.joined(separator: " ")
+                info.deviceText = Self.localizedDevice(
+                    deviceParts.joined(separator: " "))
             }
         }
     }
@@ -2593,6 +2712,31 @@ struct PhotoInfo {
             }
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// 设备/镜头行中文化（10）：EXIF LensModel 英文镜头名
+    /// （如 iPhone 16 Pro back triple camera 6.765mm f/1.78）
+    /// 显示为中文镜头名，长词组优先替换、大小写不敏感，
+    /// 机型/焦距/光圈原样保留
+    private static func localizedDevice(_ text: String) -> String {
+        var result = text
+        let pairs: [(String, String)] = [
+            ("back triple camera", "主摄像头"),
+            ("back dual camera", "主摄像头"),
+            ("back ultra wide camera", "超广角摄像头"),
+            ("back telephoto camera", "长焦摄像头"),
+            ("back wide camera", "主摄像头"),
+            ("back camera", "主摄像头"),
+            ("front camera", "前置摄像头"),
+            ("ultra wide camera", "超广角摄像头"),
+            ("telephoto camera", "长焦摄像头"),
+        ]
+        for (english, chinese) in pairs {
+            result = result.replacingOccurrences(
+                of: english, with: chinese,
+                options: .caseInsensitive)
+        }
+        return result
     }
 
     private static func formatDate(_ date: Date) -> String {
