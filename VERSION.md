@@ -104,6 +104,21 @@
 73. Live 偶发闪退：音频 writer 参数取源样本真实采样率/声道（写死 44.1k 不匹配 append 抛异常），片段 pts 严格递增。
 74. Live 震动加强：长按触发点确认在快门手势 0.4 秒任务内，开始/结束双弹跳改 medium 系统震动。
 
+续批十（同 1.0.1，Fu 2026-12-28 01:50 反馈，待冒烟+真机）：
+75. 视频 HDR/杜比视界：format 统一评分（帧率包含>尺寸精确>HDR），HDR 能力认 HLG 色彩空间或 isVideoHDRSupported 任一，420 白名单放宽、422 仍排除；录制设置按 Apple Dolby Vision 文档下发 HEVC Main10+Rec.2020/HLG 色彩属性+HDR 元数据自动插入（逐键查 supportedOutputSettingsKeys），不再只下发 codec 编成 8-bit SDR。
+76. 4K120 不再慢动作：旧评分尺寸权重压过帧率选到 4K30 format，现帧率区间真包含为第一优先级；帧时长精确 timescale 1/120，压缩设置带期望源帧率。
+77. 元数据对齐原生：机型写营销名（iPhone 16 Pro）不再写 iPhone17,1，视频加 QuickTime 原生键 make/model/software/camera.lens_model/focal_length.35mm_equivalent，相册显示主相机/等效焦距；静图 EXIF Model 同步。
+78. Live 偶发闪退深挖：合成期间暂停环形编码（共享 CIContext 并发渲染嫌疑）、静图物化拷贝防像素缓冲回收、音频 timing 条目数按源样本+pts 严格递增+等 writer 就绪再 append、writer 失败即停 append。
+79. Live 震动改策略（Fu 定版）：touch down 即震（ButtonStyle isPressed 上报，不依赖 DragGesture 与 Button 手势竞争），长按触发合成后定时双震收尾。
+80. AI 构图仅研究记录（docs/ai-composition-research.md），未加功能。
+
+续批十一（同 1.0.1，GPT 源码审查 P0/P1，待冒烟+真机）：
+81. Live 后 1.5 秒帧不再被阻断：按下时不关环形门控，+1.55 秒冻结快照后才关门控合成；静图按下瞬间物化拷贝；环形间隔 0.04→1/30 真 30fps；writer/pool/timing/copy 错误全记 BootLog。
+82. still-image-time 改独立定时元数据轨道（AVAssetWriterInputMetadataAdaptor，mdta 标识、值 -1、PTS=按下偏移），顶层同名项删除，导出透传保留定时轨道。
+83. 4K120 帧率硬筛选：区间不包含目标 fps 的 format 直接出局，无合格者 supported=false 明示且录制拦截，不静默降级冒充。
+84. HDR 模式拆分 SDR/HLG/Dolby Vision 8.4：声明 HLG 须 format 真支持 HLG_BT2020，DV 还须 10-bit，isVideoHDRSupported 单独为真不声明；HDR 元数据插入只给 DV。
+85. Live 震动 sensoryFeedback 与 generator 双路触发（设置开关控制），按下即震。
+
 ## 1.0.0（初版，此前全部修改合并去重）
 
 原 1.0.1 大批次、1.0.2 全批优化、1.0.3 界面收尾及各续批的修改内容重复合并如下，只记最终形态。
