@@ -186,7 +186,7 @@ struct ContentView: View {
 
     /// 段 1：生命周期（出现/导入/直方图任务/消失）
     private var lifecycleView: some View {
-        presentedView
+        AnyView(presentedView)
             .onAppear { handleAppear() }
             .onChange(of: captureMode) { _, mode in
                 // 进 Live 先预热震动引擎，按下即震不被吞
@@ -310,7 +310,13 @@ struct ContentView: View {
 
     /// 修饰符链拆分：呈现层（sheet / 全屏编辑）
     private var presentedView: some View {
-        mainScene
+        // 续批六十二：AnyView 类型擦除拆层。1.0.3 六点面板闪退
+        // 崩溃日志为 EXC_BAD_ACCESS 栈保护、主线程 67 帧
+        // decodeMangledType/decodeGenericArgs 递归——不是业务递归，
+        // 是整棵 some View 泛型类型嵌套过深，首次打开面板实例化
+        // 类型元数据时解码栈溢出。主场景/面板/面板子区一律擦除
+        // 为 AnyView 断开泛型嵌套，功能与动画不变。
+        AnyView(mainScene)
         .fullScreenCover(isPresented: $showAlbum) {
             AlbumView(cubeCache: cubeCache, stock: stock, adj: adj)
                 .pageEntrance()
@@ -367,12 +373,12 @@ struct ContentView: View {
                 GeometryReader { geo in
                     VStack(spacing: 0) {
                         // 层级淡化：一级菜单（顶栏/底部）被二级面板压住时淡化
-                        topBar
+                        AnyView(topBar)
                             .opacity(showFilmDrawer || showControlPanel || showGuide ? 0.3 : 1)
                             .allowsHitTesting(!(showFilmDrawer || showControlPanel || showGuide))
-                        preview(width: geo.size.width,
-                                height: max(240, geo.size.height - 58 - 156))
-                        bottomControls
+                        AnyView(preview(width: geo.size.width,
+                                height: max(240, geo.size.height - 58 - 156)))
+                        AnyView(bottomControls)
                             .opacity(anyPanelOpen ? 0 : 1)
                             .allowsHitTesting(!anyPanelOpen)
                     }
@@ -406,25 +412,25 @@ struct ContentView: View {
 
     @ViewBuilder private var panelOverlays: some View {
         if let topMenu {
-            topMenuPanel(topMenu)
+            AnyView(topMenuPanel(topMenu))
                 .transition(.menuDrop)
                 .zIndex(7)
         }
 
         if showFilmDrawer {
-            filmDrawer
+            AnyView(filmDrawer)
                 .transition(.panelRise)
                 .zIndex(5)
         }
 
         if showControlPanel {
-            controlPanel
+            AnyView(controlPanel)
                 .transition(.panelRise)
                 .zIndex(6)
         }
 
         if showGuide {
-            guideOverlay
+            AnyView(guideOverlay)
                 .transition(.fadeScale)
                 .zIndex(10)
         }
@@ -2676,7 +2682,7 @@ struct ContentView: View {
                 // 抽屉内滚动看风格不再误触发收起
                 VStack(spacing: 14) {
                     Capsule().fill(Color.appFill.opacity(0.35)).frame(width: 44, height: 5)
-                    filmDrawerHeader
+                    AnyView(filmDrawerHeader)
                 }
                 .contentShape(Rectangle())
                 .simultaneousGesture(swipeDownToDismiss {
@@ -2684,7 +2690,7 @@ struct ContentView: View {
                         withAnimation(glassSpring) { drawerShowsPalette = false }
                     } else { closeFilmDrawer() }
                 })
-                filmDrawerContent
+                AnyView(filmDrawerContent)
             }
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 18)
@@ -2781,12 +2787,12 @@ struct ContentView: View {
             // 可滚动。切换预设时高度随内容弹簧动画伸缩。
             Group {
                 if adj.originalMode {
-                    controlPanelContent
+                    AnyView(controlPanelContent)
                         .fixedSize(horizontal: false, vertical: true)
                         .transition(.opacity)
                 } else {
                     ScrollView(showsIndicators: false) {
-                        controlPanelContent
+                        AnyView(controlPanelContent)
                     }
                     .frame(maxHeight: 640)
                     .transition(.opacity)
@@ -2831,24 +2837,24 @@ struct ContentView: View {
                     .accessibilityLabel(controlExpanded ? "下拉收回" : "上拉展开相机详情")
 
                 // 一键预设（六点菜单顶部一行三等宽）：原生/油润/胶片
-                presetRow
+                AnyView(presetRow)
 
                 // 三级展开时二级页签淡化（层级淡化）
-                controlPanelHeader
+                AnyView(controlPanelHeader)
                     .opacity(controlExpanded ? 0.45 : 1)
 
                 if adj.originalMode {
                     // 原生/油润预设只留最少项（锐化），防抖/HDR/Live/
                     // 像素/画幅都在主界面顶部调整，不重复堆选项
-                    originalPanel
+                    AnyView(originalPanel)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 } else {
                     // 模拟相机栏在最上（胶片/质感、原图下方），先选相机再调参数
-                    cameraStripSection
+                    AnyView(cameraStripSection)
                         .opacity(controlExpanded ? 0.45 : 1)
                     if controlExpanded {
                         ScrollView(showsIndicators: false) {
-                            cameraDetailPanel
+                            AnyView(cameraDetailPanel)
                                 .padding(.bottom, 4)
                         }
                         .frame(maxHeight: 540)
@@ -2856,7 +2862,7 @@ struct ContentView: View {
                     } else {
                         // 胶片页按内容自然高度收紧，不撑满留空缺
                         // （水印/时间戳移走后下方曾空一大块）
-                        controlPanelBody
+                        AnyView(controlPanelBody)
                             .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
                 }
@@ -3048,9 +3054,9 @@ struct ContentView: View {
                 baseImage: drawerSnapshot, refreshToken: drawerSnapshotToken,
                 onCustomize: { openFilmDrawer(palette: true) },
                 precache: true).equatable()
-            strengthRow
+            AnyView(strengthRow)
             TextureControlsView(adj: $adj).equatable()
-            importedLUTSection
+            AnyView(importedLUTSection)
         }
     }
 
@@ -3194,11 +3200,11 @@ struct ContentView: View {
 
     private var cameraDetailPanel: some View {
         VStack(alignment: .leading, spacing: 18) {
-            cameraIntroSection
-            colorConfigSection
-            qualitySection
-            aspectSection
-            importedLUTSection
+            AnyView(cameraIntroSection)
+            AnyView(colorConfigSection)
+            AnyView(qualitySection)
+            AnyView(aspectSection)
+            AnyView(importedLUTSection)
         }
         .opacity(adj.originalMode ? 0.85 : 1)
     }
