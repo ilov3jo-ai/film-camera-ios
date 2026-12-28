@@ -261,6 +261,51 @@ extension View {
     }
 }
 
+/// 官方式拖动气泡（续批六十三）：模式/变焦胶囊专用。
+/// clear interactive 液态玻璃盖在文字上方，靠原生折射放大
+/// 气泡下文字（不复制一层放大字，防重影）；无实色填充、
+/// 无描边、无阴影，轨道改半透明实色不套玻璃，防双高光。
+/// 拖动时横向椭圆拉伸、纵向微胀，尺寸由调用方按轨道
+/// 内边距封顶，拉伸后仍不越轨道上下/左右缘。减弱透明度
+/// 时退半透明白填充（文字在气泡下仍可见，不被实色盖住）；
+/// 旧系统退 ultraThinMaterial 磨玻璃胶囊。
+struct LiquidDragBubble: View {
+    var width: CGFloat
+    var height: CGFloat
+    var dragging: Bool
+    /// 横向拉伸倍率（模式档宽、拉伸小；变焦档窄、拉伸大）
+    var stretchX: CGFloat = 1.12
+    @Environment(\.accessibilityReduceTransparency)
+    private var reduceTransparency
+    var body: some View {
+        Group {
+            if reduceTransparency {
+                Capsule().fill(Color.white.opacity(0.26))
+                    .overlay(Capsule().strokeBorder(
+                        Color.white.opacity(0.35), lineWidth: 1))
+            } else if #available(iOS 26.0, *) {
+                Color.clear
+                    .glassEffect(.clear.interactive(), in: Capsule())
+            } else {
+                Capsule().fill(.ultraThinMaterial)
+                    .overlay(Capsule().strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.35),
+                                     Color.white.opacity(0.08)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing),
+                        lineWidth: 1))
+            }
+        }
+        .frame(width: width, height: height)
+        .scaleEffect(x: dragging ? stretchX : 1,
+                     y: dragging ? 1.07 : 1)
+        .animation(.spring(response: 0.30, dampingFraction: 0.82),
+                   value: dragging)
+        .allowsHitTesting(false)
+    }
+}
+
 /// 大液态玻璃面（续批二十四）：顶/底 Dock、抽屉、菜单卡、
 /// 编辑面板等大面积表面统一走这里——regular 大玻璃铺满整面，
 /// 拍摄/编辑面恒深色 scheme（玻璃在取景/照片上恒深底白字，

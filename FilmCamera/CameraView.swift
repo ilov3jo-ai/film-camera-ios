@@ -2174,15 +2174,15 @@ struct ContentView: View {
         }()
         let activeIndex = zoomDragIndex
             ?? stops.indices.min(by: { abs(stops[$0] - camera.zoom) < abs(stops[$1] - camera.zoom) }) ?? 0
+        // 气泡宽封顶：大字号 capsuleScale 放大时拉伸后仍不越轨道缘
+        let bubbleWidth = min(item + 4, (pad + item / 2) * 2 / 1.16)
         return ZStack(alignment: .leading) {
-            Color.clear.frame(width: width, height: trackHeight)
-                .liquidGlass(cornerRadius: 999, interactive: true)
-            // 单一胶囊滑块（续批四十七）：删 64pt 上抬气泡，
-            // thumb 锁轨道内跟手，拖动极轻微胀 1.04 不越上下缘
-            Capsule().fill(Color.white.opacity(0.28))
-                .frame(width: item - 2, height: thumbHeight)
-                .scaleEffect(zoomDragX == nil ? 1 : 1.04)
-                .offset(x: (zoomDragX ?? restX) - (item - 2) / 2)
+            // 轨道半透明实色不套玻璃（续批六十三）：气泡是
+            // 唯一玻璃层，防轨道+气泡双高光/融合糊边
+            Capsule().fill(Color.black.opacity(0.22))
+                .overlay(Capsule().strokeBorder(
+                    Color.white.opacity(0.08), lineWidth: 1))
+                .frame(width: width, height: trackHeight)
             HStack(spacing: spacing) {
                 ForEach(Array(stops.enumerated()), id: \.offset) { i, stop in
                     Text(stop == 0.5 ? ".5" : stop == 1 ? "1×" : "\(Int(stop))")
@@ -2194,9 +2194,16 @@ struct ContentView: View {
                 }
             }
             .padding(.horizontal, pad)
-            .zIndex(2)
+            .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+            // 官方气泡盖文字上方折射放大（续批六十三）：
+            // 宽 item+4、高 thumb，拖动横拉 1.16 后半宽
+            // 26.7<首档中心 27、纵胀 42.8<轨道 48，不越缘
+            LiquidDragBubble(width: bubbleWidth, height: thumbHeight,
+                             dragging: zoomDragX != nil,
+                             stretchX: 1.16)
+                .offset(x: (zoomDragX ?? restX) - bubbleWidth / 2)
         }
-        .liquidGlassContainer()
+        .liquidGlassContainer(spacing: 2)
         .frame(width: width, height: trackHeight)
         .contentShape(Capsule())
         // 高优先级+局部坐标：防外层抽屉/滑动手势抢走横拖（续批三十一）
@@ -2502,15 +2509,14 @@ struct ContentView: View {
         let current = modes.firstIndex(of: captureMode) ?? 1
         let activeIndex = modeDragIndex ?? current
         let isLocked = camera.isRecording || camera.isLiveSynthesizing
+        let bubbleWidth = min(item, (pad + item / 2) * 2 / 1.08)
         return ZStack(alignment: .leading) {
-            Color.clear.frame(width: width, height: height + pad * 2)
-                .liquidGlass(cornerRadius: 999, interactive: !isLocked)
-            // 单一胶囊滑块（续批四十七方案1）：删 64pt 上抬
-            // 气泡，thumb 高 40 锁 48 轨道内，拖动微胀 1.04
-            Capsule().fill(Color.white.opacity(0.28))
-                .frame(width: item, height: height)
-                .scaleEffect(modeDragX == nil ? 1 : 1.04)
-                .offset(x: (modeDragX ?? centers[current]) - item / 2)
+            // 轨道半透明实色不套玻璃（续批六十三）：气泡是
+            // 唯一玻璃层，防双高光；锁定态整胶囊降透明度
+            Capsule().fill(Color.black.opacity(0.22))
+                .overlay(Capsule().strokeBorder(
+                    Color.white.opacity(0.08), lineWidth: 1))
+                .frame(width: width, height: height + pad * 2)
             HStack(spacing: spacing) {
                 ForEach(Array(modes.enumerated()), id: \.offset) { i, mode in
                     Text(mode.rawValue)
@@ -2523,9 +2529,16 @@ struct ContentView: View {
                 }
             }
             .padding(pad)
-            .zIndex(2)
+            .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+            // 官方气泡盖文字上方折射放大（续批六十三）：
+            // 宽 item、高 40，拖动横拉 1.08 后半宽 37.8<
+            // 首档中心 39、纵胀 42.8<轨道 48，不越缘无残影
+            LiquidDragBubble(width: bubbleWidth, height: height,
+                             dragging: modeDragX != nil,
+                             stretchX: 1.08)
+                .offset(x: (modeDragX ?? centers[current]) - bubbleWidth / 2)
         }
-        .liquidGlassContainer()
+        .liquidGlassContainer(spacing: 2)
         .frame(width: width, height: height + pad * 2)
         .opacity(isLocked ? 0.65 : 1)
         .contentShape(Capsule())
