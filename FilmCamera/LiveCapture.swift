@@ -41,27 +41,29 @@ extension CameraManager {
         }
     }
 
-    /// 环形缓冲存降采样 JPEG 帧（1080 宽）：4K 原始帧
-    /// 90 张内存爆炸，JPEG 约 9MB。编码忙时丢帧不积压，
-    /// 预览帧回调绝不被编码阻塞。
+    /// 环形缓冲存降采样 JPEG 帧（长边 1280）：4K 原始帧
+    /// 90 张内存爆炸，JPEG 约 9MB。双路并发编码（续批
+    /// 六十六），单帧编码慢不再整段丢帧；预览帧回调
+    /// 绝不被编码阻塞。
     func appendLiveRingFrame(_ image: CIImage, time: Double) {
-        // 派发前门控：编码忙或距上次编码 <1/30 秒直接丢帧，
-        // liveQueue 不堆积；环形片段 30fps 足够（静图取
-        // lastFrame 全尺寸帧，不受此节流）
+        // 派发前门控：在飞编码满 2 路或距上次接受
+        // <1/30 秒直接丢帧，队列不堆积；环形片段
+        // 30fps，静图取 lastFrame 全尺寸帧不受节流
         liveRingGateLock.lock()
-        let accepted = !liveEncodeBusy && !liveSynthesizingGate
+        let accepted = liveEncodeInFlight < 2
+            && !liveSynthesizingGate
             && (time - lastLiveRingEncodeTime >= 1.0 / 30.0
                 || time < lastLiveRingEncodeTime)
         if accepted {
-            liveEncodeBusy = true
+            liveEncodeInFlight += 1
             lastLiveRingEncodeTime = time
         }
         liveRingGateLock.unlock()
         guard accepted else { return }
-        liveQueue.async {
+        liveEncodeQueue.async {
             defer {
                 self.liveRingGateLock.lock()
-                self.liveEncodeBusy = false
+                self.liveEncodeInFlight -= 1
                 self.liveRingGateLock.unlock()
             }
             var frame = image
@@ -77,10 +79,17 @@ extension CameraManager {
                 .jpegRepresentation(of: frame,
                                     colorSpace: FilmProcessor.sRGBSpace,
                                     options: [CIImageRepresentationOption(
-                                        rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.82])
+                                        rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.78])
             else { return }
-            self.liveRingFrames.append((time, data))
-            self.liveRingFrames.removeAll { time - $0.time > 3.5 }
+            // 环形数组仍 liveQueue 独占；并发编码完成顺序
+            // 不定，按时间戳插入保序，合成取帧不乱序
+            self.liveQueue.async {
+                let at = self.liveRingFrames.firstIndex {
+                    $0.time > time
+                } ?? self.liveRingFrames.endIndex
+                self.liveRingFrames.insert((time, data), at: at)
+                self.liveRingFrames.removeAll { time - $0.time > 3.5 }
+            }
         }
     }
 
@@ -198,7 +207,6 @@ extension CameraManager {
         return adj.originalMode
             ? (adj.sharpeningEnabled ? "原生" : "油润直出")
             : "\(stock.cameraName) · \(stock.name)"
-                + " · 强度 \(Int((adj.strength * 100).rounded()))%"
     }
 
     func deliverLiveCapture(
@@ -266,8 +274,15 @@ extension CameraManager {
         let cube = liveFilterCube
         liveFilterLock.unlock()
         // 片段不走光圈景深（续批四十）：逐帧深度虚化
-        // 既慢又是合成异常面，静图仍按原 adj 保存
+        // 既慢又是合成异常面，静图仍按原 adj 保存。
+        // 颗粒/暗角/halation/漏光/水印同理只留静图
+        // （续批六十六）：逐帧随机颗粒闪烁且拖慢合成，
+        // writer 未就绪丢帧是片段两帧跳的主因之一；
+        // 色彩/强度与静图同参不变
         adj.aperture = 16
+        adj.grain = 0; adj.grainEnabled = false
+        adj.vignette = 0; adj.halation = 0; adj.lightLeak = 0
+        adj.markStyle = .off
         let width = Int(first.extent.width) / 2 * 2
         let height = Int(first.extent.height) / 2 * 2
         guard width >= 16, height >= 16,
@@ -281,9 +296,17 @@ extension CameraManager {
                                               fileType: .mov) else {
             completion(nil); return
         }
+        // 压缩参数明示（续批六十六）：默认质量编码慢，
+        // writer 长期未就绪丢帧；30fps 预期帧率+关键帧
+        // 间隔+码率封顶，编码跟得上逐帧 append
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.hevc,
-            AVVideoWidthKey: width, AVVideoHeightKey: height])
+            AVVideoWidthKey: width, AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoExpectedSourceFrameRateKey: 30,
+                AVVideoMaxKeyFrameIntervalKey: 30,
+                AVVideoAverageBitRateKey:
+                    max(2_000_000, width * height * 8)]])
         videoInput.expectsMediaDataInRealTime = false
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: videoInput, sourcePixelBufferAttributes: [
@@ -398,40 +421,63 @@ extension CameraManager {
             writer.cancelWriting(); completion(nil); return
         }
         var appended = 0
-        var lastPTS = -1.0
-        for (index, frame) in frames.enumerated() {
+        // 均匀 30fps 时间轴（续批六十六）：环形帧再稀疏
+        // 也按 1/30 网格取最近一帧（重复帧复用已处理
+        // pixelBuffer 不重算），片段恒定帧率播放，
+        // 不再两帧跳/忽快忽慢。时长以首尾帧真实跨度为准
+        let duration = max(0, frames[frames.count - 1].time - startTime)
+        let stepCount = max(1, Int((duration * 30).rounded()))
+        var sourceIndex = 0
+        var cachedIndex = -1
+        var cachedBuffer: CVPixelBuffer?
+        for step in 0...stepCount {
           autoreleasepool {
-            guard let raw = CIImage(data: frame.data) else { return }
-            let ci = croppedToAspect(raw)
-            let processed = FilmProcessor.shared.process(
-                ci, stock: stock, adj: adj, cubeLUT: cube,
-                seed: CGFloat(index), preview: false)
-            var pixelBuffer: CVPixelBuffer?
-            if let pool {
-                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer)
+            let target = startTime + Double(step) / 30.0
+            while sourceIndex + 1 < frames.count,
+                  frames[sourceIndex + 1].time <= target {
+                sourceIndex += 1
+            }
+            let pixelBuffer: CVPixelBuffer?
+            if sourceIndex == cachedIndex {
+                pixelBuffer = cachedBuffer
+            } else {
+                guard let raw = CIImage(
+                    data: frames[sourceIndex].data) else { return }
+                let ci = croppedToAspect(raw)
+                let processed = FilmProcessor.shared.process(
+                    ci, stock: stock, adj: adj, cubeLUT: cube,
+                    seed: CGFloat(sourceIndex), preview: false)
+                var buffer: CVPixelBuffer?
+                if let pool {
+                    CVPixelBufferPoolCreatePixelBuffer(
+                        nil, pool, &buffer)
+                }
+                guard let buffer else { return }
+                let placed = processed.transformed(
+                    by: CGAffineTransform(
+                        translationX: -processed.extent.origin.x,
+                        y: -processed.extent.origin.y))
+                FilmProcessor.shared.context.render(
+                    placed, to: buffer,
+                    bounds: CGRect(x: 0, y: 0,
+                                   width: width, height: height),
+                    colorSpace: FilmProcessor.sRGBSpace)
+                cachedIndex = sourceIndex
+                cachedBuffer = buffer
+                pixelBuffer = buffer
             }
             guard let pixelBuffer else { return }
-            let placed = processed.transformed(by: CGAffineTransform(
-                translationX: -processed.extent.origin.x,
-                y: -processed.extent.origin.y))
-            FilmProcessor.shared.context.render(
-                placed, to: pixelBuffer,
-                bounds: CGRect(x: 0, y: 0, width: width, height: height),
-                colorSpace: FilmProcessor.sRGBSpace)
-            // pts 严格递增（重复/倒退 pts writer 报错）
-            let rawPTS = max(0, frame.time - startTime)
-            let ptsSeconds = max(rawPTS, lastPTS + 1.0 / 60.0)
-            lastPTS = ptsSeconds
-            let pts = CMTime(seconds: ptsSeconds,
+            let pts = CMTime(seconds: Double(step) / 30.0,
                              preferredTimescale: 600)
+            // 等就绪再 append，宁等不丢（续批六十六）：
+            // 旧版等 1 秒未就绪直接丢帧，编码一慢片段
+            // 就只剩几帧；上限 5 秒防 writer 卡死挂合成，
+            // 未就绪硬 append 抛 ObjC 异常的防线不变
             var waited = 0
-            while !videoInput.isReadyForMoreMediaData, waited < 200,
+            while !videoInput.isReadyForMoreMediaData, waited < 1000,
                   writer.status == .writing {
                 Thread.sleep(forTimeInterval: 0.005); waited += 1
             }
-            // 未就绪绝不 append（续批四十一）：等满超时
-            // 仍未就绪时硬 append 会抛 ObjC 异常闪退，
-            // 宁丢一帧保合成
             if writer.status == .writing,
                videoInput.isReadyForMoreMediaData {
                 if adaptor.append(pixelBuffer,
@@ -447,7 +493,7 @@ extension CameraManager {
         }
         videoInput.markAsFinished()
         metadataInput?.markAsFinished()
-        BootLog.write("live video appended=\(appended)")
+        BootLog.write("live video appended=\(appended) sourceFrames=\(frames.count)")
         if let audioInput {
             var lastAudioPTS = -1.0
             for item in audio {

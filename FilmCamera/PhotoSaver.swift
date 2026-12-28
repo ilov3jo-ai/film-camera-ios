@@ -231,24 +231,27 @@ enum PhotoSaver {
         }
     }
 
-    /// 落盘标记分隔符与拼装（续批五十）：UserComment =
-    /// 人读滤镜名 + 分隔符 + 机器标记，信息卡显示前者、
-    /// 排查读后者；旧照片无标记原样兼容
+    /// 旧版落盘标记分隔符（续批六十六停写）：UserComment /
+    /// TIFF ImageDescription 只写「机型 · 滤镜」（原生/油润
+    /// 只写名称），不再拼模式/像素/裁切等机器标记与强度。
+    /// 分隔符仅留作读旧照片时剥离标记段的兼容解析。
     static let markerSeparator = " || Lumen:"
-    static func captureMarker(mode: String, pixel: String,
-                              crop: String,
-                              degraded: String,
-                              backlight: String = "none",
-                              aspect: String = "full") -> String {
-        // backlight：逆光高光软肩口径——油润/胶片固定曲线
-        // 恒开记 fixedCurve（自动门限待四类样张卡阈值后
-        // 再细化 applied/none），原生直通记 none。
-        // aspect：独立画幅裁切（与倍率 crop 分开记）。
-        "mode=\(mode);pixel=\(pixel);crop=\(crop);aspect=\(aspect);degraded=\(degraded);backlight=\(backlight)"
-    }
-    static func commentWithMarker(filterName: String,
-                                  marker: String) -> String {
-        filterName + markerSeparator + marker
+    /// 说明清洗（写入与读回共用单源）：剥旧标记段与
+    /// 「· 强度 N%」尾巴，只留机型与滤镜名；空串回 nil。
+    static func cleanPhotoDescription(_ raw: String?) -> String? {
+        guard var text = raw?.trimmingCharacters(
+            in: .whitespacesAndNewlines), !text.isEmpty else {
+            return nil
+        }
+        if let range = text.range(of: markerSeparator) {
+            text = String(text[..<range.lowerBound])
+        }
+        if let range = text.range(
+            of: #"\s*·\s*强度\s*\d+%$"#, options: .regularExpression) {
+            text = String(text[..<range.lowerBound])
+        }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
     }
 
     /// 从拍摄元数据字典（AVCapturePhoto.metadata 或
@@ -300,14 +303,13 @@ enum PhotoSaver {
                 .map(Int.init)
         let rawComment = text(exif, kCGImagePropertyExifUserComment)
             ?? text(tiff, kCGImagePropertyTIFFImageDescription)
-        // 落盘标记剥离：filterName 只留人读名，标记单存
+        // 旧标记剥离：filterName 只留机型·滤镜（强度尾巴
+        // 一并剥），标记段仅内部兼容读、不再写入/显示
         if let rawComment,
            let range = rawComment.range(of: markerSeparator) {
-            info.filterName = String(rawComment[..<range.lowerBound])
             info.captureMarker = String(rawComment[range.upperBound...])
-        } else {
-            info.filterName = rawComment
         }
+        info.filterName = cleanPhotoDescription(rawComment)
         if let lat = number(gps, kCGImagePropertyGPSLatitude) {
             info.latitude = text(gps, kCGImagePropertyGPSLatitudeRef)
                 == "S" ? -abs(lat) : abs(lat)
@@ -519,8 +521,9 @@ enum PhotoSaver {
             CLLocationCoordinate2DIsValid($0.coordinate)
                 && $0.horizontalAccuracy >= 0 ? $0 : nil
         }
-        let comment = userCommentToWrite?.trimmingCharacters(
-            in: .whitespacesAndNewlines)
+        // 说明只留机型·滤镜（续批六十六）：写入前统一清洗，
+        // 旧标记/强度尾巴不随任何保存路径再落盘
+        let comment = cleanPhotoDescription(userCommentToWrite)
         // 仅英文镜头名待改写时也要进重编码（无 GPS/滤镜/
         // captureMetadata 时旧 guard 会原样返回英文名）
         let existingLens = shootingInfo(from: data).lensModel
@@ -713,6 +716,19 @@ enum PhotoSaver {
             if let comment, !comment.isEmpty {
                 tiff[kCGImagePropertyTIFFImageDescription] = comment
                 exif[kCGImagePropertyExifUserComment] = comment
+            } else {
+                // 无新说明时也清洗继承来的旧说明（原文件/
+                // captureMetadata 合并段），旧标记不透传
+                if let old = exif[kCGImagePropertyExifUserComment]
+                    as? String {
+                    exif[kCGImagePropertyExifUserComment] =
+                        cleanPhotoDescription(old)
+                }
+                if let old = tiff[kCGImagePropertyTIFFImageDescription]
+                    as? String {
+                    tiff[kCGImagePropertyTIFFImageDescription] =
+                        cleanPhotoDescription(old)
+                }
             }
             if !exif.isEmpty {
                 props[kCGImagePropertyExifDictionary] = exif

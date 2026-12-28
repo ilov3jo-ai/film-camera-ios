@@ -131,8 +131,10 @@ struct ContentView: View {
     /// 可拖液态选择器（续批二十六）：拖动中 thumb 中心 x 与
     /// 最近档 index；nil=未拖，thumb 停在当前选中档
     @State private var zoomDragX: CGFloat?
+    @State private var zoomDragging = false
     @State private var zoomDragIndex: Int?
     @State private var modeDragX: CGFloat?
+    @State private var modeDragging = false
     @State private var modeDragIndex: Int?
     /// 按住看原图：取景长按期间预览直通原图，松手恢复模拟
     @State private var holdOriginal = false
@@ -378,9 +380,14 @@ struct ContentView: View {
                             .allowsHitTesting(!(showFilmDrawer || showControlPanel || showGuide))
                         AnyView(preview(width: geo.size.width,
                                 height: max(240, geo.size.height - 58 - 156)))
-                        AnyView(bottomControls)
-                            .opacity(anyPanelOpen ? 0 : 1)
-                            .allowsHitTesting(!anyPanelOpen)
+                        // 面板开时底部控件整棵移出层级（续批六十五）：
+                        // 玻璃材质不吃 opacity，旧版只设透明度 0，
+                        // 光圈/快门/翻转/气泡仍透过面板显示
+                        if anyPanelOpen {
+                            Color.clear.frame(height: 128)
+                        } else {
+                            AnyView(bottomControls)
+                        }
                     }
                     .animation(glassSpring, value: anyPanelOpen)
                 }
@@ -812,23 +819,8 @@ struct ContentView: View {
         let currentStock = stock, lut = cubeLUT
         let currentAdj = adj   // 光圈保留：成片虚化
         let hdrOn = camera.hdrEnabled
-        // 落盘标记（续批五十）：模式/像素档+实际尺寸/
-        // 裁切倍率+画幅/是否暗光降级，写进 EXIF 标记段
-        let markerMode = capture.isLiveCameraCapture ? "live"
-            : currentAdj.originalMode
-                ? (currentAdj.sharpeningEnabled ? "native" : "oily")
-                : "film"
-        let captureMarker = PhotoSaver.captureMarker(
-            mode: markerMode,
-            pixel: "\(camera.resolution.label)/\(Int(capture.orientedImage.extent.width))x\(Int(capture.orientedImage.extent.height))",
-            crop: String(format: "%.1fx", camera.zoom),
-            degraded: camera.oilyDarkHint ? "darkISO" : "none",
-            backlight: currentAdj.originalMode
-                && currentAdj.sharpeningEnabled
-                ? "none" : "fixedCurve",
-            aspect: capture.cropAspect.map {
-                String(format: "%.3f", $0)
-            } ?? "full")
+        // 照片说明只写机型·滤镜（续批六十六），
+        // 不再拼模式/像素/裁切机器标记与强度
         showToast("保存中…")
         // 成片背压（续批五十七）：处理+编码+写库在后台
         // 槽内排队（热/低电量收紧并发），快门已释放、
@@ -870,9 +862,7 @@ struct ContentView: View {
                         // 元数据嵌入、gain map 保留）：旧版写 nil，
                         // 相册信息卡显示「滤镜未记录（旧照片）」，
                         // 与油润「油润直出」分不开
-                        filterName: PhotoSaver.commentWithMarker(
-                            filterName: "原生",
-                            marker: captureMarker),
+                        filterName: "原生",
                         metadata: nil,
                         liveContentIdentifier: capture.liveContentIdentifier)
                     await MainActor.run {
@@ -886,8 +876,7 @@ struct ContentView: View {
                         jpeg: originalData,
                         rawData: capture.rawData,
                         liveMovieURL: capture.liveURL,
-                        filterName: PhotoSaver.commentWithMarker(
-                            filterName: "原生", marker: captureMarker),
+                        filterName: "原生",
                         location: capture.location,
                         liveContentIdentifier:
                             capture.liveContentIdentifier)
@@ -971,8 +960,7 @@ struct ContentView: View {
                     SaveRecovery.enqueue(
                         jpeg: $0, rawData: capture.rawData,
                         liveMovieURL: capture.liveURL,
-                        filterName: PhotoSaver.commentWithMarker(
-                            filterName: "原生", marker: captureMarker),
+                        filterName: "原生",
                         location: capture.location,
                         liveContentIdentifier:
                             capture.liveContentIdentifier)
@@ -995,13 +983,10 @@ struct ContentView: View {
                     location: capture.location
                         ?? LocationTracker.shared.latestLocation,
                     // 滤镜名写 EXIF，相册上滑信息卡快速对比
-                    filterName: PhotoSaver.commentWithMarker(
-                        filterName: currentAdj.originalMode
+                    filterName: currentAdj.originalMode
                             ? (currentAdj.sharpeningEnabled
                                ? "原生" : "油润直出")
-                            : "\(currentStock.cameraName) · \(currentStock.name)"
-                                + " · 强度 \(Int((currentAdj.strength * 100).rounded()))%",
-                        marker: captureMarker),
+                            : "\(currentStock.cameraName) · \(currentStock.name)",
                     // 相机/镜头/ISO/焦距/EV/快门写回成片 EXIF
                     metadata: capture.metadata,
                     liveContentIdentifier: capture.liveContentIdentifier,
@@ -1023,13 +1008,10 @@ struct ContentView: View {
                 let queued = SaveRecovery.enqueue(
                     jpeg: jpeg, rawData: capture.rawData,
                     liveMovieURL: capture.liveURL,
-                    filterName: PhotoSaver.commentWithMarker(
-                        filterName: currentAdj.originalMode
+                    filterName: currentAdj.originalMode
                             ? (currentAdj.sharpeningEnabled
                                ? "原生" : "油润直出")
-                            : "\(currentStock.cameraName) · \(currentStock.name)"
-                                + " · 强度 \(Int((currentAdj.strength * 100).rounded()))%",
-                        marker: captureMarker),
+                            : "\(currentStock.cameraName) · \(currentStock.name)",
                     location: capture.location,
                     liveContentIdentifier:
                         capture.liveContentIdentifier)
@@ -2175,7 +2157,7 @@ struct ContentView: View {
         let activeIndex = zoomDragIndex
             ?? stops.indices.min(by: { abs(stops[$0] - camera.zoom) < abs(stops[$1] - camera.zoom) }) ?? 0
         // 气泡宽封顶：大字号 capsuleScale 放大时拉伸后仍不越轨道缘
-        let bubbleWidth = min(item + 4, (pad + item / 2) * 2 / 1.16)
+        let bubbleWidth = min(item + 4, (pad + item / 2) * 2 / 1.32)
         return ZStack(alignment: .leading) {
             // 轨道半透明实色不套玻璃（续批六十三）：气泡是
             // 唯一玻璃层，防轨道+气泡双高光/融合糊边
@@ -2199,8 +2181,8 @@ struct ContentView: View {
             // 宽 item+4、高 thumb，拖动横拉 1.16 后半宽
             // 26.7<首档中心 27、纵胀 42.8<轨道 48，不越缘
             LiquidDragBubble(width: bubbleWidth, height: thumbHeight,
-                             dragging: zoomDragX != nil,
-                             stretchX: 1.16)
+                             dragging: zoomDragging,
+                             stretchX: 1.32)
                 .offset(x: (zoomDragX ?? restX) - bubbleWidth / 2)
         }
         .liquidGlassContainer(spacing: 2)
@@ -2210,6 +2192,7 @@ struct ContentView: View {
         .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
             .onChanged { v in
                 guard camera.state == .running else { return }
+                if !zoomDragging { zoomDragging = true }
                 let x = min(max(v.location.x, centers.first ?? 0), centers.last ?? width)
                 // 首次按下 thumb 微胀到位，拖动中跟手无动画
                 if zoomDragX == nil {
@@ -2240,7 +2223,7 @@ struct ContentView: View {
                 }
                 // 松手高阻尼弹簧吸附回目标档、微胀回正
                 withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
-                    zoomDragX = nil; zoomDragIndex = nil
+                    zoomDragX = nil; zoomDragIndex = nil; zoomDragging = false
                 }
             })
         .disabled(camera.state != .running)
@@ -2509,7 +2492,7 @@ struct ContentView: View {
         let current = modes.firstIndex(of: captureMode) ?? 1
         let activeIndex = modeDragIndex ?? current
         let isLocked = camera.isRecording || camera.isLiveSynthesizing
-        let bubbleWidth = min(item, (pad + item / 2) * 2 / 1.08)
+        let bubbleWidth = min(item, (pad + item / 2) * 2 / 1.22)
         return ZStack(alignment: .leading) {
             // 轨道半透明实色不套玻璃（续批六十三）：气泡是
             // 唯一玻璃层，防双高光；锁定态整胶囊降透明度
@@ -2534,8 +2517,8 @@ struct ContentView: View {
             // 宽 item、高 40，拖动横拉 1.08 后半宽 37.8<
             // 首档中心 39、纵胀 42.8<轨道 48，不越缘无残影
             LiquidDragBubble(width: bubbleWidth, height: height,
-                             dragging: modeDragX != nil,
-                             stretchX: 1.08)
+                             dragging: modeDragging,
+                             stretchX: 1.22)
                 .offset(x: (modeDragX ?? centers[current]) - bubbleWidth / 2)
         }
         .liquidGlassContainer(spacing: 2)
@@ -2545,6 +2528,7 @@ struct ContentView: View {
         // 高优先级+局部坐标：防外层手势抢走横拖（续批三十一）
         .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
             .onChanged { v in
+                if !modeDragging { modeDragging = true }
                 let x = min(max(v.location.x, centers.first ?? 0), centers.last ?? width)
                 // 首次按下 thumb 微胀到位，拖动中跟手无动画
                 if modeDragX == nil {
@@ -2567,7 +2551,7 @@ struct ContentView: View {
                 let x = min(max(v.location.x, centers.first ?? 0), centers.last ?? width)
                 let idx = centers.indices.min(by: { abs(centers[$0] - x) < abs(centers[$1] - x) }) ?? current
                 withAnimation(.spring(response: 0.30, dampingFraction: 0.90)) {
-                    modeDragX = nil; modeDragIndex = nil
+                    modeDragX = nil; modeDragIndex = nil; modeDragging = false
                 }
                 // 松手吸附后才切管线（拖动中不反复重配会话）；
                 // 录制/合成拦截与提示走 switchMode 原逻辑

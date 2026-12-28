@@ -177,6 +177,14 @@ final class CameraManager: NSObject, ObservableObject {
     let movieOutput = AVCaptureMovieFileOutput()
     let audioOutput = AVCaptureAudioDataOutput()
     let liveQueue = DispatchQueue(label: "film.camera.live")
+    /// Live 环形 JPEG 编码专用并发队列（续批六十六）：
+    /// 旧版编码与音频回调/合成共用 liveQueue 串行队列，
+    /// 单帧编码慢时后续帧全被 busy 门控丢弃，环里只剩
+    /// 稀疏帧，合成片段播放像两帧跳。双路编码+按时间
+    /// 插入环形缓冲，30fps 不因单帧慢整段丢帧
+    let liveEncodeQueue = DispatchQueue(
+        label: "film.camera.live.encode",
+        qos: .userInitiated, attributes: .concurrent)
     var audioInput: AVCaptureDeviceInput?
     var recordTimer: Timer?
     /// 变焦发布合并（续批五十二，主线程独占）：捏合高频
@@ -273,7 +281,8 @@ final class CameraManager: NSObject, ObservableObject {
     // 保留约 3.5 秒供长按合成前 1.5s + 后 1.5s
     var liveRingFrames: [(time: Double, data: Data)] = []
     var liveRingAudio: [(time: Double, buffer: CMSampleBuffer)] = []
-    var liveEncodeBusy = false
+    /// 在飞编码数（liveRingGateLock 保护，上限 2）
+    var liveEncodeInFlight = 0
     var liveFilterStock: FilmStock?
     var liveFilterAdj = FilmAdjustments()
     var liveFilterCube: CubeLUT?

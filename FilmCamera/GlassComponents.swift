@@ -277,6 +277,11 @@ struct LiquidDragBubble: View {
     var stretchX: CGFloat = 1.12
     @Environment(\.accessibilityReduceTransparency)
     private var reduceTransparency
+    /// 内部拉伸态（续批六十五）：由 onChange 独立弹簧驱动，
+    /// 不被手势跟手的 disablesAnimations 事务打断——旧版
+    /// scaleEffect 直接绑 dragging，每帧禁动画事务把拉伸
+    /// 动画掐掉，真机拖动看不到动效
+    @State private var stretched = false
     var body: some View {
         Group {
             if reduceTransparency {
@@ -298,10 +303,14 @@ struct LiquidDragBubble: View {
             }
         }
         .frame(width: width, height: height)
-        .scaleEffect(x: dragging ? stretchX : 1,
-                     y: dragging ? 1.07 : 1)
-        .animation(.spring(response: 0.30, dampingFraction: 0.82),
-                   value: dragging)
+        .scaleEffect(x: stretched ? stretchX : 1,
+                     y: stretched ? 1.18 : 1)
+        .onChange(of: dragging) { _, now in
+            withAnimation(.spring(response: 0.35,
+                                  dampingFraction: 0.62)) {
+                stretched = now
+            }
+        }
         .allowsHitTesting(false)
     }
 }

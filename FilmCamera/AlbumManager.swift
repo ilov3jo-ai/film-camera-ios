@@ -1500,6 +1500,10 @@ private struct PhotoViewerView: View {
                                     url: url,
                                     isCurrent: index == currentIndex,
                                     onZoomChanged: { zoomed in
+                                        if zoomed {
+                                            // 捏合放大清父级残留位移防串页（续批六十五）
+                                            pageDragX = 0; dismissOffset = 0; pageDragAxis = 0
+                                        }
                                         if zoomed, zoomedIndex != index {
                                             zoomedIndex = index
                                         } else if !zoomed,
@@ -1524,18 +1528,22 @@ private struct PhotoViewerView: View {
                 // offset 分页数学恒准；手势区只占一屏宽
                 .frame(width: pageWidth, height: geo.size.height,
                        alignment: .topLeading)
-                .gesture(pageDragGesture(pageWidth: pageWidth))
+                .contentShape(Rectangle())
+                .simultaneousGesture(pageDragGesture(pageWidth: pageWidth))
             }
             .clipped()
             // 层级审计：分页图 0、chrome（顶/底钮）2、信息卡 3；
             // 删除确认挂下方根视图走系统呈现，恒在最上完整可见
-            chrome.zIndex(2)
-            if showInfo {
-                infoOverlay.zIndex(3)
+            // 玻璃容器只包 chrome+信息卡（续批六十五），
+            // 不再套整个看图页/分页图，排除吃手势嫌疑
+            Group {
+                chrome.zIndex(2)
+                if showInfo {
+                    infoOverlay.zIndex(3)
+                }
             }
+            .liquidGlassContainer(spacing: 8)
         }
-        // chrome 与信息卡同一玻璃容器（续批四十八）；分页图不套玻璃
-        .liquidGlassContainer(spacing: 8)
         .confirmationDialog("删除这张照片？",
                             isPresented: $showDeleteConfirm,
                             titleVisibility: .visible) {
@@ -1640,8 +1648,8 @@ private struct PhotoViewerView: View {
                     // 翻页判定带宽度兜底：慢拖过约三成屏宽
                     // 或快扫预测量过约四成半才认账，轻微斜滑
                     // /停顿调整不误翻
-                    let dragThreshold = max(60, pageWidth * 0.28)
-                    let predictedThreshold = max(140, pageWidth * 0.45)
+                    let dragThreshold = max(50, pageWidth * 0.22)
+                    let predictedThreshold = max(120, pageWidth * 0.35)
                     let w = value.translation.width
                     let predicted = value.predictedEndTranslation.width
                     var target = currentIndex
@@ -1727,7 +1735,7 @@ private struct PhotoViewerView: View {
     /// 位置/动态，缺项写「未记录」占位；下滑或点关闭收起。
     private var infoOverlay: some View {
         VStack {
-            Spacer()
+            Spacer().allowsHitTesting(false)
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     // 加载中不误报「滤镜未记录」；原生照片的
@@ -1955,6 +1963,30 @@ private struct PhotoViewerView: View {
     }
 }
 
+/// Live 原生播放层（续批六十六）：AVPlayerLayer 直出，
+/// 无 SwiftUI VideoPlayer 控制条层级，画面等比完整显示
+/// 与静图 scaledToFit 口径一致
+private struct LivePlayerLayerView: UIViewRepresentable {
+    let player: AVPlayer
+    func makeUIView(context: Context) -> PlayerLayerUIView {
+        let view = PlayerLayerUIView()
+        view.playerLayer.player = player
+        view.playerLayer.videoGravity = .resizeAspect
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        return view
+    }
+    func updateUIView(_ view: PlayerLayerUIView, context: Context) {
+        if view.playerLayer.player !== player {
+            view.playerLayer.player = player
+        }
+    }
+    final class PlayerLayerUIView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+}
+
 /// 大图单页：捏合/双击放大、放大平移（带边界）、未放大下滑关闭。
 /// 拖动手势与 TabView 分页同时识别（simultaneousGesture）：横滑
 /// 交给分页切图，本页只处理竖直下滑与放大后的平移；放大状态经
@@ -2009,8 +2041,12 @@ private struct PhotoViewerPage: View, Equatable {
                         // 从黑边起手也认；chrome 按钮在上层
                         // 且热区完整，单点优先于本页手势
                         .contentShape(Rectangle())
+                        // 1倍时页内拖动不参与识别（续批六十五）：
+                        // 旧版回调 return 仍消费触摸，父级分页
+                        // 永远收不到横滑；放大后才启用平移
                         .simultaneousGesture(dragGesture(
-                            container: geo.size, image: image))
+                            container: geo.size, image: image),
+                            including: scale > 1.01 ? .all : .none)
                         .simultaneousGesture(magnificationGesture(
                             container: geo.size, image: image))
                         .onTapGesture(count: 2) { toggleZoom() }
@@ -2020,7 +2056,10 @@ private struct PhotoViewerPage: View, Equatable {
                     // Live 播放层盖在静图上但不吃手势：下滑关闭/
                     // 横滑分页/松手停止全部穿透到静图手势
                     if livePlaying, let livePlayer {
-                        VideoPlayer(player: livePlayer)
+                        // 原生播放层（续批六十六）：SwiftUI
+                        // VideoPlayer 带控制条层级且现建现播
+                        // 首帧慢；AVPlayerLayer 直出无控件
+                        LivePlayerLayerView(player: livePlayer)
                             .frame(width: geo.size.width,
                                    height: geo.size.height)
                             .allowsHitTesting(false)
@@ -2072,13 +2111,18 @@ private struct PhotoViewerPage: View, Equatable {
                 }.value
                 if exists, !Task.isCancelled { liveURL = candidate }
             }
+            // 当前页预载 Live 播放器（续批六十六）：长按
+            // 时现建 player+seek+play 首帧迟到、像只播
+            // 两帧；预先建好停在 0 秒，长按即播
+            if isCurrent { prepareLivePlayer() }
             await loadImage()
         }
         .onChange(of: isCurrent) { _, current in
             // 滑走即复位：回来是 1 倍全图，分页锁也随之释放
             if !current { resetZoom(); stopLive() }
+            else { prepareLivePlayer() }
         }
-        .onDisappear { stopLive() }
+        .onDisappear { releaseLivePlayer() }
         // 播到结尾自动停并移除 player 回静图（按住不松也恢复，
         // 不停在最后一帧）；只认本页 player 的 item
         .onReceive(NotificationCenter.default.publisher(
@@ -2101,22 +2145,45 @@ private struct PhotoViewerPage: View, Equatable {
             .onEnded { _ in stopLive() }
     }
 
+    /// 预载播放器停在 0 秒（续批六十六）：本地文件
+    /// 缓冲拉满、不等缓冲策略，长按即刻出帧
+    private func prepareLivePlayer() {
+        guard livePlayer == nil, let liveURL else { return }
+        let item = AVPlayerItem(url: liveURL)
+        item.preferredForwardBufferDuration = 3
+        let player = AVPlayer(playerItem: item)
+        player.automaticallyWaitsToMinimizeStalling = false
+        player.actionAtItemEnd = .pause
+        livePlayer = player
+    }
+
     private func startLive() {
-        guard scale <= 1.01, let liveURL, !livePlaying else { return }
-        if livePlayer == nil {
-            livePlayer = AVPlayer(url: liveURL)
+        guard scale <= 1.01, liveURL != nil, !livePlaying else { return }
+        prepareLivePlayer()
+        guard let livePlayer else { return }
+        // 已播过才回 0 秒（容差 0 精确回首帧），
+        // 预载停在 0 秒时直接播不 seek
+        if livePlayer.currentTime().seconds > 0.05 {
+            livePlayer.seek(to: .zero, toleranceBefore: .zero,
+                            toleranceAfter: .zero)
         }
-        livePlayer?.seek(to: .zero)
-        livePlayer?.play()
+        livePlayer.play()
         livePlaying = true
         Haptics.impact(.light)
     }
 
-    /// 停止并移除 player（不只 pause 留层）：静图手势/分页/
-    /// 下滑立即恢复，下次长按新建 player 从头播
+    /// 停播回静图并回 0 秒待下次长按（续批六十六）：
+    /// player 保留预载不销毁，播放层随 livePlaying
+    /// 撤下，静图手势/分页/下滑立即恢复
     private func stopLive() {
-        // 销毁顺序：先 pause、解绑 item，再置空 player，
-        // 最后撤播放层——不留残留句柄/观察目标二次崩溃
+        livePlayer?.pause()
+        livePlaying = false
+        livePlayer?.seek(to: .zero, toleranceBefore: .zero,
+                         toleranceAfter: .zero)
+    }
+
+    /// 页面销毁才真正释放 player（邻页不常驻解码器）
+    private func releaseLivePlayer() {
         livePlayer?.pause()
         livePlayer?.replaceCurrentItem(with: nil)
         livePlaying = false

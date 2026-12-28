@@ -740,8 +740,7 @@ struct EditView: View {
                     location: capture.location,
                     filterName: currentAdj.originalMode
                         ? "原片"
-                        : "\(currentStock.cameraName) · \(currentStock.name)"
-                            + " · 强度 \(Int((currentAdj.strength * 100).rounded()))%",
+                        : "\(currentStock.cameraName) · \(currentStock.name)",
                     // 相机/镜头/ISO/焦距/EV/快门写回成片 EXIF
                     metadata: capture.metadata,
                     liveContentIdentifier: capture.liveContentIdentifier,

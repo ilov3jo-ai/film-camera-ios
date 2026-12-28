@@ -952,10 +952,12 @@ extension CameraManager {
             exif[kCGImagePropertyExifPixelYDimension as String] =
                 Int(pixelSize.height)
         }
-        if let filterName, !filterName.isEmpty {
-            exif[kCGImagePropertyExifUserComment as String] = filterName
+        // 说明只留机型·滤镜（续批六十六清洗兜底）
+        if let description =
+            PhotoSaver.cleanPhotoDescription(filterName) {
+            exif[kCGImagePropertyExifUserComment as String] = description
             tiff[kCGImagePropertyTIFFImageDescription as String] =
-                filterName
+                description
         }
         var metadata: [String: Any] = [
             kCGImagePropertyTIFFDictionary as String: tiff,
