@@ -325,9 +325,12 @@ struct FilmStock: Identifiable, Hashable {
     var matrix: [Double]?
     /// 色调曲线 5 个控制点 (x,y)，模拟胶片特性曲线（趾部/肩部）
     var toneCurve: [(Double, Double)]
-    /// 机型默认颗粒量 0...1（续批五十八，按机身物理底子）：
-    /// 干净数码机（诺基亚 808/哈苏 X2D/华为 P9）=0 默认
-    /// 不启用，胶片/街拍机才给非零。切风格时写入
+    /// 机型默认颗粒量 0...1（续批五十八按机身物理底子，
+    /// 续批七十一抬量）：干净数码机（诺基亚 808/哈苏
+    /// X2D/华为 P9）=0 默认不启用；富士/理光/5s 默认
+    /// 0.20-0.48（旧 0.06-0.24 经核振幅仅 ±2-6/255
+    /// 肉眼不见，现中间调约 ±5-12/255 可见不脏，理光
+    /// 负片最重、5s 清透/富士 NN 最轻）。切风格时写入
     /// adj.grain（见 applyStockDefaults），之后只认用户
     /// 滑杆：adj.grain=0 即关，不再叠机型权重。
     var grain: Double
@@ -446,7 +449,7 @@ extension FilmStock {
             id: "iphone5s-vintage", name: "古早微暖", note: "iPhone 5s · 微暖泛旧 · 光晕噪点",
             temperatureShift: 0, tintShift: 0, saturation: 0.96, contrast: 1.03, brightness: 0,
             matrix: nil, toneCurve: [(0, 0), (0.25, 0.255), (0.5, 0.5), (0.75, 0.73), (1, 0.95)],
-            grain: 0.06, halation: 0.55, cameraID: "iphone5s", cameraName: "iPhone 5s",
+            grain: 0.30, halation: 0.55, cameraID: "iphone5s", cameraName: "iPhone 5s",
             cameraIntro: "早期手机的暖、旧、柔：黄绿发灰、红偏橙、天空青蓝，高光带暖晕、暗部发灰带噪。",
             cameraTags: ["古早", "暖黄", "快照"], softness: 0.3,
             cubeName: "IPhone5sVintage", defaultStrength: 0.88, vignette: 0.12, highlightShoulder: 1.5, skinProtect: 0.45, warmMidHigh: 0.7, redYellowCap: 0.3),
@@ -454,7 +457,7 @@ extension FilmStock {
             id: "iphone5s-clear", name: "清透日常", note: "iPhone 5s · 清透日常 · 微暖",
             temperatureShift: 0, tintShift: 0, saturation: 0.97, contrast: 1.02, brightness: 0,
             matrix: nil, toneCurve: [(0, 0), (0.25, 0.252), (0.5, 0.5), (0.75, 0.735), (1, 0.955)],
-            grain: 0.12, halation: 0.3, cameraID: "iphone5s", cameraName: "iPhone 5s",
+            grain: 0.20, halation: 0.3, cameraID: "iphone5s", cameraName: "iPhone 5s",
             cameraIntro: "早期手机的暖、旧、柔：黄绿发灰、红偏橙、天空青蓝，高光带暖晕、暗部发灰带噪。",
             cameraTags: ["古早", "暖黄", "快照"], softness: 0.15,
             cubeName: "IPhone5sClear", defaultStrength: 0.84, vignette: 0, highlightShoulder: 1.4, skinProtect: 0.4, warmMidHigh: 0.45),
@@ -463,14 +466,14 @@ extension FilmStock {
             id: "ricoh-positive", name: "正片", note: "理光 GR · 正片浓郁",
             temperatureShift: 0, tintShift: 0, saturation: 1.03, contrast: 1.03, brightness: 0,
             matrix: nil, toneCurve: [(0, 0), (0.25, 0.245), (0.5, 0.5), (0.75, 0.745), (1, 0.975)],
-            grain: 0.16, halation: 0.04, cameraID: "ricohgr", cameraName: "理光 GR",
+            grain: 0.38, halation: 0.04, cameraID: "ricohgr", cameraName: "理光 GR",
             cameraIntro: "街头正片浓、负片淡：正片沉稳浓郁，负片褪色安静。",
             cameraTags: ["街头", "正片", "负片"], cubeName: "RicohGRPositive", defaultStrength: 0.92, vignette: 0.14, highlightShoulder: 0.9, skinProtect: 0.35, separation: 0.25, midContrast: 0.55),
         FilmStock(
             id: "ricoh-negative", name: "负片", note: "理光 GR · 负片褪色 · 安静日常",
             temperatureShift: 0, tintShift: 0, saturation: 1.01, contrast: 1.04, brightness: 0,
             matrix: nil, toneCurve: [(0, 0.01), (0.25, 0.27), (0.5, 0.505), (0.75, 0.745), (1, 0.97)],
-            grain: 0.24, halation: 0.05, cameraID: "ricohgr", cameraName: "理光 GR",
+            grain: 0.48, halation: 0.05, cameraID: "ricohgr", cameraName: "理光 GR",
             cameraIntro: "街头正片浓、负片淡：正片沉稳浓郁，负片褪色安静。",
             cameraTags: ["街头", "正片", "负片"], cubeName: "RicohGRNegative", defaultStrength: 0.86, vignette: 0.12, highlightShoulder: 1.0, blackAnchor: 0.2, skinProtect: 0.5, midContrast: 0.25),
         // 富士三经典：CC / CN / NN，照原厂四宫格借鉴（refs/fujifilm）
@@ -478,21 +481,21 @@ extension FilmStock {
             id: "fuji-cc", name: "CC 经典正片", note: "富士 · CC 沉稳 · 选择性去饱和",
             temperatureShift: 0, tintShift: 0, saturation: 0.94, contrast: 1.04, brightness: 0,
             matrix: nil, toneCurve: [(0, 0), (0.25, 0.245), (0.5, 0.5), (0.75, 0.74), (1, 0.965)],
-            grain: 0.14, halation: 0.03, cameraID: "fujifilm", cameraName: "富士",
+            grain: 0.34, halation: 0.03, cameraID: "fujifilm", cameraName: "富士",
             cameraIntro: "富士经典三款：CC 沉稳去饱和、CN 青绿负片、NN 暖旧柔。",
             cameraTags: ["胶片模拟", "经典", "三款"], cubeName: "FujifilmCC", defaultStrength: 0.88, vignette: 0, highlightShoulder: 1.1, skinProtect: 0.45, fogClear: 0.2),
         FilmStock(
             id: "fuji-cn", name: "CN 经典负片", note: "富士 · CN 青绿 · 暖高光",
             temperatureShift: 0, tintShift: 0, saturation: 1.0, contrast: 1.04, brightness: 0,
             matrix: nil, toneCurve: [(0, 0.008), (0.25, 0.265), (0.5, 0.505), (0.75, 0.745), (1, 0.97)],
-            grain: 0.18, halation: 0.04, cameraID: "fujifilm", cameraName: "富士",
+            grain: 0.42, halation: 0.04, cameraID: "fujifilm", cameraName: "富士",
             cameraIntro: "富士经典三款：CC 沉稳去饱和、CN 青绿负片、NN 暖旧柔。",
             cameraTags: ["胶片模拟", "经典", "三款"], cubeName: "FujifilmCN", defaultStrength: 0.86, vignette: 0, highlightShoulder: 1.0, skinProtect: 0.6, warmMidHigh: 0.25, redYellowCap: 0.7, midContrast: 0.2),
         FilmStock(
             id: "fuji-nn", name: "NN 怀旧负片", note: "富士 · NN 暖旧柔 · 橄榄绿",
             temperatureShift: 0, tintShift: 0, saturation: 1.01, contrast: 0.99, brightness: 0,
             matrix: nil, toneCurve: [(0, 0), (0.25, 0.24), (0.5, 0.498), (0.75, 0.735), (1, 0.96)],
-            grain: 0.1, halation: 0.05, cameraID: "fujifilm", cameraName: "富士",
+            grain: 0.30, halation: 0.05, cameraID: "fujifilm", cameraName: "富士",
             cameraIntro: "富士经典三款：CC 沉稳去饱和、CN 青绿负片、NN 暖旧柔。",
             cameraTags: ["胶片模拟", "经典", "三款"], cubeName: "FujifilmNN", defaultStrength: 0.80, vignette: 0, highlightShoulder: 1.1, shadowChroma: 0.2, blackAnchor: 0.6, skinProtect: 0.6, warmMidHigh: 0.35, redYellowCap: 0.35, fogClear: 0.6),
         // 华为 P9 徕卡：中性微冷、红扎实、绿深沉、蓝青冷（refs/huawei-p9）

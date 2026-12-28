@@ -33,7 +33,7 @@ struct ContentView: View {
     @State private var showFilmDrawer = false
     /// 六点面板：胶片/质感（默认打开先看到胶片选项）
     @State private var showControlPanel = false
-    /// 二级菜单上拉展开三级（相机介绍/色彩/画质/画幅/相机条）
+    /// 胶片紧凑态只有机型+预览，上拉展开详细调节（续批七十一）
     @State private var controlExpanded = false
     /// 顶栏二级菜单（一次只开一个，见 TopMenu）
     @State private var topMenu: TopMenu?
@@ -86,8 +86,8 @@ struct ContentView: View {
     @State private var histogramStore = HistogramStore()
     @State private var toastToken = 0
     @State private var showAperture = false
-    /// 对焦后曝光小太阳：焦点框右侧落日橙小太阳，细线连回框边，
-    /// 上下拖动调曝光，无竖条胶囊滑杆
+    /// 对焦后曝光小太阳：框旁竖直细线+线上落日橙小太阳
+    /// （Apple 原版式，续批七十二），上下拖动沿线调曝光
     @State private var showFocusExposure = false
     @State private var focusExposureToken = 0
     /// 小太阳拖动起点曝光值与跟手偏移（松手回中，曝光保留）
@@ -704,7 +704,7 @@ struct ContentView: View {
     private var guideOverlay: some View {
         let pages: [(String, String, String)] = [
             ("camera.aperture", "光圈与风格", "点快门左侧光圈钮调 ƒ 值景深虚化（双击关闭）；点右下六点选模拟相机，横滑缩略图换风格"),
-            ("circle.grid.3x3.fill", "六点选相机和质感", "点右下六点选原生/油润/胶片预设与模拟相机/质感，上拉展开三级详情"),
+            ("circle.grid.3x3.fill", "六点选相机和质感", "点右下六点选原生/油润/胶片预设与模拟相机，上拉展开详细调节"),
             ("doc.on.doc", "RAW 双存", "顶栏 HEIF 胶囊切普通/RAW 与 12/24/48MP；RAW 存模拟成片 + 原片两张"),
             ("gearshape", "设置", "顶栏齿轮里有网格、水平仪、直方图、斑马纹、镜像前置等，都会记住"),
         ]
@@ -1973,29 +1973,24 @@ struct ContentView: View {
         }
     }
 
-    /// 对焦曝光小太阳：焦点框右侧落日橙小太阳，细线连回框边，
-    /// 上下拖动（任意行程、无轨道胶囊）调曝光补偿，
-    /// 太阳跟手移动、松手回中；双击太阳归零。
-    /// 命中区透明放大好拖，视觉只有小太阳本身。
+    /// 对焦曝光小太阳（续批七十二，照 Apple 原版）：对焦框
+    /// 旁一条竖直细线，太阳落在线上，上下拖动沿线调曝光
+    /// 补偿、松手回中；双击太阳归零。旧版框边斜连到太阳
+    /// 的斜线已删。命中区透明放大好拖，视觉只有线+小太阳。
     private func focusExposureSun(at point: CGPoint,
                                   width: CGFloat) -> some View {
-        let x = min(point.x + 56, width - 24)
-        // 细连接线：对焦框右边缘 -> 小太阳，拖动时跟随太阳斜连；
-        // 焦点贴右边缘、太阳与框重叠时不画线
-        let lineStartX = point.x + 34
-        let lineEndX = x - 12
-        let lineDX = lineEndX - lineStartX
-        let lineDY = focusExposureSunOffset
+        // 太阳恒在框外侧：右侧放得下走右侧（原版），
+        // 焦点贴右边缘时翻到左侧，线不压框、不出屏
+        let x = point.x + 56 <= width - 20
+            ? point.x + 56 : max(point.x - 56, 20)
         return ZStack {
-            if lineDX > 4 {
-                Rectangle()
-                    .fill(Color.sunset.opacity(0.85))
-                    .frame(width: hypot(lineDX, lineDY), height: 1)
-                    .rotationEffect(.radians(atan2(lineDY, lineDX)))
-                    .position(x: (lineStartX + lineEndX) / 2,
-                              y: point.y + lineDY / 2)
-                    .allowsHitTesting(false)
-            }
+            // 竖直曝光线：与太阳同 x，上下各伸约 84pt，
+            // 太阳拖动行程 ±72 始终落在线上
+            Rectangle()
+                .fill(Color.sunset.opacity(0.85))
+                .frame(width: 1, height: 168)
+                .position(x: x, y: point.y)
+                .allowsHitTesting(false)
             Image(systemName: "sun.max.fill")
             .font(.system(size: 20, weight: .semibold))
             .foregroundStyle(Color.sunset)
@@ -2413,7 +2408,7 @@ struct ContentView: View {
                         topMenu = nil
                         showAperture = false
                         // 每次点开六点先紧凑态（续批六十八）：
-                        // 胶片只到「自定义」，上拖才展开全部
+                        // 胶片紧凑只有机型+预览，上拖展开详细调节
                         if !showControlPanel { controlExpanded = false }
                         showControlPanel.toggle()
                     }
@@ -2784,7 +2779,7 @@ struct ContentView: View {
         }
     }
 
-    // MARK: 六点面板（二级悬停：原生/油润/胶片预设 + 胶片/质感；上拉三级详情）
+    // MARK: 六点面板（原生/油润/胶片预设；胶片紧凑机型+预览，上拉详细调节）
 
     private func closeControlPanel() {
         withAnimation(glassSpring) {
@@ -2793,14 +2788,29 @@ struct ContentView: View {
         }
     }
 
+    /// 六点面板下拉关闭判定（续批七十二）：只认足够距离
+    /// 的明确下拉，或带明显甩动速度的下拉；轻滑、横滑
+    /// 占主导一律不关。点面板外不关，关闭只走下拉/X。
+    private func isDeliberatePanelDismiss(_ value: DragGesture.Value) -> Bool {
+        let dy = value.translation.height
+        let dx = abs(value.translation.width)
+        guard dy > 0, dy > dx * 1.2 else { return false }
+        // predictedEndTranslation 含松手速度外推：
+        // 慢拖要过 110pt；甩动（外推明显超出实际行程）
+        // 实际行程过 64pt 即可，轻滑两者都够不到
+        let predicted = value.predictedEndTranslation.height
+        return dy > 110 || (dy > 64 && predicted > dy + 120)
+    }
+
     private var controlPanel: some View {
         VStack {
             Spacer(minLength: 64)
-            // 原生/油润只留最少项：面板按内容高度收紧，
-            // 不再撑满整屏留一大块空玻璃；胶片保持高面板
-            // 可滚动。切换预设时高度随内容弹簧动画伸缩。
+            // 原生/油润与胶片紧凑态按内容高度收紧，不撑
+            // 满整屏留空玻璃（续批七十一：紧凑只有机型+
+            // 预览，框随之变小）；胶片展开态才滚动。
+            // 切换预设/展开时高度随内容弹簧动画伸缩。
             Group {
-                if adj.originalMode {
+                if adj.originalMode || !controlExpanded {
                     AnyView(controlPanelContent)
                         .fixedSize(horizontal: false, vertical: true)
                         .transition(.opacity)
@@ -2818,34 +2828,51 @@ struct ContentView: View {
             .animation(glassSpring, value: adj.originalMode)
             .animation(.tapSelect, value: controlExpanded)
             .padding(.horizontal, 10).padding(.bottom, 8)
-            .simultaneousGesture(DragGesture(minimumDistance: 40).onEnded { value in
+            .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
                 // 紧凑态上拉展开全部调节；展开态滚动优先，
-                // 只在把手下拉收回紧凑（续批六十八）
-                if !adj.originalMode && !controlExpanded && value.translation.height < -60 {
+                // 只在把手下拉收回紧凑（续批六十八）。
+                // 关闭（续批七十二）：紧凑态明确下拉才关，
+                // 轻滑不关；展开态下拉只收回不直接关
+                if !adj.originalMode && !controlExpanded
+                    && value.translation.height < -60
+                    && -value.translation.height
+                        > abs(value.translation.width) * 1.2 {
                     withAnimation(glassSpring) { controlExpanded = true }
-                } else if !controlExpanded && value.translation.height > 60 {
+                } else if !controlExpanded
+                    && isDeliberatePanelDismiss(value) {
                     closeControlPanel()
                 }
             })
         }
-        .background(Color.black.opacity(0.25).ignoresSafeArea()
-            .onTapGesture { closeControlPanel() })
+        // 遮罩只压暗+拦住背后取景点按，不带点外关闭
+        // （续批七十二：关闭只走明确下拉或 X 按钮）
+        .background(Color.black.opacity(0.25).ignoresSafeArea())
     }
 
     /// 六点面板内容（原生/油润按内容高、胶片放进滚动区共用一份）
     private var controlPanelContent: some View {
         VStack(spacing: 10) {
-                // 拖拽把手：上拉展开三级，下拉收回二级/关闭
+                // 拖拽把手：上拉展开详细调节，下拉收回紧凑/关闭
                 Capsule().fill(Color.appFill.opacity(0.35)).frame(width: 44, height: 5)
                     .frame(maxWidth: .infinity).frame(height: 18)
                     .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 24).onEnded { value in
-                        withAnimation(glassSpring) {
-                            if value.translation.height < -40 {
+                    .highPriorityGesture(DragGesture(minimumDistance: 12).onEnded { value in
+                        // 把手下拉与面板同判定（续批七十二）：
+                        // 轻滑不收回/不关闭，明确下拉才生效；
+                        // 展开态先收回紧凑，再下拉才关闭
+                        if value.translation.height < -40
+                            && -value.translation.height
+                                > abs(value.translation.width) * 1.2 {
+                            withAnimation(glassSpring) {
                                 controlExpanded = true
-                            } else if value.translation.height > 40 {
-                                if controlExpanded { controlExpanded = false }
-                                else { closeControlPanel() }
+                            }
+                        } else if isDeliberatePanelDismiss(value) {
+                            if controlExpanded {
+                                withAnimation(glassSpring) {
+                                    controlExpanded = false
+                                }
+                            } else {
+                                closeControlPanel()
                             }
                         }
                     })
@@ -2854,7 +2881,7 @@ struct ContentView: View {
                 // 一键预设（六点菜单顶部一行三等宽）：原生/油润/胶片
                 AnyView(presetRow)
 
-                // 三级展开时二级页签淡化（层级淡化）
+                // 页签行（标题/样片/关闭）
                 AnyView(controlPanelHeader)
 
                 if adj.originalMode {
@@ -2863,25 +2890,18 @@ struct ContentView: View {
                     AnyView(originalPanel)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 } else {
-                    // 模拟相机栏在最上（胶片/质感、原图下方），先选相机再调参数
+                    // 机型栏在最上，先选机型再看预览/调参数
                     AnyView(cameraStripSection)
+                    // 紧凑态（续批七十一，Fu 定）：点击胶片
+                    // 只有机型+风格预览（含「自定义」），
+                    // 不堆调节；预览展开态也只出现这一份，
+                    // 不再上下重复两条风格条。
+                    AnyView(compactFilmBody)
                     if controlExpanded {
-                        // 展开态：全部调节+相机详情同页滚动
-                        // （续批六十八），下拉把手收回紧凑
-                        ScrollView(showsIndicators: false) {
-                            VStack(spacing: 14) {
-                                AnyView(controlPanelBody)
-                                AnyView(cameraDetailPanel)
-                            }
-                            .padding(.bottom, 4)
-                        }
-                        .frame(maxHeight: 560)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
-                    } else {
-                        // 紧凑态（续批六十八）：只到风格条
-                        // 「自定义」为止，强度/质感/导入 LUT
-                        // 上拖展开才出现，框不再过大内容过满
-                        AnyView(compactFilmBody)
+                        // 上拖展开：详细调节同页接在预览下方
+                        // （强度/质感/画质/画幅/介绍/导入），
+                        // 外层滚动，下拉把手收回紧凑
+                        AnyView(controlPanelBody)
                             .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
                 }
@@ -3002,7 +3022,7 @@ struct ContentView: View {
                 if adj.strength <= 0.001 {
                     adj.strength = stock.defaultStrength
                 }
-                // 切到胶片强制默认关锐化；之后仍可在三级画质手动开，
+                // 切到胶片强制默认关锐化；之后仍可在展开画质手动开，
                 // 下次再点胶片预设会再次回到默认关
                 adj.sharpeningEnabled = false
                 controlExpanded = false // 切胶片先紧凑（续批六十八）
@@ -3066,8 +3086,8 @@ struct ContentView: View {
         .animation(.tapSelect, value: adj.originalMode)
     }
 
-    /// 紧凑态胶片页（续批六十八）：只有风格条，
-    /// 末尾即「自定义」按钮；其余调节上拖展开
+    /// 紧凑态胶片预览（续批七十一）：只有风格预览条，
+    /// 末尾即「自定义」按钮；详细调节上拖展开
     private var compactFilmBody: some View {
         StyleThumbnailStrip(
             stock: $stock, adj: adj, cubeCache: cubeCache,
@@ -3076,18 +3096,23 @@ struct ContentView: View {
             precache: true).equatable()
     }
 
-    /// 胶片与质感合并一页：风格/强度/质感/颗粒/导入 LUT
+    /// 展开态详细调节（续批七十一合并原二级/三级）：
+    /// 强度/质感/画质/画幅/相机介绍/导入 LUT 同页，
+    /// 画质与画幅并入此页；「色彩配置」整段删除
+    /// （与机型条+风格预览重复选风格、强度重复一份）。
+    /// 各区 AnyView 擦除保泛型嵌套封顶（续批六十二）。
     private var controlPanelBody: some View {
-        VStack(spacing: 10) {
-            StyleThumbnailStrip(
-                stock: $stock, adj: adj, cubeCache: cubeCache,
-                baseImage: drawerSnapshot, refreshToken: drawerSnapshotToken,
-                onCustomize: { openFilmDrawer(palette: true) },
-                precache: true).equatable()
-            AnyView(strengthRow)
-            TextureControlsView(adj: $adj).equatable()
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(spacing: 10) {
+                AnyView(strengthRow)
+                TextureControlsView(adj: $adj).equatable()
+            }
+            AnyView(qualitySection)
+            AnyView(aspectSection)
+            AnyView(cameraIntroSection)
             AnyView(importedLUTSection)
         }
+        .padding(.top, 4)
     }
 
     /// 导入 LUT：文件选择导入 .cube，列表可选可删
@@ -3225,19 +3250,8 @@ struct ContentView: View {
         }
     }
 
-    // MARK: 三级菜单（上拉展开：相机介绍/色彩配置/画质风格/画幅/相机条）
-    // 整体风格与二级一致（黑底液态玻璃+落日橙黄），只参考参考图的内容结构。
-
-    private var cameraDetailPanel: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            AnyView(cameraIntroSection)
-            AnyView(colorConfigSection)
-            AnyView(qualitySection)
-            AnyView(aspectSection)
-            // 导入 LUT 已在展开态调节区出现，不重复（续批六十八）
-        }
-        .opacity(adj.originalMode ? 0.85 : 1)
-    }
+    // MARK: 展开调节分区（画质/画幅/相机介绍，续批七十一合并）
+    // 「色彩配置」已删：选风格走机型条+预览条，强度只留一份。
 
     private var cameraIntroSection: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -3264,62 +3278,6 @@ struct ContentView: View {
             Text(stock.strippingCameraPrefix(from: stock.cameraIntro))
                 .font(.subheadline).foregroundStyle(Color.appPrimaryText.opacity(0.75))
                 .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private var colorConfigSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("色彩配置").font(.headline).foregroundStyle(Color.appPrimaryText)
-            HStack(spacing: 12) {
-                ForEach(favorites.ordered(
-                    FilmStock.stocks(forCamera: stock.cameraID))) { item in
-                    let selected = stock.id == item.id
-                    Button {
-                        withAnimation(.tapSelect) { stock = item }
-                        Haptics.impact(.light)
-                    } label: {
-                        VStack(spacing: 8) {
-                            ZStack(alignment: .bottomTrailing) {
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .fill(LinearGradient(
-                                        colors: [Color.sunset,
-                                                 Color(red: 0.85, green: 0.25, blue: 0.15)],
-                                        startPoint: .topLeading, endPoint: .bottomTrailing))
-                                    .frame(height: 64)
-                                Text(item.name)
-                                    .font(.subheadline.bold()).foregroundStyle(Color.appPrimaryText)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(10)
-                                if selected {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(.black, Color.sunset)
-                                        .offset(x: 6, y: 6)
-                                        .transition(.scale(scale: 0.5)
-                                            .combined(with: .opacity))
-                                }
-                            }
-                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(selected ? Color.sunset
-                                              : Color.appFill.opacity(0.2),
-                                              lineWidth: selected ? 2.5 : 1))
-                            Text(item.noteWithoutCameraPrefix)
-                                .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.6))
-                                .lineLimit(2).multilineTextAlignment(.center)
-                                .frame(height: 28)
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .animation(.tapSelect, value: selected)
-                    .disabled(adj.originalMode)
-                    .opacity(adj.originalMode ? 0.4 : 1)
-                    .accessibilityLabel(item.name)
-                    .accessibilityValue(selected ? "已选" : "")
-                }
-            }
-            .animation(.tapSelect, value: stock.id)
-            strengthRow
-                .disabled(adj.originalMode)
-                .opacity(adj.originalMode ? 0.4 : 1)
         }
     }
 

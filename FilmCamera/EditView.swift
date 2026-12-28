@@ -28,6 +28,12 @@ struct EditView: View {
     let cubeCache: [String: CubeLUT]
     /// 编辑底图只解码一次（RAW 用 CIRAWFilter 保留宽容度，失败回退处理后图）
     private let baseImage: CIImage
+    /// 拖动中小图底图（续批七十二）：宽封顶 720 的降采样
+    /// 副本，滑杆拖动时全管线只算这张小图（约旧 1400 宽
+    /// 1/4 像素），后台渲染实时回显不卡滑杆；松手再用
+    /// baseImage 补一帧 1400 宽清晰图。保存恒走 baseImage
+    /// 全分辨率，不受小图影响
+    private let interactiveBaseImage: CIImage
     @State var stock: FilmStock
     @State var adj: FilmAdjustments
     @Environment(\.dismiss) private var dismiss
@@ -45,6 +51,12 @@ struct EditView: View {
     @State private var lastRenderAdj: FilmAdjustments?
     @State private var lastRenderLUTID: String?
     @State private var lastRenderZoomed = false
+    /// 滑杆/调色板拖动中（续批七十二）：true 时渲染走
+    /// 720 宽小图实时回显，松手置 false 并补清晰帧
+    @State private var isInteractiveEditing = false
+    /// 上次渲染是否小图档：同参数小图->清晰也要重渲染，
+    /// 防松手后停在小图糊帧
+    @State private var lastRenderInteractive = false
     /// 底部图标栏当前面板：风格/质感/调整（原生相册编辑式）
     @State private var panelTab: EditPanelTab = .style
     /// 风格面板内是否显示「自定义」二维调色板
@@ -107,7 +119,16 @@ struct EditView: View {
         }
         // 按拍摄画幅中心裁切成片（原生画幅行为）；RAW 原片数据本身不裁，
         // 保存时仍原样写入，可后期重新构图
-        baseImage = Self.cropped(decoded, aspect: capture.cropAspect)
+        let croppedBase = Self.cropped(decoded, aspect: capture.cropAspect)
+        baseImage = croppedBase
+        let baseExtent = croppedBase.extent
+        if baseExtent.width > 720, baseExtent.width.isFinite {
+            let scale = 720 / baseExtent.width
+            interactiveBaseImage = croppedBase.transformed(
+                by: CGAffineTransform(scaleX: scale, y: scale))
+        } else {
+            interactiveBaseImage = croppedBase
+        }
     }
 
     private var cubeLUT: CubeLUT? {
@@ -291,7 +312,9 @@ struct EditView: View {
     private func panel(height: CGFloat) -> some View {
         Group {
             if panelTab == .style && showsPalette {
-                PalettePadView(adj: $adj, compact: true).equatable()
+                PalettePadView(adj: $adj, compact: true,
+                               onEditingChanged: { setInteractiveEditing($0) })
+                    .equatable()
                     .frame(maxWidth: .infinity)
                     .frame(height: height)
                     .overlay(alignment: .topTrailing) {
@@ -361,7 +384,7 @@ struct EditView: View {
                     bigTitleUsesCameraName: true).equatable()
                 // 模拟强度只留这一处入口（调整页的重复行已删）
                 EditStrengthRow(adj: $adj,
-                                onEditingEnded: { scheduleRender() })
+                                onEditingChanged: { setInteractiveEditing($0) })
                     .equatable()
             }
         case .texture:
@@ -467,7 +490,9 @@ struct EditView: View {
             Label("质感", systemImage: "sparkles")
                 .font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
                 .lineLimit(1)
-            TextureControlsView(adj: $adj).equatable()
+            TextureControlsView(adj: $adj,
+                                onEditingChanged: { setInteractiveEditing($0) })
+                .equatable()
         }
     }
 
@@ -529,35 +554,52 @@ struct EditView: View {
     }
 
     /// 紧凑滑杆行（Equatable 子视图：拖一根滑杆只重绘该行，
-    /// 其余行/面板不跟着重算；松手冲刷最后一帧渲染）
+    /// 其余行/面板不跟着重算；拖动小图实时/松手补清晰帧）
     private func paramRow(_ title: String, value: Binding<Double>,
                           range: ClosedRange<Double>,
                           format: @escaping (Double) -> String,
                           resetValue: Double? = nil) -> some View {
         EditParamRow(title: title, value: value, range: range,
                      format: format, resetValue: resetValue,
-                     onEditingEnded: { scheduleRender() })
+                     onEditingChanged: { setInteractiveEditing($0) })
             .equatable()
     }
 
     // MARK: 渲染与保存
 
+    /// 滑杆/调色板拖动状态（续批七十二）：拖动中切小图
+    /// 实时渲染；松手切回清晰档并立即排一帧（同参数也
+    /// 重渲染，见 lastRenderInteractive 判定）
+    private func setInteractiveEditing(_ editing: Bool) {
+        if editing {
+            isInteractiveEditing = true
+        } else if isInteractiveEditing {
+            isInteractiveEditing = false
+            scheduleRender()
+        }
+    }
+
     /// 预览渲染（即时 + 合并，不防抖延迟）：
-    /// - 参数一变立即启动渲染（无旧版 60ms 睡眠，点风格/
-    ///   拖滑杆同帧开始出图）；
+    /// - 参数一变立即启动后台渲染（无旧版 60ms 睡眠，
+    ///   点风格/拖滑杆同帧开始出图，滑杆本身不被渲染堵）；
+    /// - 拖动中走 720 宽小图全管线（颗粒/暗角/halation
+    ///   等效果照常实时可见，只降像素量），松手补 1400
+    ///   宽清晰帧；放大看细节时拖动也走清晰档保颗粒真实；
     /// - 渲染进行中再来的变化只记 pending，不并行抢 GPU，
     ///   当前帧一完成立刻用最新参数补渲染一帧——中间值合并、
     ///   最终值永不丢、松手后最多等一帧渲染时长；
     /// - generation 校验：旧帧结果绝不覆盖新参数的画面；
-    /// - 同参数重复触发（松手冲刷等）直接跳过不重算。
+    /// - 同参数同档位重复触发直接跳过不重算。
     private func scheduleRender() {
         let currentAdj = adj
         let lutID = cubeLUT?.id
+        let interactive = isInteractiveEditing && !editZoomed
         if !renderInFlight,
            lastRenderStockID == stock.id,
            lastRenderAdj == currentAdj,
            lastRenderLUTID == lutID,
            lastRenderZoomed == editZoomed,
+           lastRenderInteractive == interactive,
            previewImage != nil {
             return
         }
@@ -577,15 +619,20 @@ struct EditView: View {
         lastRenderAdj = currentAdj
         lastRenderLUTID = lutID
         lastRenderZoomed = editZoomed
-        let base = baseImage
+        let interactive = isInteractiveEditing && !editZoomed
+        lastRenderInteractive = interactive
+        // 拖动中小图底图（已降采样，不再二次缩放）；
+        // 其余走全底图，渲染前按档位封顶宽度
+        let base = interactive ? interactiveBaseImage : baseImage
         let currentStock = stock, lut = cubeLUT
         let zoomed = editZoomed
         let focusPoint = capture.focusPoint
         Task.detached(priority: .userInitiated) {
             var image = base
-            // 放大看颗粒时升采样渲染，细节真实不糊
+            // 放大看颗粒时升采样渲染，细节真实不糊；
+            // 拖动中小图已封顶 720，不进此分支
             let maxWidth: CGFloat = zoomed ? 2600 : 1400
-            if image.extent.width > maxWidth {
+            if !interactive, image.extent.width > maxWidth {
                 let scale = maxWidth / image.extent.width
                 image = image.transformed(
                     by: CGAffineTransform(scaleX: scale, y: scale))
@@ -631,14 +678,9 @@ struct EditView: View {
     /// 第一眼有图，不等整条处理管线（3b）
     private func seedPreviewIfNeeded() {
         guard previewImage == nil else { return }
-        let base = baseImage
+        // 垫图直接用 720 小图底图，不再从全图降采样
+        let image = interactiveBaseImage
         Task.detached(priority: .userInitiated) {
-            var image = base
-            if image.extent.width > 900 {
-                let scale = 900 / image.extent.width
-                image = image.transformed(
-                    by: CGAffineTransform(scaleX: scale, y: scale))
-            }
             let ui = FilmProcessor.shared.context.createCGImage(
                 image, from: image.extent)
                 .map { UIImage(cgImage: $0) }
@@ -849,7 +891,7 @@ private struct EditZoomableImage: View {
 /// 模拟强度行（Equatable：其它参数变化时整行跳过）
 private struct EditStrengthRow: View, Equatable {
     @Binding var adj: FilmAdjustments
-    var onEditingEnded: () -> Void
+    var onEditingChanged: (Bool) -> Void
 
     static func == (lhs: EditStrengthRow, rhs: EditStrengthRow) -> Bool {
         lhs.adj.strength == rhs.adj.strength
@@ -867,9 +909,7 @@ private struct EditStrengthRow: View, Equatable {
                 set: { adj.strength = $0
                        if adj.originalMode { adj.originalMode = false } }),
                 range: 0...1,
-                onEditingChanged: { editing in
-                    if !editing { onEditingEnded() }
-                })
+                onEditingChanged: onEditingChanged)
                 .frame(height: 28)
             Text("\(Int((min(max(adj.strength, 0), 1) * 100).rounded()))")
                 .font(.caption2.monospacedDigit())
@@ -889,7 +929,7 @@ private struct EditParamRow: View, Equatable {
     let range: ClosedRange<Double>
     let format: (Double) -> String
     var resetValue: Double? = nil
-    var onEditingEnded: () -> Void
+    var onEditingChanged: (Bool) -> Void
 
     static func == (lhs: EditParamRow, rhs: EditParamRow) -> Bool {
         lhs.title == rhs.title
@@ -904,9 +944,7 @@ private struct EditParamRow: View, Equatable {
                 .lineLimit(1).minimumScaleFactor(0.75)
                 .frame(width: 68, alignment: .leading)
             GuardedSlider(value: $value, range: range,
-                          onEditingChanged: { editing in
-                              if !editing { onEditingEnded() }
-                          })
+                          onEditingChanged: onEditingChanged)
                 .frame(height: 28)
             Text(format(value))
                 .font(.caption2.monospacedDigit())

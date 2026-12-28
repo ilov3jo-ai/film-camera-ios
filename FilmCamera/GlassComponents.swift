@@ -741,6 +741,10 @@ struct LevelOverlayView: View, Equatable {
 /// 原生形式：四档横排选项 + 刻度强度滑杆 + 分隔线右侧颗粒圆形开关。
 struct TextureControlsView: View, Equatable {
     @Binding var adj: FilmAdjustments
+    /// 滑杆拖动开始/结束（编辑页据此切小图实时渲染/
+    /// 松手补清晰帧，续批七十二）；拍摄页不传、行为不变。
+    /// Equatable 只比 adj 字段，回调不参与比较
+    var onEditingChanged: ((Bool) -> Void)? = nil
 
     /// 只比本视图用到的字段：强度/曝光等其它滑杆拖动时整棵跳过，
     /// 自身滑杆（颗粒/质感强度）变化仍同帧更新
@@ -819,9 +823,12 @@ struct TextureControlsView: View, Equatable {
                     GuardedSlider(value: Binding(
                         get: { adj.grain },
                         set: { adj.grain = $0; adj.grainEnabled = $0 > 0.001; adj.grainSize = 0.3 + 0.5 * $0 }),
-                                  range: 0...1, tint: Color.appPrimaryText)
+                                  range: 0...1, tint: Color.appPrimaryText,
+                                  onEditingChanged: onEditingChanged)
                 } else {
-                    GuardedSlider(value: $adj.textureIntensity, range: 0...0.65, tint: Color.appPrimaryText)
+                    GuardedSlider(value: $adj.textureIntensity, range: 0...0.65,
+                                  tint: Color.appPrimaryText,
+                                  onEditingChanged: onEditingChanged)
                 }
                 TickRowView().equatable()
                     .padding(.horizontal, 2)
@@ -1743,6 +1750,9 @@ struct PaletteDotGridView: View, Equatable {
 
 struct PalettePadView: View, Equatable {
     @Binding var adj: FilmAdjustments
+    /// 拖动开始/结束（编辑页小图实时渲染，续批七十二）；
+    /// 拍摄页不传、行为不变。Equatable 不比回调
+    var onEditingChanged: ((Bool) -> Void)? = nil
 
     /// 只比调色板三值：其它参数滑杆拖动时整棵跳过
     static func == (lhs: PalettePadView, rhs: PalettePadView) -> Bool {
@@ -1803,13 +1813,16 @@ struct PalettePadView: View, Equatable {
                         .equatable()
                         .frame(height: 20)
                     .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                        let ratio = min(max(value.location.x / max(geo.size.width, 1), 0), 1)
-                        let next = (ratio * 100).rounded()
-                        if next != adj.paletteIntensity {
-                            adj.paletteIntensity = next
+                    .gesture(DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            onEditingChanged?(true)
+                            let ratio = min(max(value.location.x / max(geo.size.width, 1), 0), 1)
+                            let next = (ratio * 100).rounded()
+                            if next != adj.paletteIntensity {
+                                adj.paletteIntensity = next
+                            }
                         }
-                    })
+                        .onEnded { _ in onEditingChanged?(false) })
                 }
                 .frame(height: 20)
                 Button {
@@ -1866,7 +1879,9 @@ struct PalettePadView: View, Equatable {
                     .strokeBorder(Color.appPrimaryText.opacity(0.35), lineWidth: 1))
             .shadow(color: .black.opacity(0.4), radius: 10, y: 5)
             .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                onEditingChanged?(true)
                 let x = min(max(value.location.x, 0), width)
                 let y = min(max(value.location.y, 0), height)
                 // 量化值没变不写 adj：避免同格内拖动反复触发
@@ -1879,7 +1894,8 @@ struct PalettePadView: View, Equatable {
                 if nextTone != adj.paletteTone {
                     adj.paletteTone = nextTone
                 }
-            })
+                }
+                .onEnded { _ in onEditingChanged?(false) })
             .position(x: geo.size.width / 2, y: geo.size.height / 2)
         }
         .frame(height: padSide)
