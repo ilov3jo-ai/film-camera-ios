@@ -2138,10 +2138,14 @@ struct ContentView: View {
         // 松手吸附最近档；点按任意档同样生效（minimumDistance 0）
         let stops: [CGFloat] = camera.hasUltraWide ? [0.5, 1, 2, 5] : [1, 2, 5]
         // 续批四十七方案1：轨道高 48、单一 thumb 高 40（上下各 4 呼吸边）
-        let item: CGFloat = 42 * capsuleScale
+        // 档距拉开+气泡椭圆（续批六十八）：旧版档宽 42
+        // 间距 2、气泡 42×40 近正圆；现档宽 46、间距 8
+        // （同底部导航段间距观感），气泡约 52×38 椭圆，
+        // 不与模式气泡同长
+        let item: CGFloat = 46 * capsuleScale
         let trackHeight: CGFloat = 48 * capsuleScale
         let thumbHeight: CGFloat = 40 * capsuleScale
-        let spacing: CGFloat = 2, pad: CGFloat = 6
+        let spacing: CGFloat = 8, pad: CGFloat = 8
         let step = item + spacing
         let width = item * CGFloat(stops.count) + spacing * CGFloat(stops.count - 1) + pad * 2
         let centers = stops.indices.map { pad + item / 2 + CGFloat($0) * step }
@@ -2157,7 +2161,7 @@ struct ContentView: View {
         let activeIndex = zoomDragIndex
             ?? stops.indices.min(by: { abs(stops[$0] - camera.zoom) < abs(stops[$1] - camera.zoom) }) ?? 0
         // 气泡宽封顶：大字号 capsuleScale 放大时拉伸后仍不越轨道缘
-        let bubbleWidth = min(item + 4, (pad + item / 2) * 2 / 1.32)
+        let bubbleWidth = min(item + 6, (pad + item / 2) * 2 / 1.18)
         return ZStack(alignment: .leading) {
             // 轨道半透明实色不套玻璃（续批六十三）：气泡是
             // 唯一玻璃层，防轨道+气泡双高光/融合糊边
@@ -2180,9 +2184,9 @@ struct ContentView: View {
             // 官方气泡盖文字上方折射放大（续批六十三）：
             // 宽 item+4、高 thumb，拖动横拉 1.16 后半宽
             // 26.7<首档中心 27、纵胀 42.8<轨道 48，不越缘
-            LiquidDragBubble(width: bubbleWidth, height: thumbHeight,
+            LiquidDragBubble(width: bubbleWidth, height: 38 * capsuleScale,
                              dragging: zoomDragging,
-                             stretchX: 1.32)
+                             stretchX: 1.18)
                 .offset(x: (zoomDragX ?? restX) - bubbleWidth / 2)
         }
         .liquidGlassContainer(spacing: 2)
@@ -2398,6 +2402,9 @@ struct ContentView: View {
                         showFilmDrawer = false
                         topMenu = nil
                         showAperture = false
+                        // 每次点开六点先紧凑态（续批六十八）：
+                        // 胶片只到「自定义」，上拖才展开全部
+                        if !showControlPanel { controlExpanded = false }
                         showControlPanel.toggle()
                     }
                     Haptics.impact(.light)
@@ -2802,7 +2809,8 @@ struct ContentView: View {
             .animation(.tapSelect, value: controlExpanded)
             .padding(.horizontal, 10).padding(.bottom, 8)
             .simultaneousGesture(DragGesture(minimumDistance: 40).onEnded { value in
-                // 二级悬停时上拉进三级；三级内滚动优先，只在把手下拉收回
+                // 紧凑态上拉展开全部调节；展开态滚动优先，
+                // 只在把手下拉收回紧凑（续批六十八）
                 if !adj.originalMode && !controlExpanded && value.translation.height < -60 {
                     withAnimation(glassSpring) { controlExpanded = true }
                 } else if !controlExpanded && value.translation.height > 60 {
@@ -2831,14 +2839,13 @@ struct ContentView: View {
                             }
                         }
                     })
-                    .accessibilityLabel(controlExpanded ? "下拉收回" : "上拉展开相机详情")
+                    .accessibilityLabel(controlExpanded ? "下拉收回" : "上拉展开全部调节")
 
                 // 一键预设（六点菜单顶部一行三等宽）：原生/油润/胶片
                 AnyView(presetRow)
 
                 // 三级展开时二级页签淡化（层级淡化）
                 AnyView(controlPanelHeader)
-                    .opacity(controlExpanded ? 0.45 : 1)
 
                 if adj.originalMode {
                     // 原生/油润预设只留最少项（锐化），防抖/HDR/Live/
@@ -2848,24 +2855,29 @@ struct ContentView: View {
                 } else {
                     // 模拟相机栏在最上（胶片/质感、原图下方），先选相机再调参数
                     AnyView(cameraStripSection)
-                        .opacity(controlExpanded ? 0.45 : 1)
                     if controlExpanded {
+                        // 展开态：全部调节+相机详情同页滚动
+                        // （续批六十八），下拉把手收回紧凑
                         ScrollView(showsIndicators: false) {
-                            AnyView(cameraDetailPanel)
-                                .padding(.bottom, 4)
+                            VStack(spacing: 14) {
+                                AnyView(controlPanelBody)
+                                AnyView(cameraDetailPanel)
+                            }
+                            .padding(.bottom, 4)
                         }
-                        .frame(maxHeight: 540)
+                        .frame(maxHeight: 560)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                     } else {
-                        // 胶片页按内容自然高度收紧，不撑满留空缺
-                        // （水印/时间戳移走后下方曾空一大块）
-                        AnyView(controlPanelBody)
+                        // 紧凑态（续批六十八）：只到风格条
+                        // 「自定义」为止，强度/质感/导入 LUT
+                        // 上拖展开才出现，框不再过大内容过满
+                        AnyView(compactFilmBody)
                             .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
                 }
 
                 if !controlExpanded && !adj.originalMode {
-                    Text("上拉查看相机详情")
+                    Text("上拉展开全部调节")
                         .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.45))
                         .transition(.opacity)
                 }
@@ -2983,6 +2995,7 @@ struct ContentView: View {
                 // 切到胶片强制默认关锐化；之后仍可在三级画质手动开，
                 // 下次再点胶片预设会再次回到默认关
                 adj.sharpeningEnabled = false
+                controlExpanded = false // 切胶片先紧凑（续批六十八）
             }
         }
         Haptics.impact(.medium)
@@ -3041,6 +3054,16 @@ struct ContentView: View {
             .accessibilityLabel("关闭面板")
         }
         .animation(.tapSelect, value: adj.originalMode)
+    }
+
+    /// 紧凑态胶片页（续批六十八）：只有风格条，
+    /// 末尾即「自定义」按钮；其余调节上拖展开
+    private var compactFilmBody: some View {
+        StyleThumbnailStrip(
+            stock: $stock, adj: adj, cubeCache: cubeCache,
+            baseImage: drawerSnapshot, refreshToken: drawerSnapshotToken,
+            onCustomize: { openFilmDrawer(palette: true) },
+            precache: true).equatable()
     }
 
     /// 胶片与质感合并一页：风格/强度/质感/颗粒/导入 LUT
@@ -3201,7 +3224,7 @@ struct ContentView: View {
             AnyView(colorConfigSection)
             AnyView(qualitySection)
             AnyView(aspectSection)
-            AnyView(importedLUTSection)
+            // 导入 LUT 已在展开态调节区出现，不重复（续批六十八）
         }
         .opacity(adj.originalMode ? 0.85 : 1)
     }

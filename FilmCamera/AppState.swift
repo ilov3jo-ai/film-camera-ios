@@ -320,11 +320,25 @@ final class StyleThumbnailCache {
             let processed = FilmProcessor.shared.process(
                 image, stock: item, adj: itemAdj, cubeLUT: lut, seed: 7)
             let rect = CGRect(origin: .zero, size: image.extent.size)
+            // 处理后 extent 可能偏移/扩张（续批六十八）：
+            // 先归一原点再按底图 rect 取图，旧版直接取
+            // 偶发空图=灰格；再失败退底图原图占位
+            let placed = processed.extent.origin == .zero
+                || !processed.extent.origin.x.isFinite
+                || !processed.extent.origin.y.isFinite
+                ? processed
+                : processed.transformed(by: CGAffineTransform(
+                    translationX: -processed.extent.origin.x,
+                    y: -processed.extent.origin.y))
             if let cg = FilmProcessor.shared.context.createCGImage(
-                processed, from: rect) {
+                placed, from: rect)
+                ?? FilmProcessor.shared.context.createCGImage(
+                    placed, from: placed.extent) {
                 result[item.id] = UIImage(cgImage: cg)
             } else if let cg = FilmProcessor.shared.context
-                .createCGImage(image, from: rect) {
+                .createCGImage(image, from: rect)
+                ?? FilmProcessor.shared.context.createCGImage(
+                    image, from: image.extent) {
                 // 单款渲染出空图也给底图占位，绝不留空格
                 result[item.id] = UIImage(cgImage: cg)
             }
@@ -355,8 +369,10 @@ final class StyleThumbnailCache {
             translationX: -image.extent.origin.x,
             y: -image.extent.origin.y))
         guard let cg = FilmProcessor.shared.context.createCGImage(
-            image, from: CGRect(origin: .zero,
-                                size: image.extent.size))
+                image, from: CGRect(origin: .zero,
+                                    size: image.extent.size))
+            ?? FilmProcessor.shared.context.createCGImage(
+                image, from: image.extent)
         else { return nil }
         return UIImage(cgImage: cg)
     }

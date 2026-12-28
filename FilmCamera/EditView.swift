@@ -190,7 +190,7 @@ struct EditView: View {
                 .padding(.bottom, geo.safeAreaInsets.bottom + bottomGap)
             }
             // 顶栏/面板/页签同一玻璃容器（续批四十八）
-            .liquidGlassContainer(spacing: 8)
+            .liquidGlassContainer(spacing: 4) // 融合距小于段间距，底栏三段不连块（续批六十八）
         }
         .ignoresSafeArea()
         .appAppearance()
@@ -353,6 +353,7 @@ struct EditView: View {
                 StyleThumbnailStrip(
                     stock: $stock, adj: adj, cubeCache: cubeCache,
                     baseImage: baseImage,
+                    fallbackImage: previewImage,
                     onCustomize: {
                         withAnimation(.tapSelect) { showsPalette = true }
                     },

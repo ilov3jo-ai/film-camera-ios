@@ -50,7 +50,7 @@ extension CameraManager {
         // <1/30 秒直接丢帧，队列不堆积；环形片段
         // 30fps，静图取 lastFrame 全尺寸帧不受节流
         liveRingGateLock.lock()
-        let accepted = liveEncodeInFlight < 2
+        let accepted = liveEncodeInFlight < 3 // 三路编码（续批六十八）
             && !liveSynthesizingGate
             && (time - lastLiveRingEncodeTime >= 1.0 / 30.0
                 || time < lastLiveRingEncodeTime)
@@ -67,11 +67,13 @@ extension CameraManager {
                 self.liveRingGateLock.unlock()
             }
             var frame = image
-            // 长边封顶 1280（竖帧 2160x3840 旧版只看宽
-            // 缩到 1920x3413，90 帧合成内存爆炸偶发闪退）
+            // 长边封顶 960（续批六十八）：1280 JPEG 编码
+            // 与预览共用 CIContext 太慢，环形帧稀疏到
+            // 播放只动两下；960 仍够 Live 片段清晰度，
+            // 编码快约四成，30fps 密度跟得上
             let longSide = max(frame.extent.width, frame.extent.height)
-            if longSide > 1280 {
-                let scale = 1280 / longSide
+            if longSide > 960 {
+                let scale = 960 / longSide
                 frame = frame.transformed(
                     by: CGAffineTransform(scaleX: scale, y: scale))
             }
@@ -79,7 +81,7 @@ extension CameraManager {
                 .jpegRepresentation(of: frame,
                                     colorSpace: FilmProcessor.sRGBSpace,
                                     options: [CIImageRepresentationOption(
-                                        rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.78])
+                                        rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.72])
             else { return }
             // 环形数组仍 liveQueue 独占；并发编码完成顺序
             // 不定，按时间戳插入保序，合成取帧不乱序
@@ -145,7 +147,7 @@ extension CameraManager {
         // 持有像素缓冲引用，延迟物化不会被池回收复用
         let stillFrame = frame
         // 环形帧时间戳是采集时钟，与 CACurrentMediaTime 同源
-        liveQueue.asyncAfter(deadline: .now() + 1.55) {
+        liveQueue.asyncAfter(deadline: .now() + 1.8) { // 多等 0.25 秒让尾部帧编码入环（续批六十八）
             // 快照冻结（数组拷贝，独立于环形缓冲后续写入），
             // 此刻才关门控暂停环形编码，合成与编码不并发
             // 抢共享 CIContext；后 1.5 秒帧已完整入环
@@ -248,7 +250,7 @@ extension CameraManager {
         liveContentIdentifier: String, location: CLLocation?,
         completion: @escaping (URL?) -> Void) {
         BootLog.write("live synthesize begin frames=\(frames.count) audio=\(audio.count)")
-        guard frames.count >= 10,
+        guard frames.count >= 6,
               let firstRaw = CIImage(data: frames[0].data) else {
             BootLog.write("live synthesize abort frames=\(frames.count)")
             completion(nil); return
@@ -400,7 +402,7 @@ extension CameraManager {
                 rawValue: "mdta/com.apple.quicktime.still-image-time")
             timeItem.dataType = kCMMetadataBaseDataType_SInt8 as String
             timeItem.value = NSNumber(value: -1)
-            let stillOffset = max(0, pressTime - frames[0].time)
+            let stillOffset = 1.5 // 固定时间轴按下点恒在 1.5 秒（续批六十八）
             let group = AVTimedMetadataGroup(
                 items: [timeItem],
                 timeRange: CMTimeRange(
@@ -411,7 +413,10 @@ extension CameraManager {
                 BootLog.write("live still-image-time append failed: \(String(describing: writer.error))")
             }
         }
-        let startTime = frames[0].time
+        // 固定约 3 秒时间轴（续批六十八）：按下前/后各
+        // 1.5 秒，首尾缺帧用最近帧垫齐，时长不再随
+        // 环形帧跨度缩水成只动两下
+        let startTime = pressTime - 1.5
         // 用 adaptor 自己的 pixelBufferPool（续批四十，
         // Apple 文档口径）：自建 pool 属性与 adaptor
         // 声明不一致时 append 可能抛异常
@@ -425,8 +430,8 @@ extension CameraManager {
         // 也按 1/30 网格取最近一帧（重复帧复用已处理
         // pixelBuffer 不重算），片段恒定帧率播放，
         // 不再两帧跳/忽快忽慢。时长以首尾帧真实跨度为准
-        let duration = max(0, frames[frames.count - 1].time - startTime)
-        let stepCount = max(1, Int((duration * 30).rounded()))
+        let duration = 3.0
+        let stepCount = Int((duration * 30).rounded())
         var sourceIndex = 0
         var cachedIndex = -1
         var cachedBuffer: CVPixelBuffer?
@@ -435,6 +440,13 @@ extension CameraManager {
             let target = startTime + Double(step) / 30.0
             while sourceIndex + 1 < frames.count,
                   frames[sourceIndex + 1].time <= target {
+                sourceIndex += 1
+            }
+            // 目标时刻落在两帧之间取更近一帧，稀疏帧
+            // 也不长时间冻在旧帧上
+            if sourceIndex + 1 < frames.count,
+               frames[sourceIndex + 1].time - target
+                < target - frames[sourceIndex].time {
                 sourceIndex += 1
             }
             let pixelBuffer: CVPixelBuffer?
@@ -493,7 +505,7 @@ extension CameraManager {
         }
         videoInput.markAsFinished()
         metadataInput?.markAsFinished()
-        BootLog.write("live video appended=\(appended) sourceFrames=\(frames.count)")
+        BootLog.write("live video appended=\(appended) sourceFrames=\(frames.count) span=\(String(format: "%.2f", frames[frames.count - 1].time - frames[0].time)) duration=3.0")
         if let audioInput {
             var lastAudioPTS = -1.0
             for item in audio {
@@ -583,7 +595,7 @@ extension CameraManager {
             if writer.status == .failed {
                 BootLog.write("live writer failed: \(String(describing: writer.error))")
             }
-            let ok = writer.status == .completed && appended >= 10
+            let ok = writer.status == .completed && appended >= 60
                 && FileManager.default.fileExists(atPath: url.path)
             BootLog.write("live synthesize frames=\(appended) audio=\(audio.count) ok=\(ok)")
             if !ok { try? FileManager.default.removeItem(at: url) }

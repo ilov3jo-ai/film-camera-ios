@@ -2010,6 +2010,8 @@ private struct PhotoViewerPage: View, Equatable {
     /// Live 长按播放：配对 .MOV 播放器，按住播松开停回静图
     @State private var livePlayer: AVPlayer?
     @State private var livePlaying = false
+    /// 手指仍按住：播完循环重播，松手才停（续批六十八）
+    @State private var liveHolding = false
     /// Live 配对路径只查一次（旧版 computed 每帧 body 都查
     /// 文件系统，捏合/平移时每帧一次 syscall）
     @State private var liveURL: URL?
@@ -2129,7 +2131,15 @@ private struct PhotoViewerPage: View, Equatable {
             for: .AVPlayerItemDidPlayToEndTime)) { note in
             if let item = note.object as? AVPlayerItem,
                item === livePlayer?.currentItem {
-                stopLive()
+                if liveHolding, let livePlayer {
+                    // 按住不松循环播（续批六十八）
+                    livePlayer.seek(to: .zero, toleranceBefore: .zero,
+                                    toleranceAfter: .zero) { _ in
+                        if liveHolding { livePlayer.play() }
+                    }
+                } else {
+                    stopLive()
+                }
             }
         }
     }
@@ -2141,8 +2151,8 @@ private struct PhotoViewerPage: View, Equatable {
         // 大图左右滑不动。长按失败（滑动）不触发播放，
         // 横滑完整交给分页；松手 onEnded 停播。
         LongPressGesture(minimumDuration: 0.35)
-            .onChanged { _ in startLive() }
-            .onEnded { _ in stopLive() }
+            .onChanged { _ in liveHolding = true; startLive() }
+            .onEnded { _ in liveHolding = false; stopLive() }
     }
 
     /// 预载播放器停在 0 秒（续批六十六）：本地文件
@@ -2163,12 +2173,15 @@ private struct PhotoViewerPage: View, Equatable {
         guard let livePlayer else { return }
         // 已播过才回 0 秒（容差 0 精确回首帧），
         // 预载停在 0 秒时直接播不 seek
+        livePlaying = true
         if livePlayer.currentTime().seconds > 0.05 {
             livePlayer.seek(to: .zero, toleranceBefore: .zero,
-                            toleranceAfter: .zero)
+                            toleranceAfter: .zero) { _ in
+                if liveHolding { livePlayer.play() }
+            }
+        } else {
+            livePlayer.play()
         }
-        livePlayer.play()
-        livePlaying = true
         Haptics.impact(.light)
     }
 
@@ -2176,6 +2189,7 @@ private struct PhotoViewerPage: View, Equatable {
     /// player 保留预载不销毁，播放层随 livePlaying
     /// 撤下，静图手势/分页/下滑立即恢复
     private func stopLive() {
+        liveHolding = false
         livePlayer?.pause()
         livePlaying = false
         livePlayer?.seek(to: .zero, toleranceBefore: .zero,

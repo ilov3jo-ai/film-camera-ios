@@ -285,12 +285,16 @@ struct LiquidDragBubble: View {
     var body: some View {
         Group {
             if reduceTransparency {
-                Capsule().fill(Color.white.opacity(0.26))
+                Capsule().fill(Color.white.opacity(dragging ? 0.26 : 0.16))
                     .overlay(Capsule().strokeBorder(
                         Color.white.opacity(0.35), lineWidth: 1))
             } else if #available(iOS 26.0, *) {
+                // 静止 regular 弱折射（续批六十八）：旧版恒
+                // clear interactive，放着不动也强折射文字；
+                // 只有拖动才切 clear interactive 放大折射
                 Color.clear
-                    .glassEffect(.clear.interactive(), in: Capsule())
+                    .glassEffect(dragging ? .clear.interactive() : .regular,
+                                 in: Capsule())
             } else {
                 Capsule().fill(.ultraThinMaterial)
                     .overlay(Capsule().strokeBorder(
@@ -889,6 +893,9 @@ struct StyleThumbnailStrip: View, Equatable {
     var cubeCache: [String: CubeLUT]
     /// 缩略图底图（编辑页=当前照片，拍摄页=取景帧快照）；nil 时渐变占位
     var baseImage: CIImage?
+    /// 兜底原图（编辑页预览图）：缩略图未生成/生成失败时
+    /// 先显示原图，绝不灰格（续批六十八）
+    var fallbackImage: UIImage? = nil
     /// 底图刷新令牌（编辑页换图时 +1，重新生成缩略图）
     var refreshToken: Int = 0
     /// 「自定义」按钮回调（打开二维调色板）；nil 时不显示
@@ -917,6 +924,7 @@ struct StyleThumbnailStrip: View, Equatable {
             && lhs.adj.paletteColor == rhs.adj.paletteColor
             && lhs.cubeCache.mapValues(\.id) == rhs.cubeCache.mapValues(\.id)
             && lhs.baseImage === rhs.baseImage
+            && lhs.fallbackImage === rhs.fallbackImage
             && lhs.refreshToken == rhs.refreshToken
             && lhs.precache == rhs.precache
             && lhs.compact == rhs.compact
@@ -956,8 +964,11 @@ struct StyleThumbnailStrip: View, Equatable {
         // 带底图身份：底图后到/更换必重跑生成（旧版 key
         // 不含底图，首开底图暂缺重试耗尽后永不补=灰格）
         let baseKey = baseImage.map { String(ObjectIdentifier($0).hashValue) } ?? "nobase"
-        return precache ? "precache-\(refreshToken)-\(baseKey)-" + cubeCache.values.map(\.id).sorted().joined(separator: ",")
-            : "\(refreshToken)-\(baseKey)-\(Int(adj.paletteTone))-\(Int(adj.paletteColor))"
+        // 编辑页也带 LUT 身份：LUT 后到必重生成（旧版不带，
+        // 无 LUT 版/失败版被 key 钉死不再重试=灰格）
+        let cubeKey = cubeCache.values.map(\.id).sorted().joined(separator: ",")
+        return precache ? "precache-\(refreshToken)-\(baseKey)-" + cubeKey
+            : "\(refreshToken)-\(baseKey)-\(cubeKey)-\(Int(adj.paletteTone))-\(Int(adj.paletteColor))"
     }
 
     /// 大标题：编辑页写模拟机型名（类型名在方框下已有）；
@@ -1056,7 +1067,7 @@ struct StyleThumbnailStrip: View, Equatable {
             ? (FixedSample.primary ?? baseImage) : baseImage
         let plain = seedBase.flatMap {
             StyleThumbnailCache.plainThumbnail(baseImage: $0)
-        } ?? (precache ? FixedSample.primaryUIImage : nil)
+        } ?? fallbackImage ?? FixedSample.primaryUIImage
         guard let plain else { return }
         for item in FilmStock.all where thumbnails[item.id] == nil {
             thumbnails[item.id] = plain
@@ -1083,7 +1094,8 @@ struct StyleThumbnailStrip: View, Equatable {
                     ZStack(alignment: .topTrailing) {
                         Group {
                             if let image = thumbnails[item.id]
-                                ?? (precache ? FixedSample.primaryUIImage : nil) {
+                                ?? fallbackImage
+                                ?? FixedSample.primaryUIImage {
                                 Image(uiImage: image)
                                     .resizable().scaledToFill()
                             } else {
@@ -1200,13 +1212,19 @@ struct StyleThumbnailStrip: View, Equatable {
                 // 底图已刷新则丢弃旧结果，避免串图
                 guard token == refreshToken else { return }
                 if !rendered.isEmpty {
-                    thumbnails = rendered
-                    return
+                    // 合并而非整表替换：单轮部分成功不抹掉
+                    // 已有垫图/已生成图，缺失款继续重试补齐
+                    thumbnails.merge(rendered) { _, new in new }
+                    if thumbnails.count >= FilmStock.all.count {
+                        return
+                    }
                 }
                 if attempt < 7 {
+                    seedPlainThumbnails()
                     try? await Task.sleep(nanoseconds: 400_000_000)
                     continue
                 }
+                seedPlainThumbnails()
                 return
             }
         }
@@ -1878,7 +1896,10 @@ struct NativeEditTabBar: View, Equatable {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
+        // 三段间距 12（续批六十八）：旧版 spacing 0 且整页
+        // 玻璃容器 spacing 8，相邻段玻璃必然融合成一块；
+        // 间距大于容器融合距，三段各自独立成胶囊
+        HStack(spacing: 12) {
             ForEach(EditPanelTab.allCases) { tab in
                 Button {
                     withAnimation(.tapSelect) { selection = tab }
@@ -1913,7 +1934,7 @@ struct NativeEditTabBar: View, Equatable {
                 .accessibilityValue(selection == tab ? "当前" : "")
             }
         }
-        .padding(.horizontal, 10).padding(.vertical, 4)
+        .padding(.horizontal, 4).padding(.vertical, 4)
         .frame(maxWidth: .infinity)
         // 编辑底 Dock 大玻璃面（恒深色）；圆角取栏高一半
         // （24）：999 超高胶囊两端被裁切（Fu 真机反馈）
