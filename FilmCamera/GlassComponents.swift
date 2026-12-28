@@ -1,5 +1,16 @@
 import SwiftUI
+import AVFoundation
+import CoreMotion
+import CoreImage
+import MetalKit
 import UIKit
+import UniformTypeIdentifiers
+import ImageIO
+import Photos
+import CoreLocation
+
+// 液态玻璃与通用 UI 组件（拆包合并，逻辑不变）
+
 
 // 液态玻璃与通用 UI 组件（续批三十自 ContentView 纯结构拆分，逻辑不变）
 
@@ -312,6 +323,1520 @@ struct LiquidDragBubble: View {
         .frame(width: diameter, height: diameter)
         .shadow(color: .black.opacity(0.2), radius: 12, y: 5)
         .allowsHitTesting(false)
+    }
+}
+
+
+// MARK: - 自 ContentView 迁入的通用 UI 组件（拆包，逻辑不变）
+
+// MARK: - 水印 / 时间戳（样式/位置/自定义文字，拍摄与编辑共用）
+
+extension MarkStyle {
+    var uiLabel: String {
+        switch self {
+        case .off: return "关"
+        case .watermark: return "水印"
+        case .date: return "日期"
+        case .both: return "两者"
+        }
+    }
+    var uiShowsWatermark: Bool { self == .watermark || self == .both }
+    var uiShowsDate: Bool { self == .date || self == .both }
+}
+
+extension MarkPosition {
+    var uiLabel: String {
+        switch self {
+        case .bottomRight: return "右下"
+        case .bottomLeft: return "左下"
+        case .topRight: return "右上"
+        case .topLeft: return "左上"
+        }
+    }
+    var uiAlignment: Alignment {
+        switch self {
+        case .bottomRight: return .bottomTrailing
+        case .bottomLeft: return .bottomLeading
+        case .topRight: return .topTrailing
+        case .topLeft: return .topLeading
+        }
+    }
+    var uiIsTop: Bool { self == .topRight || self == .topLeft }
+    var uiIsLeft: Bool { self == .bottomLeft || self == .topLeft }
+}
+
+/// 时间戳默认文字（用户未自定义时）：'26 12 27 橙色日期戳式。
+/// 取景叠层每次 body 重渲染都会调它：按本地日期缓存一天，
+/// 不再逐帧新建 DateFormatter（其创建是毫秒级开销）。
+private let dateStampCacheLock = NSLock()
+private var cachedDateStamp: (day: String, text: String)?
+func defaultDateStampText() -> String {
+    let now = Date()
+    let parts = Calendar.current.dateComponents([.year, .month, .day], from: now)
+    let day = "\(parts.year ?? 0)-\(parts.month ?? 0)-\(parts.day ?? 0)"
+    dateStampCacheLock.lock()
+    if let cached = cachedDateStamp, cached.day == day {
+        dateStampCacheLock.unlock()
+        return cached.text
+    }
+    dateStampCacheLock.unlock()
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.calendar = Calendar(identifier: .gregorian)
+    formatter.dateFormat = "'\u{2019}'yy MM dd"
+    let text = formatter.string(from: now)
+    dateStampCacheLock.lock()
+    cachedDateStamp = (day, text)
+    dateStampCacheLock.unlock()
+    return text
+}
+
+/// 水印/日期样式 + 位置 + 时间戳文字编辑。改动即写 adj，
+/// 取景/编辑预览叠层与导出绘制都读同一 adj，所见即所得。
+struct MarkControlsView: View, Equatable {
+    /// 只比水印相关字段：设置页其它开关/adj 其它字段变化时整棵跳过
+    static func == (lhs: MarkControlsView, rhs: MarkControlsView) -> Bool {
+        lhs.adj.markStyle == rhs.adj.markStyle
+            && lhs.adj.markPosition == rhs.adj.markPosition
+            && lhs.adj.customDateText == rhs.adj.customDateText
+    }
+
+    @Binding var adj: FilmAdjustments
+    @Environment(\.colorScheme) private var colorScheme
+    /// 设置页浅色模式下文字转深色（深色模式保持原白字）
+    private var primaryText: Color { colorScheme == .dark ? .white : .black }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("水印 / 日期").font(.subheadline.bold()).foregroundStyle(primaryText)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                Spacer(minLength: 4)
+                HStack(spacing: 6) {
+                    ForEach([MarkStyle.off, .watermark, .date, .both], id: \.uiLabel) { style in
+                        markSegment(style.uiLabel, selected: adj.markStyle == style) {
+                            adj.markStyle = style
+                        }
+                    }
+                }
+            }
+            if adj.markStyle != .off {
+                HStack(spacing: 8) {
+                    Text("位置").font(.footnote).foregroundStyle(primaryText.opacity(0.75))
+                        .frame(width: 36, alignment: .leading)
+                    HStack(spacing: 6) {
+                        ForEach([MarkPosition.bottomRight, .bottomLeft,
+                                 .topRight, .topLeft], id: \.uiLabel) { position in
+                            markSegment(position.uiLabel,
+                                        selected: adj.markPosition == position) {
+                                adj.markPosition = position
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .transition(.opacity)
+            }
+            if adj.markStyle.uiShowsDate {
+                HStack(spacing: 8) {
+                    Text("文字").font(.footnote).foregroundStyle(primaryText.opacity(0.75))
+                        .frame(width: 36, alignment: .leading)
+                    TextField(defaultDateStampText(), text: $adj.customDateText)
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(primaryText)
+                        .tint(Color.sunset)
+                        .submitLabel(.done)
+                        .autocorrectionDisabled()
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                    if !adj.customDateText.isEmpty {
+                        Button {
+                            adj.customDateText = ""
+                            Haptics.impact(.light)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.bold())
+                                .foregroundStyle(primaryText.opacity(0.75))
+                                .frame(width: 28, height: 28)
+                                .liquidGlass(cornerRadius: 999, interactive: true)
+                        }
+                        .accessibilityLabel("恢复默认日期")
+                    }
+                }
+                Text("留空用当天日期；预览与成片同位置同文字")
+                    .font(.caption2).foregroundStyle(primaryText.opacity(0.45))
+            }
+        }
+        .animation(.tapSelect, value: adj.markStyle)
+        .animation(.tapSelect, value: adj.markPosition)
+    }
+
+    private func markSegment(_ title: String, selected: Bool,
+                             action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.impact(.light)
+            withAnimation(.tapSelect) { action() }
+        } label: {
+            Text(title)
+                .font(.footnote.bold())
+                .foregroundStyle(selected ? .black : primaryText.opacity(0.85))
+                .lineLimit(1).minimumScaleFactor(0.8)
+                .padding(.horizontal, 11).padding(.vertical, 7)
+                .liquidGlass(cornerRadius: 999, interactive: true, tint: selected ? Color.sunset : nil)
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .animation(.tapSelect, value: selected)
+        .accessibilityLabel(title)
+        .accessibilityValue(selected ? "已选" : "")
+    }
+}
+
+/// 预览叠层：与导出绘制同一位置/文字/配色，实时可见。
+/// 调用方把本视图 frame 到实际画面矩形上。
+struct MarkPreviewOverlay: View, Equatable {
+    var adj: FilmAdjustments
+
+    /// 只比叠层真正用到的字段：曝光/强度等滑杆拖动时 adj 全量
+    /// 变化不再让水印叠层跟着重算（合成 Equatable 会比全字段）
+    static func == (lhs: MarkPreviewOverlay, rhs: MarkPreviewOverlay) -> Bool {
+        lhs.adj.originalMode == rhs.adj.originalMode
+            && lhs.adj.markStyle == rhs.adj.markStyle
+            && lhs.adj.markPosition == rhs.adj.markPosition
+            && lhs.adj.customDateText == rhs.adj.customDateText
+    }
+
+    var body: some View {
+        if !adj.originalMode && adj.markStyle != .off {
+            ZStack(alignment: adj.markPosition.uiAlignment) {
+                Color.clear
+                VStack(alignment: adj.markPosition.uiIsLeft ? .leading : .trailing,
+                       spacing: 2) {
+                    if adj.markStyle.uiShowsWatermark {
+                        Text("Lumen Film")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color.appPrimaryText.opacity(0.88))
+                            .shadow(color: .black.opacity(0.45), radius: 3)
+                    }
+                    if adj.markStyle.uiShowsDate {
+                        Text(adj.customDateText.isEmpty
+                             ? defaultDateStampText() : adj.customDateText)
+                            .font(.system(size: 15, weight: .bold, design: .monospaced))
+                            .foregroundStyle(Color(red: 1.0, green: 0.55, blue: 0.1))
+                            .shadow(color: Color(red: 1, green: 0.3, blue: 0).opacity(0.8),
+                                    radius: 4)
+                    }
+                }
+                .lineLimit(1)
+                .padding(14)
+            }
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+// MARK: - 导出 JPEG（像素尺寸严格 = 原图，修 439MP）
+
+/// 按下/抬起上报的 ButtonStyle：touch down 即回调，
+/// 不依赖 DragGesture 与 Button 的手势竞争结果
+/// （Live 长按震动一直没感觉：simultaneousGesture
+/// 的 onChanged 在真机被 Button 吞掉不触发）。
+struct PressReportingButtonStyle: ButtonStyle {
+    var onPressChange: (Bool) -> Void
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .onChange(of: configuration.isPressed) { _, pressed in
+                onPressChange(pressed)
+            }
+    }
+}
+
+/// 液态阻尼滑杆（Fu 要求）：拖动时滑块拉长形变、轨道变粗，
+/// 数值带阻尼跟随手指（不瞬间跳），松手弹簧落定；
+/// 防误触：只有从滑块附近起手才生效，碰旁边不跳值。
+struct GuardedSlider: View {
+    @Binding var value: Double
+    var range: ClosedRange<Double>
+    var tint: Color = Color.sunset
+    /// 拖动开始/结束回调（编辑页松手立即冲刷最后一帧渲染，
+    /// 不等防抖窗口）；nil 时行为与旧版完全一致
+    var onEditingChanged: ((Bool) -> Void)? = nil
+    // 原生 Slider：UIKit 手势方向判定，竖滑让给 ScrollView、
+    // 横滑调值。旧自绘 DragGesture(minimumDistance:2) 把竖滑
+    // 全吃掉，编辑参数页右侧（滑杆区）上下滑不动、误触多。
+    var body: some View {
+        Slider(value: $value, in: range,
+               onEditingChanged: { editing in onEditingChanged?(editing) })
+            .tint(tint)
+            .frame(height: 32)
+    }
+}
+
+// MARK: - 水平仪（取景水平线，CoreMotion 重力方向）
+
+/// 水平仪观察隔离层：只有本视图订阅 LevelMonitor 发布，
+/// ContentView 持引用不订阅，倾角更新不再重算整个拍摄页
+struct LevelOverlayHost: View {
+    @ObservedObject var monitor: LevelMonitor
+    var body: some View {
+        LevelOverlayView(rollDegrees: monitor.rollDegrees).equatable()
+    }
+}
+
+struct HistogramOverlayHost: View {
+    @ObservedObject var store: HistogramStore
+    var body: some View {
+        HistogramBarsView(bins: store.bins).equatable()
+            .frame(width: 118, height: 44)
+            .padding(8)
+            .liquidGlass(cornerRadius: 14)
+    }
+}
+
+/// 直方图柱（只依赖 bins，Equatable 跳过无关重渲染）
+struct HistogramBarsView: View, Equatable {
+    var bins: [Double]
+    var body: some View {
+        Canvas { context, size in
+            guard !bins.isEmpty else { return }
+            let barWidth = size.width / CGFloat(bins.count)
+            for (i, value) in bins.enumerated() {
+                let height = max(1, CGFloat(value) * size.height)
+                let rect = CGRect(x: CGFloat(i) * barWidth,
+                                  y: size.height - height,
+                                  width: max(1, barWidth - 1), height: height)
+                context.fill(Path(rect),
+                             with: .color(Color.appPrimaryText.opacity(0.85)))
+            }
+        }
+    }
+}
+
+/// 通用刻度行（静态/量化输入，Equatable 后滑杆拖动不重建 21 根刻度）
+struct TickRowView: View, Equatable {
+    /// 已点亮刻度数（0...21）；静态刻度传 -1（全灰两档）
+    var litCount: Int = -1
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(0..<21, id: \.self) { i in
+                Capsule()
+                    .fill(litCount >= 0
+                          ? (i < litCount ? Color.sunset
+                             : Color.appFill.opacity(0.3))
+                          : Color.appFill.opacity(i % 5 == 0 ? 0.55 : 0.28))
+                    .frame(width: litCount >= 0 ? 2.5 : 1.5,
+                           height: litCount >= 0
+                               ? (i % 5 == 0 ? 14 : 9)
+                               : (i % 5 == 0 ? 9 : 5))
+                if i < 20 { Spacer() }
+            }
+        }
+    }
+}
+
+/// 九宫格线（静态内容）：Equatable 后父视图重渲染时整棵跳过 diff，
+/// 不随相机状态发布反复重建 Path。
+struct GridOverlayView: View, Equatable {
+    var body: some View {
+        GeometryReader { geo in
+            Path { path in
+                for i in 1...2 {
+                    let x = geo.size.width * CGFloat(i) / 3
+                    path.move(to: CGPoint(x: x, y: 0))
+                    path.addLine(to: CGPoint(x: x, y: geo.size.height))
+                    let y = geo.size.height * CGFloat(i) / 3
+                    path.move(to: CGPoint(x: 0, y: y))
+                    path.addLine(to: CGPoint(x: geo.size.width, y: y))
+                }
+            }
+            .stroke(Color.appPrimaryText.opacity(0.35), lineWidth: 0.7)
+        }
+    }
+}
+
+/// 水平仪线：只依赖量化后的倾角，Equatable 跳过无关重渲染；
+/// 中央长线 + 两侧短线，水平时变黄（原生式）。
+struct LevelOverlayView: View, Equatable {
+    var rollDegrees: Double
+    var body: some View {
+        let isLevel = abs(rollDegrees) < 1
+        return HStack(spacing: 10) {
+            Capsule().frame(width: 18, height: 1)
+            Capsule().frame(width: 72, height: 1)
+            Capsule().frame(width: 18, height: 1)
+        }
+        .foregroundStyle(isLevel ? Color.sunset.opacity(0.85) : .white.opacity(0.4))
+        .rotationEffect(.degrees(-rollDegrees))
+        .animation(.easeOut(duration: 0.12), value: rollDegrees)
+    }
+}
+
+
+// MARK: - 质感+颗粒（原生摄影风格，拍摄页与编辑页共用）
+
+/// 原生形式：四档横排选项 + 刻度强度滑杆 + 分隔线右侧颗粒圆形开关。
+struct TextureControlsView: View, Equatable {
+    @Binding var adj: FilmAdjustments
+
+    /// 只比本视图用到的字段：强度/曝光等其它滑杆拖动时整棵跳过，
+    /// 自身滑杆（颗粒/质感强度）变化仍同帧更新
+    static func == (lhs: TextureControlsView, rhs: TextureControlsView) -> Bool {
+        lhs.adj.texture == rhs.adj.texture
+            && lhs.adj.grain == rhs.adj.grain
+            && lhs.adj.textureIntensity == rhs.adj.textureIntensity
+    }
+
+    var body: some View {
+        VStack(spacing: 16) {
+            textureStyleRow
+
+            textureIntensityRow
+        }
+    }
+
+    private var textureStyleRow: some View {
+        HStack(spacing: 8) {
+            ForEach(TextureStyle.allCases) { style in
+                Button {
+                    withAnimation(.tapSelect) {
+                        // 颗粒档即颗粒开关：选颗粒开颗粒（滑杆调强度），
+                        // 从颗粒切走关颗粒，不再有独立颗粒按钮
+                        if style == .grain {
+                            adj.grainEnabled = true
+                            if adj.grain < 0.05 { adj.grain = 0.5 }
+                        } else if adj.texture == .grain {
+                            adj.grainEnabled = false
+                        }
+                        adj.texture = style
+                    }
+                    Haptics.impact(.light)
+                } label: {
+                    // 图标与文字横向同行一排四等宽，不竖堆
+                    HStack(spacing: 5) {
+                        Image(systemName: style.icon)
+                            .font(.system(size: 16, weight: .medium))
+                        Text(style.label)
+                            .font(.caption.bold())
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                    }
+                    .foregroundStyle(adj.texture == style ? .black : Color.appPrimaryText)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 44)
+                    .liquidGlass(cornerRadius: 999, interactive: true,
+                                    tint: adj.texture == style ? Color.sunset : nil)
+                    .contentShape(Capsule())
+                }
+                .animation(.tapSelect, value: adj.texture)
+                .accessibilityLabel(style.label)
+                .accessibilityValue(adj.texture == style ? "已选" : "")
+            }
+        }
+        .animation(.tapSelect, value: adj.texture)
+    }
+
+    /// 强度滑杆：柔肤/光晕 0...65% 封顶（UI 显示 0...100），
+    /// 颗粒档滑杆直接调颗粒强度 0...100。下方独立颗粒按钮已取消。
+    private var textureIntensityRow: some View {
+        let isGrain = adj.texture == .grain
+        return VStack(spacing: 6) {
+            HStack {
+                Text(adj.texture.intensityTitle)
+                    .font(.caption).foregroundStyle(Color.appPrimaryText.opacity(0.75))
+                Spacer()
+                if adj.texture != .standard {
+                    Text("\(Int(((isGrain ? adj.grain : adj.textureIntensity / 0.65) * 100).rounded()))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Color.appPrimaryText.opacity(0.75))
+                }
+            }
+            VStack(spacing: 2) {
+                if isGrain {
+                    // 颗粒单滑杆：大小随强度联动，不再分开调
+                    GuardedSlider(value: Binding(
+                        get: { adj.grain },
+                        set: { adj.grain = $0; adj.grainSize = 0.3 + 0.5 * $0 }),
+                                  range: 0...1, tint: Color.appPrimaryText)
+                } else {
+                    GuardedSlider(value: $adj.textureIntensity, range: 0...0.65, tint: Color.appPrimaryText)
+                }
+                TickRowView().equatable()
+                    .padding(.horizontal, 2)
+            }
+            .opacity(adj.texture == .standard ? 0.3 : 1)
+            .disabled(adj.texture == .standard)
+        }
+    }
+}
+
+// MARK: - 风格缩略图预缓存（拍摄页：启动/首次打开后台预生成，打开菜单直接取）
+
+/// 旋转取景框图标（照原相机图手绘）：圆角人像框 + 人头肩剪影 +
+/// 右上/左下双弯箭头，表示旋转构图方向。
+struct RotateFrameIcon: View {
+    var active: Bool = false
+    var body: some View {
+        let color = active ? Color.sunset : Color.white
+        ZStack {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .stroke(color, lineWidth: 1.8)
+                .frame(width: 20, height: 15)
+            VStack(spacing: 1) {
+                Circle().fill(color).frame(width: 5, height: 5)
+                Capsule().fill(color).frame(width: 10, height: 4)
+            }
+            Image(systemName: "arrow.turn.up.right")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(color)
+                .offset(x: 13, y: -11)
+            Image(systemName: "arrow.turn.down.left")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(color)
+                .offset(x: -13, y: 11)
+        }
+        .frame(width: 34, height: 34)
+    }
+}
+
+extension FilmStock {
+    /// 说明文字去掉相机名前缀：大标题（相机条/三级介绍标题）已写相机名，
+    /// 下方风格条/色彩配置只留风格说明，不再重复「诺基亚 808 · …」。
+    /// note 形如「诺基亚 808 · 墨绿深蔚 · 浓郁」->「墨绿深蔚 · 浓郁」；
+    /// 去前缀后与风格名相同（导入 LUT）时返回空串，避免与标题重字。
+    var noteWithoutCameraPrefix: String {
+        let stripped = strippingCameraPrefix(from: note)
+        return stripped == name ? "" : stripped
+    }
+
+    /// 通用去前缀：文字以相机名开头时去掉相机名及随后的分隔符
+    func strippingCameraPrefix(from text: String) -> String {
+        guard !cameraName.isEmpty, text.hasPrefix(cameraName) else { return text }
+        var rest = String(text.dropFirst(cameraName.count))
+        for separator in [" · ", "·", "：", ":", " "] {
+            if rest.hasPrefix(separator) {
+                rest = String(rest.dropFirst(separator.count))
+                break
+            }
+        }
+        return rest.trimmingCharacters(in: .whitespaces)
+    }
+}
+
+// MARK: - 风格缩略图条（原生相册「风格」式：实时缩略图、居中选中、圆点指示）
+
+/// 每个胶片/风格用当前照片（编辑页）或取景帧（拍摄页）实时生成小缩略图，
+/// 名称在上方、底部圆点指示，滑动居中选择，液态玻璃底。
+/// 收藏（星标/长按切换，UserDefaults 存 stock id）排在最前面。
+struct StyleThumbnailStrip: View, Equatable {
+    @Binding var stock: FilmStock
+    var adj: FilmAdjustments
+    var cubeCache: [String: CubeLUT]
+    /// 缩略图底图（编辑页=当前照片，拍摄页=取景帧快照）；nil 时渐变占位
+    var baseImage: CIImage?
+    /// 底图刷新令牌（编辑页换图时 +1，重新生成缩略图）
+    var refreshToken: Int = 0
+    /// 「自定义」按钮回调（打开二维调色板）；nil 时不显示
+    var onCustomize: (() -> Void)? = nil
+    /// 拍摄页预缓存模式：直接取 StyleThumbnailCache，不现算（编辑页关）
+    var precache: Bool = false
+    /// 编辑页紧凑模式：标题/缩略图/圆点整体收缩，面板不压图片
+    var compact: Bool = false
+    /// 大标题写模拟机型名（编辑页：方框下已有风格类型名，不重复）
+    var bigTitleUsesCameraName: Bool = false
+
+    @State private var thumbnails: [String: UIImage] = [:]
+    /// 已滚到的风格 id：相机条/外部改 stock 时风格条跟随居中；
+    /// 本条点选时先记下再改 stock，onChange 见同 id 不重复滚，
+    /// 两条横滑互相 scrollTo 不成环（scrollTo 本身不改选中）。
+    @State private var lastScrolledStockID: String?
+    /// 收藏状态源（与相机条/三级菜单共用同一实例，改动即时全界面刷新）
+    @ObservedObject private var favorites = FavoriteStocksStore.shared
+
+    /// 只比本条真正依赖的输入：强度/曝光等滑杆拖动（adj 全量变）
+    /// 不再重建整条缩略图；选风格/调色板/LUT/底图变化同帧更新。
+    /// 内部 @State 缩略图与收藏发布不受影响，照常刷新。
+    static func == (lhs: StyleThumbnailStrip, rhs: StyleThumbnailStrip) -> Bool {
+        lhs.stock == rhs.stock
+            && lhs.adj.paletteTone == rhs.adj.paletteTone
+            && lhs.adj.paletteColor == rhs.adj.paletteColor
+            && lhs.cubeCache.mapValues(\.id) == rhs.cubeCache.mapValues(\.id)
+            && lhs.baseImage === rhs.baseImage
+            && lhs.refreshToken == rhs.refreshToken
+            && lhs.precache == rhs.precache
+            && lhs.compact == rhs.compact
+            && lhs.bigTitleUsesCameraName == rhs.bigTitleUsesCameraName
+            && (lhs.onCustomize == nil) == (rhs.onCustomize == nil)
+    }
+
+    /// 收藏置顶，其余保持原顺序
+    private var orderedStocks: [FilmStock] {
+        favorites.ordered(FilmStock.all)
+    }
+
+    private func toggleFavorite(_ item: FilmStock, proxy: ScrollViewProxy) {
+        var nowFavorite = false
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
+            nowFavorite = favorites.toggle(item.id)
+        }
+        Haptics.impact(.medium)
+        // 收藏后滚到最前让用户亲眼看到置顶（此前只重排不滚动，
+        // 视口停在原处，置顶发生在看不见的地方，像没生效）；
+        // 取消收藏则滚回该风格本身，避免它跳走后找不到。
+        DispatchQueue.main.async {
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                if nowFavorite, let first = orderedStocks.first {
+                    proxy.scrollTo(first.id, anchor: .leading)
+                } else {
+                    proxy.scrollTo(item.id, anchor: .center)
+                }
+            }
+        }
+    }
+
+    private var generationKey: String {
+        // 预缓存也带 refreshToken：每次打开抽屉/面板 token 都 +1，
+        // 任务必重跑补齐缩略图（旧版 key 不含 token，首次生成
+        // 若落空就再不重试，第一次打开一片空白、交互后才有）
+        precache ? "precache-\(refreshToken)-" + cubeCache.values.map(\.id).sorted().joined(separator: ",")
+            : "\(refreshToken)-\(Int(adj.paletteTone))-\(Int(adj.paletteColor))"
+    }
+
+    /// 大标题：编辑页写模拟机型名（类型名在方框下已有）；
+    /// 拍摄页写风格名（相机名已在相机条出现，不重复）
+    private var bigTitle: String {
+        bigTitleUsesCameraName ? stock.cameraName : stock.name
+    }
+
+    var body: some View {
+        VStack(spacing: compact ? 6 : 10) {
+            // 名称在上方（原生式），固定高度防跳动/重合
+            VStack(spacing: 2) {
+                Text(bigTitle)
+                    .font(compact ? .subheadline.bold() : .headline)
+                    .foregroundStyle(Color.appPrimaryText)
+                    .lineLimit(1).minimumScaleFactor(0.85)
+                    .id(bigTitle)
+                    .transition(.opacity)
+                Text(stock.noteWithoutCameraPrefix.isEmpty
+                     ? " " : stock.noteWithoutCameraPrefix)
+                    .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.55))
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .id(stock.id)
+                    .transition(.opacity)
+            }
+            .frame(height: compact ? 32 : 38)
+            .animation(.tapSelect, value: stock.id)
+
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: compact ? 9 : 12) {
+                        ForEach(orderedStocks) { item in
+                            thumbnail(for: item, proxy: proxy)
+                                .id(item.id)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 4)
+                }
+                .onAppear {
+                    lastScrolledStockID = stock.id
+                    proxy.scrollTo(stock.id, anchor: .center)
+                }
+                // 相机条选了别的相机/风格（stock 外部变化）时，
+                // 风格条跟随滚到新选中项居中（双向同步的这一向）
+                .onChange(of: stock.id) { _, newID in
+                    guard lastScrolledStockID != newID else { return }
+                    lastScrolledStockID = newID
+                    withAnimation(.tapSelect) {
+                        proxy.scrollTo(newID, anchor: .center)
+                    }
+                }
+            }
+            .frame(height: compact ? 76 : 92)
+
+            // 底部圆点指示（选中点平滑放大/变亮）
+            HStack(spacing: 6) {
+                ForEach(orderedStocks) { item in
+                    Circle()
+                        .fill(stock.id == item.id ? Color.appPrimaryText : Color.appFill.opacity(0.3))
+                        .frame(width: stock.id == item.id ? 7 : 5,
+                               height: stock.id == item.id ? 7 : 5)
+                }
+            }
+            .frame(height: compact ? 7 : 8)
+            .animation(.tapSelect, value: stock.id)
+
+            if let onCustomize {
+                Button {
+                    Haptics.impact(.light)
+                    onCustomize()
+                } label: {
+                    Text("自定义")
+                        .font(compact ? .footnote.bold() : .subheadline.bold())
+                        .foregroundStyle(Color.appPrimaryText)
+                        .padding(.horizontal, compact ? 18 : 22)
+                        .padding(.vertical, compact ? 6 : 8)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+            }
+        }
+        .onAppear {
+            // 首帧先同步取预缓存，不等后台任务（编辑页不用缓存）
+            if precache, thumbnails.isEmpty {
+                thumbnails = StyleThumbnailCache.shared.cachedImages()
+            }
+        }
+        .task(id: generationKey) { await generateThumbnails() }
+    }
+
+    private func thumbnail(for item: FilmStock, proxy: ScrollViewProxy) -> some View {
+        let selected = stock.id == item.id
+        let isFavorite = favorites.contains(item.id)
+        return ZStack(alignment: .topLeading) {
+            Button {
+                // 点选即生效：直接写 stock，取景预览下一帧就换影调；
+                // 不再用滚动位置反推选中，避免滑动吸附把选择顶回去（看似没作用）
+                // 先记已滚 id，onChange(stock.id) 见同 id 跳过，
+                // 不与这里的 scrollTo 叠加成两次滚动
+                lastScrolledStockID = item.id
+                withAnimation(.tapSelect) { stock = item }
+                Haptics.impact(.light)
+                withAnimation(.tapSelect) {
+                    proxy.scrollTo(item.id, anchor: .center)
+                }
+            } label: {
+                VStack(spacing: compact ? 4 : 5) {
+                    ZStack(alignment: .topTrailing) {
+                        Group {
+                            if let image = thumbnails[item.id] {
+                                Image(uiImage: image)
+                                    .resizable().scaledToFill()
+                            } else {
+                                LinearGradient(
+                                    colors: item.isMonochrome
+                                        ? [.white, .gray]
+                                        : [Color.appFill.opacity(0.35), Color.appFill.opacity(0.12)],
+                                    startPoint: .topLeading, endPoint: .bottomTrailing)
+                            }
+                        }
+                        .frame(width: compact ? 50 : 60,
+                               height: compact ? 50 : 60)
+                        .clipShape(RoundedRectangle(cornerRadius: compact ? 12 : 14,
+                                                    style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: compact ? 12 : 14,
+                                             style: .continuous)
+                                .strokeBorder(selected ? Color.sunset : .white.opacity(0.25),
+                                              lineWidth: selected ? 2.5 : 1))
+                        if selected {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: compact ? 15 : 17, weight: .bold))
+                                .foregroundStyle(.black, Color.appPrimaryText)
+                                .offset(x: 5, y: -5)
+                                .transition(.scale(scale: 0.5).combined(with: .opacity))
+                        }
+                    }
+                    Text(item.name)
+                        .font(.caption2.weight(selected ? .bold : .regular))
+                        .foregroundStyle(selected ? Color.appPrimaryText : Color.appPrimaryText.opacity(0.65))
+                        .lineLimit(1).minimumScaleFactor(0.75)
+                        .frame(width: compact ? 58 : 68, height: 14)
+                }
+                .opacity(selected ? 1 : 0.8)
+                .scaleEffect(selected ? 1 : 0.97)
+                .animation(.tapSelect, value: selected)
+            }
+            .accessibilityLabel(item.name)
+            .accessibilityValue(selected ? "已选" : "")
+            .onLongPressGesture(minimumDuration: 0.45) {
+                toggleFavorite(item, proxy: proxy)
+            }
+
+            // 星标不常显：长按收藏后才出现星标（置顶标识），
+            // 再长按取消收藏星标消失；不占点按热区、不挡缩略图
+            if isFavorite {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(Color.sunset)
+                    .frame(width: 24, height: 24)
+                    .background(.black.opacity(0.45), in: Circle())
+                    .offset(x: -5, y: -5)
+                    .allowsHitTesting(false)
+                    .transition(.scale(scale: 0.4).combined(with: .opacity))
+                    .accessibilityLabel("已收藏 \(item.name)，长按取消")
+            }
+        }
+    }
+
+    /// 缩略图来源：拍摄页先取预缓存（齐全直接用，不现算），
+    /// 缺失才后台补生成并回填缓存；编辑页按当前照片现生成。
+    /// 首次打开若预热还没跑完/底图暂缺，短暂等待后重试几轮，
+    /// 不再一片空白等用户交互（任务被新 token 取代时即停）。
+    private func generateThumbnails() async {
+        for attempt in 0..<4 {
+            if Task.isCancelled { return }
+            if precache {
+                StyleThumbnailCache.shared.prepare(cubeCount: cubeCache.count)
+                let cached = StyleThumbnailCache.shared.cachedImages()
+                if !cached.isEmpty { thumbnails = cached }
+                if StyleThumbnailCache.shared.isComplete { return }
+            }
+            // 拍摄页固定样片（缺失时退回取景帧快照）；编辑页用当前照片
+            guard let renderBase = precache
+                    ? (FixedSample.primary ?? baseImage) : baseImage else {
+                if precache, attempt < 3 {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    continue
+                }
+                return
+            }
+            let token = refreshToken
+            let currentAdj = adj
+            let cache = cubeCache
+            let useCache = precache
+            let stocksToRender = useCache
+                ? FilmStock.all.filter {
+                    StyleThumbnailCache.shared.cachedImages()[$0.id] == nil }
+                : FilmStock.all
+            if stocksToRender.isEmpty {
+                if useCache {
+                    thumbnails = StyleThumbnailCache.shared.cachedImages()
+                }
+                return
+            }
+            let rendered: [String: UIImage] = await Task.detached(priority: .userInitiated) {
+                StyleThumbnailCache.render(baseImage: renderBase, stocks: stocksToRender,
+                                           adj: currentAdj, cubeCache: cache)
+            }.value
+            if useCache {
+                if !rendered.isEmpty {
+                    StyleThumbnailCache.shared.store(rendered)
+                }
+                thumbnails = StyleThumbnailCache.shared.cachedImages()
+                if StyleThumbnailCache.shared.isComplete { return }
+                // 仍有缺失（预热并发/LUT 后到清缓存等）：等一拍再补
+                if attempt < 3 {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    continue
+                }
+                return
+            } else {
+                // 底图已刷新则丢弃旧结果，避免串图
+                guard token == refreshToken else { return }
+                if !rendered.isEmpty {
+                    thumbnails = rendered
+                    return
+                }
+                if attempt < 3 {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    continue
+                }
+                return
+            }
+        }
+    }
+}
+
+// MARK: - 样片对比（整页上原始 / 下效果，三预设对应全）
+
+/// 六点面板「样片」整页：固定样片图（SampleA，Fu 指定图）上半页
+/// 原始图、下半页效果图，上下等高、图片完整显示居中、留空均衡。
+/// 三预设对应全：原生 = 原始图对原生效果（原片 + 锐化）；
+/// 油润 = 原始图对无锐化油润（原片不加锐化）；胶片 = 原始图对
+/// 当前相机当前风格，相机条 + 风格条补全，全部风格可达。页内可切三预设预览对应效果，不改变当前拍摄预设；
+/// 胶片页选相机/风格回写拍摄页（与此前一致）。
+struct CameraSampleSheet: View {
+    @Binding var stock: FilmStock
+    var adj: FilmAdjustments
+    var cubeCache: [String: CubeLUT]
+    @Environment(\.dismiss) private var dismiss
+    @State private var filteredImage: UIImage?
+    @State private var isRendering = true
+    /// 页内预览的预设（打开时 = 当前拍摄预设，页内切换只预览）
+    @State private var sampleMode: SampleMode
+
+    enum SampleMode: String, CaseIterable, Identifiable {
+        case native = "原生", oily = "油润", film = "胶片"
+        var id: String { rawValue }
+        var icon: String {
+            switch self {
+            case .native: return "sun.max.fill"
+            case .oily: return "drop.fill"
+            case .film: return "film"
+            }
+        }
+    }
+
+    init(stock: Binding<FilmStock>, adj: FilmAdjustments,
+         cubeCache: [String: CubeLUT]) {
+        _stock = stock
+        self.adj = adj
+        self.cubeCache = cubeCache
+        // 打开即对应当前预设：原片+锐化=原生，原片无锐化=油润，
+        // 非原片=胶片（当前相机当前风格）
+        _sampleMode = State(initialValue: adj.originalMode
+            ? (adj.sharpeningEnabled ? .native : .oily) : .film)
+    }
+
+    /// 切预设/相机/风格/强度/锐化/LUT 后重新渲染下半页
+    private var renderKey: String {
+        "\(sampleMode.rawValue)|\(stock.id)"
+            + "|\(stock.cubeName.flatMap { cubeCache[$0]?.id } ?? "-")|fixed"
+            + "|\(adj.strength)|\(adj.sharpeningEnabled)"
+    }
+
+    private var headerTitle: String {
+        switch sampleMode {
+        case .native: return "原生样片"
+        case .oily: return "油润样片"
+        case .film: return "\(stock.cameraName) 样片"
+        }
+    }
+
+    private var headerSubtitle: String {
+        switch sampleMode {
+        case .native: return "上原始 · 下原生效果（原片 + 锐化，HDR 直出）"
+        case .oily: return "上原始 · 下油润效果（无锐化，油润自然）"
+        case .film: return "上原始 · 下\(stock.cameraName) · \(stock.name)，强度跟随当前模拟强度"
+        }
+    }
+
+    private var effectTitle: String {
+        switch sampleMode {
+        case .native: return "原生效果"
+        case .oily: return "油润效果（无锐化）"
+        case .film: return "\(stock.cameraName) · \(stock.name)"
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            Color.appBackground.ignoresSafeArea()
+            VStack(spacing: 10) {
+                header
+                presetStrip
+                if sampleMode == .film {
+                    cameraStrip
+                    styleStrip
+                }
+                // 整页上下对比：上原始、下效果，各占一半等高，
+                // 图片完整显示居中，上下留空均衡
+                VStack(spacing: 10) {
+                    samplePane(title: "原始",
+                               image: FixedSample.primaryUIImage)
+                    samplePane(title: effectTitle,
+                               image: filteredImage)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.horizontal, 16)
+            }
+            .padding(.top, 14)
+            .padding(.bottom, 14)
+            .animation(.tapSelect, value: sampleMode)
+        }
+        .appAppearance()
+        .task(id: renderKey) { await renderSamples() }
+    }
+
+    /// 半页样片：标题 + 图片居中完整显示（scaledToFit 不裁切）
+    private func samplePane(title: String, image: UIImage?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.subheadline.bold()).foregroundStyle(Color.appPrimaryText)
+                .lineLimit(1).minimumScaleFactor(0.8)
+                .frame(height: 20, alignment: .leading)
+                .id(title)
+                .transition(.opacity)
+            ZStack {
+                Color.appFill.opacity(0.06)
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity,
+                               alignment: .center)
+                        // 新渲染图到达时淡入替换，不硬切
+                        .id(ObjectIdentifier(image))
+                        .transition(.opacity)
+                } else if isRendering {
+                    ProgressView().tint(Color.appPrimaryText)
+                } else {
+                    Image(systemName: "photo")
+                        .foregroundStyle(Color.appPrimaryText.opacity(0.35))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(.tapSelect, value: title)
+        .accessibilityLabel("样片 \(title)")
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(headerTitle)
+                    .font(.title2.bold()).foregroundStyle(Color.appPrimaryText)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .id(headerTitle)
+                    .transition(.opacity)
+                Text(headerSubtitle)
+                    .font(.caption).foregroundStyle(Color.appPrimaryText.opacity(0.6))
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .id(headerSubtitle)
+                    .transition(.opacity)
+            }
+            .animation(.tapSelect, value: headerTitle)
+            Spacer(minLength: 8)
+            Button { dismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(Color.appPrimaryText)
+                    .frame(width: 36, height: 36)
+                    .liquidGlass(cornerRadius: 999, interactive: true)
+            }
+            .accessibilityLabel("关闭样片")
+        }
+        .padding(.horizontal, 16)
+    }
+
+    /// 三预设切换（页内预览对应效果，不改变当前拍摄预设）
+    private var presetStrip: some View {
+        HStack(spacing: 8) {
+            ForEach(SampleMode.allCases) { mode in
+                let selected = sampleMode == mode
+                Button {
+                    withAnimation(.tapSelect) { sampleMode = mode }
+                    Haptics.impact(.light)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: mode.icon)
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(mode.rawValue).font(.subheadline.bold())
+                    }
+                    .foregroundStyle(selected ? .black : Color.appPrimaryText)
+                    .frame(maxWidth: .infinity).padding(.vertical, 9)
+                    .liquidGlass(cornerRadius: 999, interactive: true,
+                                        tint: selected ? Color.sunset : nil)
+                    .overlay(Capsule().strokeBorder(
+                        selected ? Color.sunset.opacity(0.65) : Color.appFill.opacity(0.2),
+                        lineWidth: 1))
+                    .contentShape(Capsule())
+                }
+                .animation(.tapSelect, value: selected)
+                .accessibilityLabel("样片预设 \(mode.rawValue)")
+                .accessibilityValue(selected ? "当前" : "")
+            }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    /// 相机横滑条：切相机样片跟随（与六点面板相机条同一阵容）
+    private var cameraStrip: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(FilmStock.cameras) { cameraItem in
+                        let selected = stock.cameraID == cameraItem.id
+                        Button {
+                            withAnimation(.tapSelect) {
+                                if let first = FilmStock.stocks(
+                                    forCamera: cameraItem.id).first {
+                                    stock = first
+                                }
+                            }
+                            Haptics.impact(.light)
+                            withAnimation(.tapSelect) {
+                                proxy.scrollTo(cameraItem.id, anchor: .center)
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "camera.fill")
+                                    .font(.system(size: 13, weight: .medium))
+                                Text(cameraItem.name)
+                                    .font(.subheadline.bold())
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(selected ? .black : Color.appPrimaryText)
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .liquidGlass(cornerRadius: 999, interactive: true,
+                                        tint: selected ? Color.sunset : nil)
+                            .contentShape(Capsule())
+                        }
+                        .id(cameraItem.id)
+                        .animation(.tapSelect, value: selected)
+                        .accessibilityLabel(cameraItem.name)
+                        .accessibilityValue(selected ? "当前" : "")
+                    }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 2)
+            }
+            .onAppear { proxy.scrollTo(stock.cameraID, anchor: .center) }
+            // 风格条/外部改了相机时相机条跟随居中（双向同步）
+            .onChange(of: stock.cameraID) { _, newID in
+                withAnimation(.tapSelect) {
+                    proxy.scrollTo(newID, anchor: .center)
+                }
+            }
+        }
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+
+    /// 风格横滑条：当前相机全部风格可达（阵容跟随 FilmStock，
+    /// 不硬编码），点选即渲染对应风格并回写拍摄页
+    private var styleStrip: some View {
+        let styles = FilmStock.stocks(forCamera: stock.cameraID)
+        return ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if styles.isEmpty {
+                        // 导入 LUT：无内置风格条，显示当前导入名占位
+                        Text(stock.name)
+                            .font(.subheadline.bold()).foregroundStyle(.black)
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
+                    }
+                    ForEach(styles) { item in
+                        let selected = stock.id == item.id
+                        Button {
+                            withAnimation(.tapSelect) { stock = item }
+                            Haptics.impact(.light)
+                            withAnimation(.tapSelect) {
+                                proxy.scrollTo(item.id, anchor: .center)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if selected {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .transition(.scale(scale: 0.4)
+                                            .combined(with: .opacity))
+                                }
+                                Text(item.name)
+                                    .font(.subheadline.bold())
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(selected ? .black : Color.appPrimaryText)
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .liquidGlass(cornerRadius: 999, interactive: true,
+                                        tint: selected ? Color.sunset : nil)
+                            .contentShape(Capsule())
+                        }
+                        .id(item.id)
+                        .animation(.tapSelect, value: selected)
+                        .accessibilityLabel(item.name)
+                        .accessibilityValue(selected ? "当前" : "")
+                    }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 2)
+            }
+            .onAppear { proxy.scrollTo(stock.id, anchor: .center) }
+            .onChange(of: stock.id) { _, newID in
+                withAnimation(.tapSelect) {
+                    proxy.scrollTo(newID, anchor: .center)
+                }
+            }
+        }
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+
+    /// 效果渲染：原生 = 原片 + 锐化；油润 = 原片无锐化；
+    /// 胶片 = 当前相机当前风格（锐化跟随当前开关，默认关）。
+    /// 颗粒/暗角/漏光/水印关，曝光对比饱和归零，公平对比。
+    private func renderSamples() async {
+        let stocks = [stock]
+        let cache = cubeCache
+        let base = FixedSample.primary
+        var sampleAdj = adj
+        switch sampleMode {
+        case .native:
+            sampleAdj.originalMode = true
+            sampleAdj.sharpeningEnabled = true
+        case .oily:
+            sampleAdj.originalMode = true
+            sampleAdj.sharpeningEnabled = false
+        case .film:
+            sampleAdj.originalMode = false
+            // 锐化跟随当前开关（胶片默认关，用户手动开则样片同步）
+            sampleAdj.sharpeningEnabled = adj.sharpeningEnabled
+        }
+        sampleAdj.grainEnabled = false
+        sampleAdj.vignette = 0
+        sampleAdj.lightLeak = 0
+        sampleAdj.halation = 0
+        sampleAdj.exposure = 0
+        sampleAdj.contrast = 1
+        sampleAdj.saturation = 1
+        sampleAdj.paletteTone = 0
+        sampleAdj.paletteColor = 0
+        sampleAdj.aperture = 16
+        sampleAdj.texture = .standard
+        sampleAdj.markStyle = .off
+        sampleAdj.clarity = 0
+        sampleAdj.grainSize = 0.5
+        sampleAdj.textureIntensity = 0
+        sampleAdj.paletteIntensity = 100
+        isRendering = true
+        let rendered: [String: UIImage] = await Task.detached(
+            priority: .userInitiated) {
+            Self.render(baseImage: base, stocks: stocks,
+                        adj: sampleAdj, cubeCache: cache)
+        }.value
+        guard !Task.isCancelled else { return }
+        if let image = rendered[stocks[0].id] {
+            withAnimation(.tapSelect) { filteredImage = image }
+        }
+        isRendering = false
+    }
+
+    /// 底图中心裁 4:3、降采样到 720px 宽后逐风格过管线
+    private static func render(baseImage: CIImage?, stocks: [FilmStock],
+                               adj: FilmAdjustments,
+                               cubeCache: [String: CubeLUT]) -> [String: UIImage] {
+        var image = baseImage ?? syntheticTestImage()
+        let extent = image.extent
+        guard extent.width > 0, extent.height > 0,
+              extent.width.isFinite, extent.height.isFinite else { return [:] }
+        let targetAspect: CGFloat = 4 / 3
+        let cropWidth = min(extent.width, extent.height * targetAspect)
+        let cropHeight = cropWidth / targetAspect
+        image = image.cropped(to: CGRect(
+            x: extent.midX - cropWidth / 2, y: extent.midY - cropHeight / 2,
+            width: cropWidth, height: cropHeight))
+        if cropWidth > 720 {
+            let scale = 720 / cropWidth
+            image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        }
+        var result: [String: UIImage] = [:]
+        for item in stocks {
+            let lut = item.cubeName.flatMap { cubeCache[$0] }
+            var processed = FilmProcessor.shared.process(
+                image, stock: item, adj: adj, cubeLUT: lut, seed: 7)
+            if let cg = FilmProcessor.shared.context.createCGImage(
+                processed, from: processed.extent) {
+                result[item.id] = UIImage(cgImage: cg)
+            }
+        }
+        return result
+    }
+
+    /// 合成彩色测试图：蓝天/太阳/远山/绿地/红房子/肤色圆/底部色条，
+    /// 常用色都占一块，风格差异一眼可辨（取景帧抓不到时用）
+    private static func syntheticTestImage() -> CIImage {
+        let size = CGSize(width: 720, height: 540)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let uiImage = UIGraphicsImageRenderer(size: size, format: format)
+            .image { _ in
+                // 天空：深蔚到浅蓝横条渐变
+                for i in 0..<30 {
+                    let t = CGFloat(i) / 29
+                    UIColor(red: 0.10 + 0.55 * t, green: 0.32 + 0.48 * t,
+                            blue: 0.85 - 0.05 * t, alpha: 1).setFill()
+                    UIRectFill(CGRect(x: 0, y: CGFloat(i) * 10,
+                                      width: 720, height: 11))
+                }
+                // 太阳
+                UIColor(red: 1.0, green: 0.62, blue: 0.18, alpha: 1).setFill()
+                UIBezierPath(ovalIn: CGRect(x: 560, y: 42,
+                                            width: 92, height: 92)).fill()
+                // 远山
+                UIColor(red: 0.30, green: 0.38, blue: 0.52, alpha: 1).setFill()
+                let mountains = UIBezierPath()
+                mountains.move(to: CGPoint(x: 0, y: 300))
+                mountains.addLine(to: CGPoint(x: 170, y: 150))
+                mountains.addLine(to: CGPoint(x: 320, y: 300))
+                mountains.addLine(to: CGPoint(x: 470, y: 175))
+                mountains.addLine(to: CGPoint(x: 620, y: 300))
+                mountains.addLine(to: CGPoint(x: 720, y: 225))
+                mountains.addLine(to: CGPoint(x: 720, y: 300))
+                mountains.close()
+                mountains.fill()
+                // 绿地
+                for i in 0..<18 {
+                    let t = CGFloat(i) / 17
+                    UIColor(red: 0.16 + 0.20 * t, green: 0.52 - 0.10 * t,
+                            blue: 0.20, alpha: 1).setFill()
+                    UIRectFill(CGRect(x: 0, y: 300 + CGFloat(i) * 10,
+                                      width: 720, height: 11))
+                }
+                // 红房子 + 白门窗
+                UIColor(red: 0.78, green: 0.20, blue: 0.14, alpha: 1).setFill()
+                UIRectFill(CGRect(x: 440, y: 330, width: 180, height: 120))
+                UIColor(red: 0.42, green: 0.16, blue: 0.10, alpha: 1).setFill()
+                let roof = UIBezierPath()
+                roof.move(to: CGPoint(x: 425, y: 330))
+                roof.addLine(to: CGPoint(x: 530, y: 262))
+                roof.addLine(to: CGPoint(x: 635, y: 330))
+                roof.close()
+                roof.fill()
+                UIColor.white.setFill()
+                UIRectFill(CGRect(x: 505, y: 380, width: 48, height: 70))
+                UIRectFill(CGRect(x: 462, y: 352, width: 36, height: 36))
+                UIRectFill(CGRect(x: 566, y: 352, width: 36, height: 36))
+                // 肤色圆 + 青色肩部（看肤色与中性色）
+                UIColor(red: 0.10, green: 0.55, blue: 0.58, alpha: 1).setFill()
+                UIBezierPath(ovalIn: CGRect(x: 92, y: 392,
+                                            width: 176, height: 96)).fill()
+                UIColor(red: 0.96, green: 0.76, blue: 0.62, alpha: 1).setFill()
+                UIBezierPath(ovalIn: CGRect(x: 128, y: 282,
+                                            width: 104, height: 124)).fill()
+                UIColor(red: 0.16, green: 0.10, blue: 0.08, alpha: 1).setFill()
+                UIBezierPath(ovalIn: CGRect(x: 124, y: 268,
+                                            width: 112, height: 52)).fill()
+                // 底部色条：红橙黄绿青蓝品红灰白黑
+                let bars: [UIColor] = [
+                    UIColor(red: 0.90, green: 0.12, blue: 0.12, alpha: 1),
+                    UIColor(red: 0.98, green: 0.55, blue: 0.10, alpha: 1),
+                    UIColor(red: 0.98, green: 0.85, blue: 0.15, alpha: 1),
+                    UIColor(red: 0.15, green: 0.72, blue: 0.28, alpha: 1),
+                    UIColor(red: 0.10, green: 0.75, blue: 0.85, alpha: 1),
+                    UIColor(red: 0.12, green: 0.30, blue: 0.90, alpha: 1),
+                    UIColor(red: 0.85, green: 0.20, blue: 0.70, alpha: 1),
+                    UIColor(white: 0.50, alpha: 1),
+                    UIColor.white,
+                    UIColor.black,
+                ]
+                let barWidth = 720 / CGFloat(bars.count)
+                for (index, color) in bars.enumerated() {
+                    color.setFill()
+                    UIRectFill(CGRect(x: CGFloat(index) * barWidth, y: 480,
+                                      width: barWidth + 1, height: 60))
+                }
+            }
+        if let ci = CIImage(image: uiImage) { return ci }
+        return CIImage(color: CIColor(red: 0.20, green: 0.50, blue: 0.80))
+            .cropped(to: CGRect(x: 0, y: 0, width: 720, height: 540))
+    }
+}
+
+// MARK: - 「自定义」二维调色板（原生摄影风格）
+
+/// 正方形点阵渐变板拖动圆点调色调（纵轴）/颜色（横轴），
+/// 顶部胶囊显示 色调/颜色/调色板 数值，底部 - 刻度 + 调强度。
+/// 板面等比例缩小为正方形居中（不再横向拉长），拖动映射到整个板面。
+/// 调色板点阵（静态内容，Equatable 后拖动时整棵跳过）
+struct PaletteDotGridView: View, Equatable {
+    var body: some View {
+        Canvas { context, canvasSize in
+            let insetX: CGFloat = 16
+            let insetY: CGFloat = 14
+            let cols = 9, rows = 9
+            let stepX = (canvasSize.width - insetX * 2) / CGFloat(cols)
+            let stepY = (canvasSize.height - insetY * 2) / CGFloat(rows)
+            for row in 0...rows {
+                for col in 0...cols {
+                    let center = CGPoint(x: insetX + CGFloat(col) * stepX,
+                                         y: insetY + CGFloat(row) * stepY)
+                    let rect = CGRect(x: center.x - 1.75, y: center.y - 1.75,
+                                      width: 3.5, height: 3.5)
+                    context.fill(Path(ellipseIn: rect),
+                                 with: .color(.white.opacity(0.75)))
+                }
+            }
+        }
+    }
+}
+
+struct PalettePadView: View, Equatable {
+    @Binding var adj: FilmAdjustments
+
+    /// 只比调色板三值：其它参数滑杆拖动时整棵跳过
+    static func == (lhs: PalettePadView, rhs: PalettePadView) -> Bool {
+        lhs.adj.paletteTone == rhs.adj.paletteTone
+            && lhs.adj.paletteColor == rhs.adj.paletteColor
+            && lhs.adj.paletteIntensity == rhs.adj.paletteIntensity
+            && lhs.compact == rhs.compact
+    }
+    /// 编辑页紧凑模式：与风格/质感/调整面板统一高度内
+    var compact: Bool = false
+
+    /// 正方形板边长：等比例缩小，编辑页更紧凑
+    private var padSide: CGFloat { compact ? 104 : 118 }
+
+    var body: some View {
+        VStack(spacing: compact ? 6 : 8) {
+            // 顶部数值胶囊（紧凑单行，不溢出）
+            HStack(spacing: 10) {
+                valueLabel("色调", adj.paletteTone)
+                valueLabel("颜色", adj.paletteColor)
+                valueLabel("调色板", adj.paletteIntensity)
+                Button {
+                    withAnimation(.tapSelect) {
+                        adj.paletteTone = 0
+                        adj.paletteColor = 0
+                        adj.paletteIntensity = 100
+                    }
+                    Haptics.impact(.medium)
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.footnote.bold())
+                        .foregroundStyle(Color.appPrimaryText.opacity(0.7))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("重置调色板")
+            }
+            .font(.footnote)
+            .lineLimit(1).minimumScaleFactor(0.8)
+            .padding(.horizontal, 12)
+            .frame(height: compact ? 28 : 30)
+            .liquidGlass(cornerRadius: 999, interactive: true)
+
+            pad
+
+            // 底部 - 刻度 + 调强度（黄色刻度，原生式）
+            HStack(spacing: 10) {
+                Button {
+                    withAnimation(.tapSelect) { adj.paletteIntensity = max(0, adj.paletteIntensity - 5) }
+                } label: {
+                    Image(systemName: "minus").font(.subheadline.bold())
+                        .foregroundStyle(Color.appPrimaryText)
+                        .frame(width: 28, height: 24).contentShape(Rectangle())
+                }
+                .accessibilityLabel("调色板强度减")
+                GeometryReader { geo in
+                    TickRowView(litCount: Int(adj.paletteIntensity / 5) + 1)
+                        .equatable()
+                        .frame(height: 20)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                        let ratio = min(max(value.location.x / max(geo.size.width, 1), 0), 1)
+                        let next = (ratio * 100).rounded()
+                        if next != adj.paletteIntensity {
+                            adj.paletteIntensity = next
+                        }
+                    })
+                }
+                .frame(height: 20)
+                Button {
+                    withAnimation(.tapSelect) { adj.paletteIntensity = min(100, adj.paletteIntensity + 5) }
+                } label: {
+                    Image(systemName: "plus").font(.subheadline.bold())
+                        .foregroundStyle(Color.appPrimaryText)
+                        .frame(width: 28, height: 24).contentShape(Rectangle())
+                }
+                .accessibilityLabel("调色板强度加")
+            }
+            .padding(.horizontal, 4)
+        }
+    }
+
+    private func valueLabel(_ title: String, _ value: Double) -> some View {
+        HStack(spacing: 4) {
+            Text(title).foregroundStyle(Color.appPrimaryText.opacity(0.65))
+            Text("\(Int(value.rounded()))")
+                .fontWeight(.bold).monospacedDigit().foregroundStyle(Color.appPrimaryText)
+        }
+    }
+
+    /// 正方形点阵渐变板：左浅灰、右暖橙、底部压黑（参考原生截图）。
+    /// 板面正方形居中，圆点小巧，拖动位置映射到整个板面（边缘即极值）。
+    private var pad: some View {
+        GeometryReader { geo in
+            let side = min(padSide, max(min(geo.size.width, geo.size.height), 1))
+            let width = side
+            let height = side
+            ZStack {
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(LinearGradient(
+                        colors: [Color(white: 0.78),
+                                 Color(red: 0.98, green: 0.55, blue: 0.12)],
+                        startPoint: .leading, endPoint: .trailing))
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(LinearGradient(
+                        colors: [.white.opacity(0.25), .clear, .black.opacity(0.88)],
+                        startPoint: .top, endPoint: .bottom))
+                // 点阵（静态 Equatable 子视图，拖动圆点时不重绘 100 个点）
+                PaletteDotGridView().equatable()
+                // 拖动圆点：横轴=颜色，纵轴=色调（上正下负），全板面映射
+                Circle()
+                    .fill(.white)
+                    .frame(width: 18, height: 18)
+                    .shadow(color: .black.opacity(0.45), radius: 4, y: 2)
+                    .position(x: (adj.paletteColor + 100) / 200 * width,
+                              y: (100 - adj.paletteTone) / 200 * height)
+            }
+            .frame(width: width, height: height)
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(Color.appPrimaryText.opacity(0.35), lineWidth: 1))
+            .shadow(color: .black.opacity(0.4), radius: 10, y: 5)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                let x = min(max(value.location.x, 0), width)
+                let y = min(max(value.location.y, 0), height)
+                // 量化值没变不写 adj：避免同格内拖动反复触发
+                // 全页重算与取景参数下发
+                let nextColor = (x / width * 200 - 100).rounded()
+                let nextTone = (100 - y / height * 200).rounded()
+                if nextColor != adj.paletteColor {
+                    adj.paletteColor = nextColor
+                }
+                if nextTone != adj.paletteTone {
+                    adj.paletteTone = nextTone
+                }
+            })
+            .position(x: geo.size.width / 2, y: geo.size.height / 2)
+        }
+        .frame(height: padSide)
+    }
+}
+
+// MARK: - 底部玻璃图标栏（原生相册编辑式：风格/质感/调整）
+
+/// 液态玻璃胶囊底栏，选中项上方黄色小三角 + 高亮（参考原生截图）。
+/// 编辑页整体收缩：图标/文字/内边距一并缩小，高度让给图片。
+struct NativeEditTabBar: View, Equatable {
+    @Binding var selection: EditPanelTab
+    @Namespace private var tabGlassNamespace
+
+    static func == (lhs: NativeEditTabBar, rhs: NativeEditTabBar) -> Bool {
+        lhs.selection == rhs.selection
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(EditPanelTab.allCases) { tab in
+                Button {
+                    withAnimation(.tapSelect) { selection = tab }
+                    Haptics.impact(.light)
+                } label: {
+                    VStack(spacing: 0) {
+                        Image(systemName: "arrowtriangle.down.fill")
+                            .font(.system(size: 6))
+                            .frame(height: 6)
+                            .foregroundStyle(Color.sunset)
+                            .opacity(selection == tab ? 1 : 0)
+                            .scaleEffect(selection == tab ? 1 : 0.5)
+                        Image(systemName: tab.icon)
+                            .font(.system(size: 17, weight: .medium))
+                            .frame(height: 19)
+                            .scaleEffect(selection == tab ? 1.08 : 1)
+                        Text(tab.label).font(.caption2)
+                            .lineLimit(1).minimumScaleFactor(0.8)
+                            .frame(height: 12)
+                    }
+                    .foregroundStyle(selection == tab ? .black : Color.appPrimaryText.opacity(0.55))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 3)
+                    .liquidGlass(cornerRadius: 999, interactive: true,
+                                 tint: selection == tab ? Color.sunset : nil)
+                    .glassMorphID(selection == tab ? "editTabSelected" : nil,
+                                  in: tabGlassNamespace)
+                    .contentShape(Rectangle())
+                }
+                .animation(.tapSelect, value: selection)
+                .accessibilityLabel(tab.label)
+                .accessibilityValue(selection == tab ? "当前" : "")
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 4)
+        .frame(maxWidth: .infinity)
+        // 编辑底 Dock 大玻璃面（恒深色）；圆角取栏高一半
+        // （24）：999 超高胶囊两端被裁切（Fu 真机反馈）
+        .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .animation(.tapSelect, value: selection)
     }
 }
 

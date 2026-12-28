@@ -1,0 +1,2315 @@
+import SwiftUI
+import AVFoundation
+import CoreImage
+import CoreLocation
+import ImageIO
+import Photos
+import PhotosUI
+import AVKit
+import UIKit
+
+// APP 相册：存储核 + 相册/大图/信息卡 UI（拆包：自 PhotoSaver/EditView 纯结构迁移，逻辑不变）
+
+// MARK: - APP 内相册（Documents/AppAlbum）
+
+/// APP 内相册实现核：成片先落 App 沙盒，UI 浏览/编辑后再决定是否
+/// 导出系统相册。文件命名与系统一致 IMG_XXXX（序号持久化递增，
+/// Fu 2026-12-27：旧 IMG_时间戳 与系统不一致），RAW/Live 同基名
+/// 配对：IMG_0001.HEIC（或 .JPG）+ 同名 .DNG / .MOV，导出系统
+/// 相册沿用同名。旧时间戳文件仍可列出（按修改时间排序混排）。
+/// 顶层 AppAlbum 与 PhotoSaver.AppAlbum 两个入口共用此实现。
+
+enum AppAlbumCore {
+    private static let lock = NSLock()
+
+    static var directory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory,
+                                            in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = docs.appendingPathComponent("AppAlbum", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir,
+                                                 withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// 保存成片到 APP 内相册，返回主图 URL。
+    /// jpeg 实为 HEIF 数据时自动用 .HEIC 扩展名；rawData 存同名 .DNG，
+    /// liveMovieURL 复制为同名 .MOV（复制不移动，调用方临时文件自理）。
+    /// location（拍摄瞬间位置）+ filterName（滤镜名）写入主图 EXIF，
+    /// 导出系统相册/上滑信息卡读回；只认显式传入、不回退最新定位，
+    /// 免得编辑旧图盖上当前位置。任一步失败回滚已写文件，不留半套。
+    static func save(jpeg: Data, rawData: Data?, liveMovieURL: URL?,
+                     location: CLLocation? = nil,
+                     filterName: String? = nil,
+                     metadata: [String: Any]? = nil,
+                     liveContentIdentifier: String? = nil,
+                     depthSidecar: Data? = nil) throws -> URL {
+        lock.lock(); defer { lock.unlock() }
+        let dir = directory
+        // 系统命名 IMG_XXXX：序号与系统导出共用计数器递增不重名；
+        // 撞上已有文件（恢复备份等）继续取下一个序号
+        var base = PhotoSaver.nextBaseFilename()
+        while FileManager.default.fileExists(
+                atPath: dir.appendingPathComponent(base + ".JPG").path)
+            || FileManager.default.fileExists(
+                atPath: dir.appendingPathComponent(base + ".HEIC").path) {
+            base = PhotoSaver.nextBaseFilename()
+        }
+        let stillURL = dir.appendingPathComponent(
+            base + (PhotoSaver.isHEIF(jpeg) ? ".HEIC" : ".JPG"))
+        var written: [URL] = []
+        // Live 配对标识定版：调用方传入（合成 Live 生成的
+        // UUID / 系统 Live 的 MakerApple 17）优先，其次从
+        // metadata/静图自身读回；都没有才新生成——新生成的
+        // 标识此刻只写进静图，配对视频在导出系统相册时
+        // 按静图标识重写对齐（exportToSystem 校验比对），
+        // APP 内相册靠同基名配对不依赖标识。静图已带同一
+        // 标识时不传，避免为写标识白重编码一代损 HDR。
+        let liveID: String? = liveMovieURL == nil ? nil
+            : (liveContentIdentifier
+               ?? PhotoSaver.liveIdentifier(fromMetadata: metadata)
+               ?? PhotoSaver.liveIdentifier(from: jpeg)
+               ?? UUID().uuidString)
+        let embedLiveID = liveID.flatMap {
+            $0 == PhotoSaver.liveIdentifier(from: jpeg) ? nil : $0
+        }
+        do {
+            // 地点+滤镜名+Live 标识随文件走：同一次重编码
+            // 嵌入主图 EXIF（都无时原样写）
+            try PhotoSaver.embeddingMetadata(
+                    location: location, userComment: filterName,
+                    captureMetadata: metadata,
+                    liveIdentifier: embedLiveID, into: jpeg)
+                .write(to: stillURL, options: .atomic)
+            written.append(stillURL)
+            if let rawData {
+                let rawURL = dir.appendingPathComponent(base + ".DNG")
+                try rawData.write(to: rawURL, options: .atomic)
+                written.append(rawURL)
+            }
+            if let liveMovieURL {
+                let movieURL = dir.appendingPathComponent(base + ".MOV")
+                try FileManager.default.copyItem(at: liveMovieURL, to: movieURL)
+                written.append(movieURL)
+            }
+            if let depthSidecar {
+                // 光圈深度 sidecar（JSON+PNG base64，见
+                // DepthSidecar）：拍后编辑重调 ƒ/焦点用，
+                // 不进系统相册导出，删除时同名一并清
+                let sideURL = dir.appendingPathComponent(
+                    base + ".depth.json")
+                try depthSidecar.write(to: sideURL, options: .atomic)
+                written.append(sideURL)
+            }
+        } catch {
+            for url in written { try? FileManager.default.removeItem(at: url) }
+            throw error
+        }
+        return stillURL
+    }
+
+    /// 相册条目：只列主图（JPG/HEIC/PNG），DNG/MOV 是同名配对不单独
+    /// 成条，UI 按基名找配对文件；按修改时间倒序最新在前
+    /// （IMG_XXXX 超 9999 后文件名排序会乱，旧时间戳文件也混排）。
+    static func listItems() -> [URL] {
+        let dir = directory
+        let items = (try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        // 修改时间每文件只读一次预计算：旧版排序比较器里
+        // 反复 resourceValues，照片多时 O(n log n) 次文件
+        // 系统查询卡相册打开
+        let dated = items
+            .filter { ["JPG", "JPEG", "HEIC", "PNG"].contains($0.pathExtension.uppercased()) }
+            .map { url in
+                (url: url,
+                 date: (try? url.resourceValues(
+                    forKeys: [.contentModificationDateKey]))?
+                    .contentModificationDate ?? .distantPast)
+            }
+        return dated.sorted {
+            $0.date != $1.date ? $0.date > $1.date
+                : $0.url.lastPathComponent > $1.url.lastPathComponent
+        }.map(\.url)
+    }
+
+    /// 删除主图及同名 Live(.MOV)/RAW(.DNG) 配对，不留孤儿。
+    /// 返回成功删除的主图数。
+    @discardableResult
+    static func delete(urls: [URL]) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        var deleted = 0
+        for url in urls {
+            let base = url.deletingPathExtension()
+            var ok = (try? FileManager.default.removeItem(at: url)) != nil
+            for ext in ["MOV", "DNG", "depth.json"] {
+                let companion = base.appendingPathExtension(ext)
+                if FileManager.default.fileExists(atPath: companion.path) {
+                    ok = (try? FileManager.default.removeItem(at: companion)) != nil && ok
+                }
+            }
+            if ok { deleted += 1 }
+        }
+        return deleted
+    }
+
+    /// 导入系统照片原数据：HEIF/JPEG 原样落盘（EXIF/HDR gain
+    /// map/P3 全保留）；PNG 等走 normalizedStill 转 HEIF。
+    /// 不写滤镜名/位置，进编辑页即可套模拟。
+    static func importData(_ data: Data) throws -> URL {
+        let still = PhotoSaver.normalizedStill(data)
+        return try save(jpeg: still.data, rawData: nil,
+                        liveMovieURL: nil, location: nil,
+                        filterName: nil, metadata: nil)
+    }
+
+    /// 导出到系统相册：主图走方向归一化 + HEIF 优先（同 PhotoSaver
+    /// 既有逻辑），同名 .MOV 自动作为 Live 配对、同名 .DNG 作为独立
+    /// RAW 资产一并导出；直接传 .MOV/.DNG 则只导出该文件本身。
+    /// 地点保留：主图 EXIF GPS 读回后写入资产 location（地图/地点
+    /// 可见）并重新嵌入导出文件（归一化重编码会剥 EXIF）；RAW 资产
+    /// 同地点；.MOV 读其 location metadata、.DNG 读其 EXIF GPS。
+    /// 保留 IMG_XXXX 原文件名；无相册权限时抛错。
+    /// 导出与删除互斥（P0）：exportToSystem 是 async，
+    /// 不能整段持 NSLock 跨 await（阻塞删除/保存且有
+    /// 死锁面）。改为锁内先把主图+配对文件快照复制到
+    /// 临时目录，释放锁后全程用快照导出——并发删除/
+    /// 批量导出互不踩文件。快照目录导出结束清理。
+    private static func snapshotForExport(url: URL) throws -> URL {
+        lock.lock(); defer { lock.unlock() }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw NSError(domain: "FilmCamera", code: 10,
+                          userInfo: [NSLocalizedDescriptionKey: "文件不存在：\(url.lastPathComponent)"])
+        }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("export-\(UUID().uuidString)",
+                                    isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        do {
+            let base = url.deletingPathExtension()
+            // 去重：url 本身是 MOV/DNG 时不重复复制同名文件
+            for ext in Set([url.pathExtension, "MOV", "DNG"]) {
+                let src = base.appendingPathExtension(ext)
+                if FileManager.default.fileExists(atPath: src.path) {
+                    try FileManager.default.copyItem(
+                        at: src,
+                        to: dir.appendingPathComponent(
+                            src.lastPathComponent))
+                }
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: dir)
+            throw error
+        }
+        return dir.appendingPathComponent(url.lastPathComponent)
+    }
+
+    static func exportToSystem(url: URL) async throws {
+        // 先锁内快照（与 delete/save 互斥），后续只读快照
+        let url = try snapshotForExport(url: url)
+        defer {
+            try? FileManager.default.removeItem(
+                at: url.deletingLastPathComponent())
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw NSError(domain: "FilmCamera", code: 10,
+                          userInfo: [NSLocalizedDescriptionKey: "文件不存在：\(url.lastPathComponent)"])
+        }
+        guard await PhotoSaver.requestAuthorization() else {
+            throw NSError(domain: "FilmCamera", code: 11,
+                          userInfo: [NSLocalizedDescriptionKey: "没有相册权限"])
+        }
+        let base = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension.uppercased()
+        if ext == "MOV" || ext == "MP4" {
+            let movieLocation = await Self.movieLocation(url: url)
+            let movieDate = await PhotoSaver.creationDate(fromMovie: url)
+                ?? fileModificationDate(url)
+            try await PHPhotoLibrary.shared().performChanges {
+                let request = PHAssetCreationRequest.forAsset()
+                request.creationDate = movieDate
+                request.location = movieLocation
+                let opts = PhotoSaver.options(filename: url.lastPathComponent)
+                opts.shouldMoveFile = false
+                request.addResource(with: .video, fileURL: url, options: opts)
+            }
+            return
+        }
+        if ext == "DNG" {
+            let data = try Data(contentsOf: url)
+            let rawLocation = PhotoSaver.gpsLocation(from: data)
+            let rawDate = PhotoSaver.shootingInfo(from: data)
+                .dateTimeOriginal ?? fileModificationDate(url)
+            try await PHPhotoLibrary.shared().performChanges {
+                let request = PHAssetCreationRequest.forAsset()
+                request.creationDate = rawDate
+                request.location = rawLocation
+                request.addResource(with: .photo, data: data,
+                                    options: PhotoSaver.options(filename: url.lastPathComponent))
+            }
+            return
+        }
+        let originalData = try Data(contentsOf: url)
+        let still = PhotoSaver.normalizedStill(originalData)
+        let dir = url.deletingLastPathComponent()
+        let movieURL = dir.appendingPathComponent(base + ".MOV")
+        let rawURL = dir.appendingPathComponent(base + ".DNG")
+        let hasMovie = FileManager.default.fileExists(atPath: movieURL.path)
+        let rawData = FileManager.default.fileExists(atPath: rawURL.path)
+            ? try? Data(contentsOf: rawURL) : nil
+        // 地点以主图 EXIF 为准，主图无 GPS 时退而读 RAW 的
+        let exportLocation = PhotoSaver.gpsLocation(from: originalData)
+            ?? rawData.flatMap { PhotoSaver.gpsLocation(from: $0) }
+        // 归一化重编码会剥 EXIF，把 GPS 重新嵌入导出文件本身；
+        // 有配对视频时再写同一 Live content identifier，系统才认 Live
+        // Live 配对校验：静图 MakerApple 17 与视频
+        // content.identifier 必须一致系统才认 Live。旧版
+        // 静图有标识就默认视频也对（合成 Live 的视频标识
+        // 是合成时另生成的 UUID，与静图从未对齐过），
+        // 导出后系统相册只认静态图。现在逐项比对：
+        // 一致才零转码复用；不一致/缺失按静图标识（无则
+        // 新生成）透传重写视频 metadata（画面不重编码、
+        // 原 metadata 保留）；重写失败则降级为静图 +
+        // 独立视频两个资产，绝不拿不一致的标识硬凑配对。
+        let stillLiveID = hasMovie
+            ? PhotoSaver.liveIdentifier(from: originalData) : nil
+        let movieLiveID = hasMovie
+            ? await PhotoSaver.liveIdentifier(fromMovie: movieURL)
+            : nil
+        let liveID = stillLiveID ?? movieLiveID ?? UUID().uuidString
+        var pairedMovieURL: URL? = nil
+        var pairingFailed = false
+        if hasMovie {
+            if movieLiveID == liveID {
+                pairedMovieURL = movieURL
+            } else {
+                let rewritten = await PhotoSaver
+                    .movieWithLiveIdentifier(movieURL, id: liveID)
+                if rewritten != movieURL {
+                    pairedMovieURL = rewritten
+                } else {
+                    pairingFailed = true
+                    BootLog.write("export live pairing rewrite failed base=\(base), exporting still + separate video")
+                }
+            }
+        }
+        let movieIDVerified = pairedMovieURL != nil
+        defer {
+            if let pairedMovieURL, pairedMovieURL != movieURL {
+                try? FileManager.default.removeItem(at: pairedMovieURL)
+            }
+        }
+        // 滤镜名同样读回重嵌（归一化重编码会剥 EXIF）
+        // 原图 EXIF 全量读回重嵌：相机/镜头/ISO/焦距/EV/光圈/快门；
+        // 旧成片已被剥参数时退而读配对 RAW 的 EXIF 补回
+        var exportMetadata = PhotoSaver.imageProperties(from: originalData)
+        let exifKey = kCGImagePropertyExifDictionary as String
+        if (exportMetadata?[exifKey] as? [String: Any])?.isEmpty ?? true,
+           let rawData,
+           let rawMetadata = PhotoSaver.imageProperties(from: rawData) {
+            var merged = rawMetadata
+            for (k, v) in exportMetadata ?? [:] { merged[k] = v }
+            merged[exifKey] = rawMetadata[exifKey]
+            exportMetadata = merged
+        }
+        // 直通且元数据/GPS/Live 标识都已在文件里：零重编码导出。
+        // 缺任一项才同一次重编码补齐（0.98 + 保 gain map）。
+        // 旧 Live 成片焦距哨兵 65535 时不直通，走下方
+        // embeddingMetadata 清洗/覆盖后再导出
+        let exportFocal = PhotoSaver.shootingInfo(from: originalData)
+        let exportFocalSane = (exportFocal.focalLength35MM ?? 0) <= 400
+            && (exportFocal.focalLengthMM ?? 0) <= 400
+        let passthroughComplete = exportFocalSane
+            && still.data == originalData
+            && !((exportMetadata?[exifKey] as? [String: Any])?.isEmpty ?? true)
+            && (exportLocation == nil
+                || PhotoSaver.gpsLocation(from: originalData) != nil)
+            && (!hasMovie || (movieIDVerified && stillLiveID == liveID))
+        let exportData = passthroughComplete ? still.data
+            : PhotoSaver.embeddingMetadata(
+                location: exportLocation,
+                userComment: PhotoSaver.userComment(from: originalData),
+                captureMetadata: exportMetadata,
+                liveIdentifier: movieIDVerified && stillLiveID != liveID
+                    ? liveID : nil,
+                into: still.data)
+        // 资产时刻 = 拍摄时刻（EXIF），不用导出时刻
+        let captureDate = PhotoSaver.creationDate(
+                fromMetadata: exportMetadata)
+            ?? PhotoSaver.shootingInfo(from: originalData)
+                .dateTimeOriginal
+            ?? fileModificationDate(url)
+        try await PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetCreationRequest.forAsset()
+            request.creationDate = captureDate
+            request.location = exportLocation
+            request.addResource(with: .photo, data: exportData,
+                                options: PhotoSaver.options(
+                                    filename: "\(base).\(still.fileExtension)"))
+            if let pairedMovieURL {
+                let opts = PhotoSaver.options(filename: "\(base).MOV")
+                opts.shouldMoveFile = false
+                request.addResource(with: .pairedVideo, fileURL: pairedMovieURL, options: opts)
+            } else if pairingFailed {
+                // 配对重写失败降级：片段作独立视频资产导出，
+                // 不丢动态部分，也不伪造 Live 配对
+                let videoRequest = PHAssetCreationRequest.forAsset()
+                videoRequest.creationDate = captureDate
+                videoRequest.location = exportLocation
+                let opts = PhotoSaver.options(filename: "\(base).MOV")
+                opts.shouldMoveFile = false
+                videoRequest.addResource(with: .video, fileURL: movieURL,
+                                         options: opts)
+            }
+            if let rawData {
+                let rawRequest = PHAssetCreationRequest.forAsset()
+                rawRequest.creationDate = captureDate
+                rawRequest.location = exportLocation
+                rawRequest.addResource(with: .photo, data: rawData,
+                                       options: PhotoSaver.options(filename: "\(base).DNG"))
+            }
+        }
+    }
+
+    /// 文件修改时间（资产 creationDate 的最后回退，
+    /// 优于导出时刻：APP 内相册文件 mtime≈保存时刻）
+    static func fileModificationDate(_ url: URL) -> Date {
+        (try? url.resourceValues(
+            forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate ?? Date()
+    }
+
+    /// 读视频 location metadata（ISO 6709，如 +31.2304+121.4737/，
+    /// 录制时由 CLLocation.iso6709String 写入）；无/解析失败返回 nil。
+    static func movieLocation(url: URL) async -> CLLocation? {
+        let asset = AVURLAsset(url: url)
+        guard let items = try? await asset.load(.metadata) else { return nil }
+        for item in items where item.identifier == .commonIdentifierLocation {
+            guard let text = try? await item.load(.stringValue) else { continue }
+            // ISO 6709：纬度、经度各带符号，末尾可有海拔与 /
+            let pattern = #"^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)?/?$"#
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(
+                    in: text, range: NSRange(text.startIndex..., in: text)),
+                  let latRange = Range(match.range(at: 1), in: text),
+                  let lonRange = Range(match.range(at: 2), in: text),
+                  let latitude = Double(text[latRange]),
+                  let longitude = Double(text[lonRange]) else { continue }
+            let coordinate = CLLocationCoordinate2D(latitude: latitude,
+                                                    longitude: longitude)
+            guard CLLocationCoordinate2DIsValid(coordinate) else { continue }
+            var altitude = 0.0
+            if match.range(at: 3).location != NSNotFound,
+               let altRange = Range(match.range(at: 3), in: text) {
+                altitude = Double(text[altRange]) ?? 0
+            }
+            return CLLocation(coordinate: coordinate, altitude: altitude,
+                              horizontalAccuracy: 10, verticalAccuracy: -1,
+                              timestamp: Date())
+        }
+        return nil
+    }
+}
+
+/// APP 内相册 API（UI 直接用这个名字）。
+enum AppAlbum {
+    static var directory: URL { AppAlbumCore.directory }
+    static func save(jpeg: Data, rawData: Data?, liveMovieURL: URL?,
+                     location: CLLocation? = nil,
+                     filterName: String? = nil,
+                     metadata: [String: Any]? = nil,
+                     liveContentIdentifier: String? = nil,
+                     depthSidecar: Data? = nil) throws -> URL {
+        try AppAlbumCore.save(jpeg: jpeg, rawData: rawData,
+                              liveMovieURL: liveMovieURL, location: location,
+                              filterName: filterName, metadata: metadata,
+                              liveContentIdentifier: liveContentIdentifier,
+                              depthSidecar: depthSidecar)
+    }
+    /// 异步保存：元数据嵌入/写盘在后台队列，调用方 await
+    /// 期间 UI/预览不卡；参数在调用瞬间定格传入，保存
+    /// 内容恒为调用时参数，不读事后变化的全局状态。
+    static func saveAsync(jpeg: Data, rawData: Data?,
+                          liveMovieURL: URL?,
+                          location: CLLocation? = nil,
+                          filterName: String? = nil,
+                          metadata: [String: Any]? = nil,
+                          liveContentIdentifier: String? = nil,
+                          depthSidecar: Data? = nil)
+        async throws -> URL {
+        try await Task.detached(priority: .userInitiated) {
+            try AppAlbumCore.save(
+                jpeg: jpeg, rawData: rawData,
+                liveMovieURL: liveMovieURL, location: location,
+                filterName: filterName, metadata: metadata,
+                liveContentIdentifier: liveContentIdentifier,
+                depthSidecar: depthSidecar)
+        }.value
+    }
+    static func listItems() -> [URL] { AppAlbumCore.listItems() }
+    @discardableResult
+    static func delete(urls: [URL]) -> Int { AppAlbumCore.delete(urls: urls) }
+    static func importData(_ data: Data) throws -> URL {
+        try AppAlbumCore.importData(data)
+    }
+    static func exportToSystem(url: URL) async throws {
+        try await AppAlbumCore.exportToSystem(url: url)
+    }
+}
+
+
+/// 相册图片内存缓存（缩略图 420 / 大图 2600 分开）：网格滚动
+/// 单元格回收后回来不再重复解码，大图左右滑回也不再等，
+/// 丝滑跟手（Fu 2026-12-27）。key 带修改时间，文件变了不串图；
+/// NSCache 内存压力时系统自动回收，不爆内存。
+enum AlbumImageCache {
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.totalCostLimit = 220 * 1024 * 1024
+        return c
+    }()
+    /// 进行中的解码（同图同尺寸只解一次）：快速滚动/预取与
+    /// 可见格子撞上同一张时共享同一任务，不重复解码抢 CPU
+    private static let inflightLock = NSLock()
+    private static var inflight: [String: Task<UIImage?, Never>] = [:]
+
+    private static func key(url: URL, maxPixelSize: CGFloat) -> NSString {
+        let mtime = (try? url.resourceValues(
+            forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate?.timeIntervalSince1970 ?? 0
+        return "\(url.path)|\(Int(maxPixelSize))|\(Int(mtime))" as NSString
+    }
+
+    static func image(url: URL, maxPixelSize: CGFloat) -> UIImage? {
+        cache.object(forKey: key(url: url, maxPixelSize: maxPixelSize))
+    }
+
+    static func store(_ image: UIImage, url: URL, maxPixelSize: CGFloat) {
+        let cost = Int(image.size.width * image.size.height
+                       * image.scale * image.scale * 4)
+        cache.setObject(image, forKey: key(url: url, maxPixelSize: maxPixelSize),
+                        cost: max(cost, 1))
+    }
+
+    /// 共享解码入口：缓存命中直返；进行中共享；否则后台解码
+    /// 并回填缓存。key 计算（含文件 mtime 查询）也在后台，
+    /// 主线程滚动时零文件系统调用。
+    static func load(url: URL, maxPixelSize: CGFloat,
+                     priority: TaskPriority = .userInitiated) async -> UIImage? {
+        await shared(key: "\(url.path)|\(Int(maxPixelSize))",
+                     priority: priority) {
+            if let cached = image(url: url, maxPixelSize: maxPixelSize) {
+                return cached
+            }
+            let loaded = ExportImageNormalizer.downsampledImage(
+                url: url, maxPixelSize: maxPixelSize)
+            if let loaded {
+                store(loaded, url: url, maxPixelSize: maxPixelSize)
+            }
+            return loaded
+        }
+    }
+
+    /// 大图 HDR 解码（与看图页同一路径，预取不把 SDR 版
+    /// 写进大图缓存冲掉 gain map）：UIImageReader 保 HDR，
+    /// 失败回退 ImageIO 降采样。
+    static func loadLarge(url: URL,
+                          priority: TaskPriority = .userInitiated) async -> UIImage? {
+        await shared(key: "\(url.path)|2600", priority: priority) {
+            if let cached = image(url: url, maxPixelSize: 2600) {
+                return cached
+            }
+            var config = UIImageReader.Configuration()
+            config.prefersHighDynamicRange = true
+            config.preferredThumbnailSize = CGSize(width: 2600, height: 2600)
+            config.preparesImagesForDisplay = true
+            let reader = UIImageReader(configuration: config)
+            var loaded = await reader.image(contentsOf: url)
+            if loaded == nil {
+                loaded = ExportImageNormalizer.downsampledImage(
+                    url: url, maxPixelSize: 2600)
+            }
+            if let loaded {
+                store(loaded, url: url, maxPixelSize: 2600)
+            }
+            return loaded
+        }
+    }
+
+    private static func shared(
+        key: String, priority: TaskPriority,
+        work: @escaping @Sendable () async -> UIImage?) async -> UIImage? {
+        inflightLock.lock()
+        if let existing = inflight[key] {
+            inflightLock.unlock()
+            return await existing.value
+        }
+        let task = Task.detached(priority: priority) { await work() }
+        inflight[key] = task
+        inflightLock.unlock()
+        let result = await task.value
+        inflightLock.lock()
+        if inflight[key] == task { inflight[key] = nil }
+        inflightLock.unlock()
+        return result
+    }
+
+    /// 后台预取缩略图（utility 串行，不抢可见格子的解码）：
+    /// 打开相册先把前几屏备好，滚动时直接命中缓存不闪占位
+    static func prefetchThumbnails(urls: [URL]) {
+        Task.detached(priority: .utility) {
+            for url in urls {
+                _ = await load(url: url, maxPixelSize: 360,
+                               priority: .utility)
+            }
+        }
+    }
+
+    /// 后台预取大图邻页（utility）：左右滑到时已解好不转圈
+    static func prefetchLarge(urls: [URL]) {
+        for url in urls {
+            Task.detached(priority: .utility) {
+                _ = await loadLarge(url: url, priority: .utility)
+            }
+        }
+    }
+}
+
+// MARK: - APP 内置相册（拍摄先存这里，查看页才导出系统相册）
+
+/// 点拍摄页相册按钮进入：只显示 APP 内相册（AppAlbum）照片，
+/// 不读系统相册。点图先看大图（放大拖动平移、下滑返回），
+/// 查看页点「保存到系统相册」才导出；点「编辑」进编辑页，
+/// 编辑保存生成新照片回 APP 相册。点「选择」进多选模式，
+/// 可全选/取消全选，批量导出到系统相册（逐张复用单张
+/// exportToSystem，同名 Live/RAW 配对文件一并导出）。
+struct AlbumView: View {
+    let cubeCache: [String: CubeLUT]
+    let stock: FilmStock
+    let adj: FilmAdjustments
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var items: [URL] = []
+    @State private var isLoading = true
+    @State private var editingCapture: CapturedPhoto?
+    @State private var viewing: ViewingItem?
+    @State private var openingURL: URL?
+    @State private var toast: String?
+    /// 多选模式（批量导出）：选中集存主图 path，与 items 顺序无关，
+    /// 导出时按 items 顺序逐张进行
+    @State private var isSelecting = false
+    @State private var selectedPaths: Set<String> = []
+    @State private var isExportingBatch = false
+    /// 批量导出进度（已处理/总数），导出中显示在导出按钮与 toast
+    @State private var showDeleteConfirm = false
+    @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var isImporting = false
+    @State private var exportDone = 0
+    @State private var exportTotal = 0
+    /// 网格滚动偏移（顶端约 0，下滑内容时为负）与下拉返回跟随量：
+    /// 只在网格位于顶部时下拉才触发返回，网格内正常滚动不误触
+    /// 滚动偏移存引用盒子：@State 每帧变化会让整个相册页
+    /// 每帧重绘 = 滚动卡顿不跟手；盒子赋值不触发 SwiftUI 刷新，
+    /// 下拉手势起手时读当前值即可。
+    @State private var scrollBox = AlbumScrollBox()
+    /// 长按滑动拖选：格子 frame 表 + 锚点/模式/拖选前选中集
+    /// 格子 frame 表存引用盒子：滚动每帧 preference 更新，
+    /// @State 赋值会让整个相册页每帧重算 = 滚动卡顿；
+    /// 盒子赋值不触发刷新，拖选时读当前值即可
+    @State private var cellFrameBox = AlbumCellFrameBox()
+    @State private var dragSelecting = false
+    @State private var dragAnchorIndex: Int?
+    @State private var dragSelectMode = true
+    @State private var dragBaseSelection: Set<String> = []
+    @State private var albumPullStartOffsetY: CGFloat?
+    @State private var albumPullOffset: CGFloat = 0
+    @State private var dragTouchStartTime: Date?
+    @State private var dragTouchStartLocation: CGPoint?
+    @State private var dragTouchCancelled = false
+    @State private var suppressTapUntil = Date.distantPast
+
+    private let columns = [GridItem(.flexible(), spacing: 3),
+                           GridItem(.flexible(), spacing: 3),
+                           GridItem(.flexible(), spacing: 3)]
+    private static let imageExtensions: Set<String> =
+        ["jpg", "jpeg", "heic", "heif", "png"]
+
+    var body: some View {
+        ZStack {
+            Color.appBackground.ignoresSafeArea()
+            VStack(spacing: 12) {
+                header
+                content
+                if isSelecting {
+                    selectionBar
+                }
+                if let toast {
+                    Text(toast).font(.footnote).foregroundStyle(Color.appPrimaryText.opacity(0.85))
+                        .lineLimit(2).multilineTextAlignment(.center)
+                        .padding(.horizontal, 20)
+                }
+            }
+            .padding(.top, 10).padding(.bottom, 12)
+            .offset(y: albumPullOffset * 0.4)
+        }
+        .contentShape(Rectangle())
+        .simultaneousGesture(albumPullDownGesture)
+        .appAppearance()
+        .buttonStyle(TapPressButtonStyle())
+        // 多选模式/选中数切换平滑过渡，不生硬跳变
+        .animation(.tapSelect, value: isSelecting)
+        .animation(.tapSelect, value: selectedPaths.count)
+        .task { await load() }
+        .fullScreenCover(item: $editingCapture) { capture in
+            EditView(capture: capture, cubeCache: cubeCache, stock: stock, adj: adj)
+        }
+        .fullScreenCover(item: $viewing) { item in
+            // 大图可左右滑切换全部照片，从点开的那张开始；
+            // 编辑作用于当前滑到的那张
+            PhotoViewerView(urls: items,
+                            initialIndex: items.firstIndex(of: item.url) ?? 0) { url in
+                // 先关看图页，再进编辑页，避免两个全屏呈现冲突
+                viewing = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    open(url)
+                }
+            }
+        }
+        .onChange(of: pickerItems) { _, items in
+            if !items.isEmpty { importPicked(items) }
+        }
+        // 删除确认挂根视图（非底栏/网格内）：系统 action sheet
+        // 从安全区底部完整升起，不被多选底栏/网格裁切或压住
+        .confirmationDialog(
+            "删除所选 \(selectedPaths.count) 张照片？",
+            isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+            Button("删除（含 Live/RAW 配对）", role: .destructive) {
+                deleteSelected()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只删 APP 相册里的副本，系统相册不受影响")
+        }
+        .onChange(of: viewing?.id) { _, newID in
+            if newID == nil { Task { await load() } }
+        }
+        .onChange(of: editingCapture?.id) { _, newID in
+            // 编辑保存返回后刷新网格，新照片出现在最前面
+            if newID == nil { Task { await load() } }
+        }
+    }
+
+    /// 顶栏固定 38 高：普通模式关闭+标题+「选择」；多选模式
+    /// 取消+已选数+「全选/取消全选」，切换模式顶栏不跳动。
+    /// 批量导出进行中所有顶栏按钮禁用，避免中途改选/退出。
+    private var header: some View {
+        HStack(spacing: 12) {
+            if isSelecting {
+                Button {
+                    exitSelection()
+                } label: {
+                    Text("取消").font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
+                        .lineLimit(1)
+                        .frame(width: 64, height: 38)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .disabled(isExportingBatch)
+                .accessibilityLabel("取消多选")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(selectedPaths.isEmpty
+                         ? "选择照片" : "已选 \(selectedPaths.count) 张")
+                        .font(.headline).foregroundStyle(Color.appPrimaryText)
+                        .lineLimit(1)
+                    Text("含 Live/RAW 配对文件一并导出")
+                        .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.55))
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                }
+                Spacer()
+                Button {
+                    toggleSelectAll()
+                } label: {
+                    Text(allSelected ? "取消全选" : "全选")
+                        .font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
+                        .lineLimit(1)
+                        .frame(width: 76, height: 38)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .disabled(isExportingBatch || items.isEmpty)
+                .accessibilityLabel(allSelected ? "取消全选" : "全选")
+            } else {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .bold)).foregroundStyle(Color.appPrimaryText)
+                        .frame(width: 38, height: 38)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .accessibilityLabel("关闭相册")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("APP 相册").font(.headline).foregroundStyle(Color.appPrimaryText)
+                    Text("照片先存这里，点大图可保存到系统相册或编辑")
+                        .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.55))
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                }
+                Spacer()
+                PhotosPicker(selection: $pickerItems, maxSelectionCount: 20,
+                             matching: .images) {
+                    Group {
+                        if isImporting {
+                            ProgressView().tint(Color.appPrimaryText)
+                        } else {
+                            Image(systemName: "square.and.arrow.down")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(Color.appPrimaryText)
+                        }
+                    }
+                    .frame(width: 38, height: 38)
+                    .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .disabled(isImporting)
+                .accessibilityLabel("导入系统照片到 APP 相册加滤镜")
+                Button {
+                    isSelecting = true
+                    toast = nil
+                } label: {
+                    Text("选择").font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
+                        .lineLimit(1)
+                        .frame(width: 64, height: 38)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                }
+                .disabled(isLoading || items.isEmpty)
+                .opacity(isLoading || items.isEmpty ? 0.4 : 1)
+                .accessibilityLabel("选择多张照片批量导出或删除")
+            }
+        }
+        .frame(height: 38)
+        .padding(.horizontal, 16)
+    }
+
+    /// 多选底栏：导出到系统相册（黄色胶囊，导出中显示进度），
+    /// 未选任何照片时禁用置灰
+    private var selectionBar: some View {
+        HStack(spacing: 10) {
+        Button(role: .destructive) {
+            showDeleteConfirm = true
+        } label: {
+            Label("删除", systemImage: "trash")
+                .font(.headline).foregroundStyle(.red)
+                .frame(width: 104, height: 50)
+                .liquidGlass(cornerRadius: 999, interactive: true)
+        }
+        .disabled(isExportingBatch || selectedPaths.isEmpty)
+        .opacity(selectedPaths.isEmpty ? 0.4 : 1)
+        .accessibilityLabel("删除所选照片")
+        Button {
+            exportSelectedToSystem()
+        } label: {
+            Group {
+                if isExportingBatch {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(.black)
+                        Text("正在导出 \(exportDone)/\(exportTotal)…")
+                            .font(.headline).foregroundStyle(.black)
+                            .lineLimit(1)
+                    }
+                } else {
+                    Label(selectedPaths.isEmpty
+                          ? "导出到系统相册"
+                          : "导出到系统相册（\(selectedPaths.count) 张）",
+                          systemImage: "square.and.arrow.down")
+                        .font(.headline).foregroundStyle(.black)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 50)
+            .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
+        }
+        .disabled(isExportingBatch || selectedPaths.isEmpty)
+        .opacity(selectedPaths.isEmpty && !isExportingBatch ? 0.4 : 1)
+        .accessibilityLabel("导出所选照片到系统相册")
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .padding(.horizontal, 10)
+    }
+
+    private var allSelected: Bool {
+        !items.isEmpty && selectedPaths.count >= items.count
+    }
+
+    private func toggleSelectAll() {
+        if allSelected {
+            selectedPaths.removeAll()
+        } else {
+            selectedPaths = Set(items.map(\.path))
+        }
+        Haptics.impact(.light)
+    }
+
+    private func exitSelection() {
+        isSelecting = false
+        selectedPaths.removeAll()
+    }
+
+    private func toggleSelection(_ url: URL) {
+        if selectedPaths.contains(url.path) {
+            selectedPaths.remove(url.path)
+        } else {
+            selectedPaths.insert(url.path)
+        }
+        Haptics.impact(.light)
+    }
+
+    /// 批量导出：按相册顺序逐张复用单张 exportToSystem（同名
+    /// .MOV 作为 Live 配对、.DNG 作为 RAW 独立资产已由它一并
+    /// 导出），逐张更新进度；全部成功退出多选，部分失败只保留
+    /// 失败项选中留在多选模式可重试，toast 报清成功/失败数。
+    /// @MainActor：toast/exportDone/selectedPaths 全在主线程
+    /// 更新；Task 继承主 actor，await 导出挂起不阻塞 UI，
+    /// 每张完成回主线程更新进度（续批二十）。
+    @MainActor
+    private func exportSelectedToSystem() {
+        guard !isExportingBatch else { return }
+        let targets = items.filter { selectedPaths.contains($0.path) }
+        guard !targets.isEmpty else { return }
+        isExportingBatch = true
+        exportDone = 0
+        exportTotal = targets.count
+        toast = "正在导出 0/\(targets.count)…"
+        Task {
+            var failedPaths: Set<String> = []
+            var lastError: String?
+            for url in targets {
+                do {
+                    try await PhotoSaver.AppAlbum.exportToSystem(url: url)
+                } catch {
+                    failedPaths.insert(url.path)
+                    lastError = error.localizedDescription
+                }
+                exportDone += 1
+                toast = "正在导出 \(exportDone)/\(exportTotal)…"
+            }
+            isExportingBatch = false
+            let succeeded = targets.count - failedPaths.count
+            if failedPaths.isEmpty {
+                Haptics.success()
+                toast = "已导出 \(succeeded) 张到系统相册"
+                exitSelection()
+            } else {
+                selectedPaths = failedPaths
+                toast = succeeded > 0
+                    ? "已导出 \(succeeded) 张，\(failedPaths.count) 张失败，可重试"
+                    : "导出失败：\(lastError ?? "请重试")"
+            }
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        if isLoading {
+            Spacer()
+            ProgressView().tint(Color.appPrimaryText)
+            Spacer()
+        } else if items.isEmpty {
+            Spacer()
+            VStack(spacing: 14) {
+                Image(systemName: "photo.on.rectangle.angled")
+                    .font(.system(size: 44, weight: .light))
+                    .foregroundStyle(Color.appPrimaryText.opacity(0.8))
+                Text("APP 相册还没有照片，拍一张会先存到这里")
+                    .font(.subheadline).foregroundStyle(Color.appPrimaryText.opacity(0.85))
+                    .multilineTextAlignment(.center)
+            }
+            .padding(28)
+            Spacer()
+        } else {
+            ScrollViewReader { proxy in
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 3) {
+                    ForEach(items, id: \.path) { url in
+                        AlbumThumbnailView(
+                            url: url,
+                            isOpening: openingURL == url,
+                            isSelecting: isSelecting,
+                            isSelected: selectedPaths.contains(url.path))
+                            .equatable()
+                            .onTapGesture {
+                                guard Date() >= suppressTapUntil else { return }
+                                if isSelecting {
+                                    // 导出中不改选，避免进度与选中集对不上
+                                    guard !isExportingBatch else { return }
+                                    toggleSelection(url)
+                                } else {
+                                    viewing = ViewingItem(url: url)
+                                }
+                            }
+                            .accessibilityLabel(isSelecting
+                                ? (selectedPaths.contains(url.path)
+                                   ? "已选照片，点按取消选择" : "照片，点按选择")
+                                : "照片，点按查看大图")
+                            .accessibilityAddTraits(
+                                isSelecting && selectedPaths.contains(url.path)
+                                ? [.isButton, .isSelected] : .isButton)
+                            .id(url.path)
+                            .background(GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: AlbumCellFrameKey.self,
+                                    value: [url.path: geo.frame(
+                                        in: .named("albumGrid"))])
+                            })
+                    }
+                }
+                .padding(.horizontal, 3)
+                .coordinateSpace(name: "albumGrid")
+                .simultaneousGesture(dragSelectGesture(proxy: proxy))
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: AlbumScrollOffsetKey.self,
+                            value: geo.frame(in: .named("albumScroll")).minY)
+                    })
+            }
+            .coordinateSpace(name: "albumScroll")
+            .onPreferenceChange(AlbumScrollOffsetKey.self) { value in
+                scrollBox.offsetY = value
+            }
+            .onPreferenceChange(AlbumCellFrameKey.self) { cellFrameBox.frames = $0 }
+            .scrollDisabled(dragSelecting)
+            }
+            // 网格下方空白区也属 ScrollView 区域，下拉手势可达
+            .background(Color.black)
+            .contentShape(Rectangle())
+        }
+    }
+    /// 滑动拖选（系统相册式，续批三十八重写）：普通模式
+    /// 长按 0.35s 定锚点再滑动整段选/取消；已在多选模式
+    /// 直接滑动连选（移动超 12pt 即开始）。旧版
+    /// LongPress sequenced Drag 挂 ScrollView .gesture，
+    /// 被滚动手势吞掉从不生效；现 simultaneous 挂网格、
+    /// 手工状态机判定长按/滚动/拖选，拖选中锁滚动，
+    /// 近边缘自动滚动，松手抑制同触摸 tap。
+    private func dragSelectGesture(proxy: ScrollViewProxy) -> some Gesture {
+        DragGesture(minimumDistance: 0,
+                    coordinateSpace: .named("albumGrid"))
+            .onChanged { value in
+                guard !isExportingBatch else { return }
+                if dragTouchStartTime == nil {
+                    dragTouchStartTime = Date()
+                    dragTouchStartLocation = value.startLocation
+                    dragTouchCancelled = false
+                }
+                let start = dragTouchStartLocation ?? value.startLocation
+                let moved = hypot(value.location.x - start.x,
+                                  value.location.y - start.y)
+                if !dragSelecting {
+                    guard !dragTouchCancelled else { return }
+                    if isSelecting {
+                        // 多选模式：滑动即拖选，不必再长按
+                        if moved > 12 {
+                            beginDragSelection(at: start)
+                        }
+                    } else if moved > 24 {
+                        // 还没长按够就大动 = 滚动，本次触摸放弃
+                        dragTouchCancelled = true
+                        return
+                    } else if let t = dragTouchStartTime,
+                              Date().timeIntervalSince(t) >= 0.35 {
+                        beginDragSelection(at: start)
+                    } else {
+                        return
+                    }
+                    guard dragSelecting else { return }
+                }
+                if let index = indexAt(value.location) {
+                    applyDragSelection(to: index)
+                }
+                autoScrollIfNeeded(location: value.location, proxy: proxy)
+            }
+            .onEnded { _ in
+                if dragSelecting {
+                    suppressTapUntil = Date().addingTimeInterval(0.35)
+                }
+                dragSelecting = false
+                dragAnchorIndex = nil
+                dragTouchStartTime = nil
+                dragTouchStartLocation = nil
+                dragTouchCancelled = false
+            }
+    }
+
+    private func beginDragSelection(at point: CGPoint) {
+        guard let index = indexAt(point) else {
+            dragTouchCancelled = true
+            return
+        }
+        dragSelecting = true
+        isSelecting = true
+        dragAnchorIndex = index
+        dragSelectMode = !selectedPaths.contains(items[index].path)
+        dragBaseSelection = selectedPaths
+        applyDragSelection(to: index)
+        Haptics.impact(.medium)
+    }
+
+    private func indexAt(_ point: CGPoint) -> Int? {
+        // frame 表在网格坐标系；找不到精确格子时取最近中心
+        if let hit = cellFrameBox.frames.first(where: { $0.value.contains(point) }),
+           let index = items.firstIndex(where: { $0.path == hit.key }) {
+            return index
+        }
+        var best: (Int, CGFloat)?
+        for (path, frame) in cellFrameBox.frames {
+            guard let index = items.firstIndex(where: { $0.path == path })
+            else { continue }
+            let dx = frame.midX - point.x, dy = frame.midY - point.y
+            let dist = dx * dx + dy * dy
+            if best == nil || dist < best!.1 { best = (index, dist) }
+        }
+        return best?.0
+    }
+
+    private func applyDragSelection(to index: Int) {
+        guard let anchor = dragAnchorIndex else { return }
+        let range = min(anchor, index)...max(anchor, index)
+        var next = dragBaseSelection
+        for i in range where items.indices.contains(i) {
+            if dragSelectMode { next.insert(items[i].path) }
+            else { next.remove(items[i].path) }
+        }
+        if next != selectedPaths {
+            selectedPaths = next
+            Haptics.impact(.light)
+        }
+    }
+
+    private func autoScrollIfNeeded(location: CGPoint,
+                                    proxy: ScrollViewProxy) {
+        // 近上下边缘滚到当前拖选端点行，拖选可跨屏
+        guard let index = indexAt(location),
+              items.indices.contains(index) else { return }
+        let frames = cellFrameBox.frames.values
+        guard let minY = frames.map(\.minY).min(),
+              let maxY = frames.map(\.maxY).max() else { return }
+        if location.y < minY + 70 {
+            withAnimation(.easeOut(duration: 0.25)) {
+                proxy.scrollTo(items[index].path, anchor: .top)
+            }
+        } else if location.y > maxY - 70 {
+            withAnimation(.easeOut(duration: 0.25)) {
+                proxy.scrollTo(items[index].path, anchor: .bottom)
+            }
+        }
+    }
+
+    /// 空白处/网格顶部下拉返回拍摄：与网格滚动同时识别
+    /// （simultaneousGesture），但只认「起手时网格已在顶部」
+    /// 的竖直下拉——网格中段往回滚起手偏移为负，不触发；
+    /// 多选/批量导出中禁用，避免误退出丢选中。下拉时内容
+    /// 跟随下移（albumPullOffset），松手过阈值返回、否则弹回。
+    private var albumPullDownGesture: some Gesture {
+        DragGesture(minimumDistance: 18)
+            .onChanged { value in
+                guard !isSelecting, !isExportingBatch, !dragSelecting else { return }
+                if albumPullStartOffsetY == nil {
+                    albumPullStartOffsetY = scrollBox.offsetY
+                }
+                guard let start = albumPullStartOffsetY, start >= -6,
+                      value.translation.height > 0,
+                      abs(value.translation.height)
+                        > abs(value.translation.width) else {
+                    albumPullOffset = 0
+                    return
+                }
+                albumPullOffset = min(value.translation.height, 160)
+            }
+            .onEnded { value in
+                let start = albumPullStartOffsetY
+                albumPullStartOffsetY = nil
+                withAnimation(.spring(response: 0.38, dampingFraction: 0.85)) {
+                    albumPullOffset = 0
+                }
+                guard !isSelecting, !isExportingBatch, !dragSelecting,
+                      let start, start >= -6,
+                      abs(value.translation.height)
+                        > abs(value.translation.width),
+                      value.translation.height > 100
+                        || value.predictedEndTranslation.height > 180
+                else { return }
+                dismiss()
+            }
+    }
+
+    private func deleteSelected() {
+        let targets = items.filter { selectedPaths.contains($0.path) }
+        guard !targets.isEmpty else { return }
+        let deleted = PhotoSaver.AppAlbum.delete(urls: targets)
+        NotificationCenter.default.post(
+            name: .albumContentsChanged, object: nil)
+        exitSelection()
+        toast = "已删除 \(deleted) 张"
+        Haptics.success()
+        Task { await load() }
+    }
+
+    /// 导入系统照片：原数据落盘保 EXIF/HDR，导入后点图编辑加滤镜
+    private func importPicked(_ picked: [PhotosPickerItem]) {
+        isImporting = true
+        toast = "正在导入…"
+        Task {
+            var ok = 0
+            for item in picked {
+                if let data = try? await item.loadTransferable(type: Data.self),
+                   (try? PhotoSaver.AppAlbum.importData(data)) != nil {
+                    ok += 1
+                }
+            }
+            pickerItems = []
+            isImporting = false
+            toast = ok > 0 ? "已导入 \(ok) 张，点图可编辑加滤镜" : "导入失败，请重试"
+            if ok > 0 {
+                Haptics.success()
+                NotificationCenter.default.post(
+                    name: .albumContentsChanged, object: nil)
+            }
+            await load()
+        }
+    }
+
+    private func load() async {
+        let fetched: [URL] = await Task.detached(priority: .userInitiated) {
+            // 修改时间每文件只查一次（旧版排序比较器里反复查，
+            // n 张图 O(n log n) 次文件系统调用）
+            PhotoSaver.AppAlbum.listItems()
+                .filter { Self.imageExtensions.contains($0.pathExtension.lowercased()) }
+                .map { url in
+                    (url: url,
+                     date: (try? url.resourceValues(
+                        forKeys: [.contentModificationDateKey]))?
+                        .contentModificationDate ?? .distantPast)
+                }
+                .sorted { $0.date > $1.date }
+                .map(\.url)
+        }.value
+        // 列表没变不赋值：从看图/编辑返回时免整页重算
+        if fetched != items { items = fetched }
+        if isLoading { isLoading = false }
+        // 刷新后清掉已不存在的选中项；相册空了自动退出多选
+        let fetchedPaths = Set(fetched.map(\.path))
+        if !selectedPaths.isSubset(of: fetchedPaths) {
+            selectedPaths.formIntersection(fetchedPaths)
+        }
+        if fetched.isEmpty { exitSelection() }
+        // 预取前几屏缩略图，滚动直接命中缓存
+        AlbumImageCache.prefetchThumbnails(urls: Array(fetched.prefix(36)))
+    }
+
+    /// 点「编辑」：读 APP 相册原图（同名 RAW/Live 伴随文件一并带上）
+    /// 进编辑页。Live 先复制到临时文件，避免编辑保存时原伴随文件被移走。
+    private func open(_ url: URL) {
+        guard openingURL == nil else { return }
+        openingURL = url
+        toast = nil
+        Task.detached(priority: .userInitiated) {
+            let data = try? Data(contentsOf: url)
+            let base = url.deletingPathExtension()
+            let rawURL = base.appendingPathExtension("DNG")
+            let rawData = try? Data(contentsOf: rawURL)
+            var liveCopy: URL?
+            let liveURL = base.appendingPathExtension("MOV")
+            if FileManager.default.fileExists(atPath: liveURL.path) {
+                let copy = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("live-edit-\(UUID().uuidString).MOV")
+                if (try? FileManager.default.copyItem(at: liveURL, to: copy)) != nil {
+                    liveCopy = copy
+                }
+            }
+            await MainActor.run {
+                openingURL = nil
+                guard let data,
+                      let ci = CIImage(data: data,
+                                       options: [.applyOrientationProperty: true]) else {
+                    // 读图失败：live-edit- 临时副本即刻清理，
+                    // 不等 clearCache（P0 临时文件泄漏）
+                    if let liveCopy {
+                        try? FileManager.default.removeItem(at: liveCopy)
+                    }
+                    toast = "这张照片无法读取，请重试"
+                    return
+                }
+                let isRaw = rawData != nil
+                    || (data.count > 4 && (data[0] == 0x49 && data[1] == 0x49
+                                           || data[0] == 0x4D && data[1] == 0x4D))
+                let albumMetadata =
+                    PhotoSaver.imageProperties(from: data) ?? [:]
+                editingCapture = CapturedPhoto(
+                    orientedImage: ci,
+                    rawData: rawData,
+                    liveURL: liveCopy,
+                    size: ci.extent.size,
+                    isRAW: isRaw,
+                    // 原图 EXIF GPS 读回，编辑保存时写回新成片
+                    location: PhotoSaver.gpsLocation(from: data),
+                    // 原图相机/镜头参数读回，编辑保存不丢
+                    metadata: albumMetadata,
+                    originalData: data,
+                    originalDataIsDisplayReady: true,
+                    // Live 配对标识从原图 MakerApple 17 读回，
+                    // 编辑保存写回静图与配对视频保持一致
+                    focusPoint: DepthSidecar.load(forAlbumURL: url)?
+                        .focusPoint,
+                    liveContentIdentifier: PhotoSaver.liveIdentifier(
+                        fromMetadata: albumMetadata),
+                    depthImage: DepthSidecar.load(forAlbumURL: url)?
+                        .depthImage,
+                    matteImage: DepthSidecar.load(forAlbumURL: url)?
+                        .matteImage,
+                    apertureValue: DepthSidecar.load(forAlbumURL: url)?
+                        .aperture ?? 16,
+                    sidecarOriginalData: DepthSidecar.load(
+                        forAlbumURL: url)?.originalData)
+            }
+        }
+    }
+}
+
+/// 相册网格缩略图：ImageIO 降采样异步加载；RAW/Live 伴随文件角标；
+/// 多选模式右上角选择圈（选中落日橙黄填充对勾+描边，未选玻璃空圈）
+private struct AlbumThumbnailView: View, Equatable {
+    let url: URL
+    var isOpening: Bool = false
+    var isSelecting: Bool = false
+    var isSelected: Bool = false
+
+    /// 输入没变的格子整棵跳过：下拉跟随/选中数变化时
+    /// 不再重建全部可见格子（内部图片状态照常更新）
+    static func == (lhs: AlbumThumbnailView,
+                    rhs: AlbumThumbnailView) -> Bool {
+        lhs.url == rhs.url
+            && lhs.isOpening == rhs.isOpening
+            && lhs.isSelecting == rhs.isSelecting
+            && lhs.isSelected == rhs.isSelected
+    }
+    @State private var image: UIImage?
+    /// RAW/Live 角标只查一次文件系统（body 每帧查 = 滚动卡顿）
+    @State private var hasRaw = false
+    @State private var hasLive = false
+
+    var body: some View {
+        Rectangle().fill(Color.appFill.opacity(0.08))
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable().scaledToFill()
+                } else {
+                    Image(systemName: "photo")
+                        .foregroundStyle(Color.appPrimaryText.opacity(0.35))
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if hasRaw || hasLive {
+                    Text(hasRaw && hasLive ? "RAW · LIVE" : hasRaw ? "RAW" : "LIVE")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Color.appPrimaryText)
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        // 角标用实色底不用玻璃：每格一块 backdrop
+                        // 模糊是网格滚动掉帧大户，实色视觉几乎无差
+                        .background(.black.opacity(0.45), in: Capsule())
+                        .padding(5)
+                        .allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if isSelecting {
+                    ZStack {
+                        if isSelected {
+                            Circle().fill(Color.sunset)
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(.black)
+                        } else {
+                            Circle().strokeBorder(Color.appPrimaryText.opacity(0.9),
+                                                  lineWidth: 1.5)
+                                .background(Circle().fill(.black.opacity(0.25)))
+                        }
+                    }
+                    .frame(width: 24, height: 24)
+                    .padding(6)
+                }
+            }
+            .overlay {
+                if isSelecting && isSelected {
+                    Rectangle()
+                        .strokeBorder(Color.sunset, lineWidth: 3)
+                }
+            }
+            .overlay {
+                if isOpening {
+                    ZStack {
+                        Color.black.opacity(0.45)
+                        ProgressView().tint(Color.appPrimaryText)
+                    }
+                }
+            }
+            .clipped()
+            .contentShape(Rectangle())
+            .task(id: url.path) {
+                let target = url
+                // 解码走共享缓存（去重+后台 key 查询），角标
+                // 文件检查也放后台：主线程滚动零文件系统调用；
+                // 取消（格子回收换图）后旧结果不写回防串图
+                async let loaded = AlbumImageCache.load(
+                    url: target, maxPixelSize: 360)
+                let badges = await Task.detached(priority: .utility) {
+                    let base = target.deletingPathExtension()
+                    return (raw: FileManager.default.fileExists(
+                                atPath: base.appendingPathExtension("DNG").path),
+                            live: FileManager.default.fileExists(
+                                atPath: base.appendingPathExtension("MOV").path))
+                }.value
+                let img = await loaded
+                guard !Task.isCancelled else { return }
+                if image !== img { image = img }
+                if hasRaw != badges.raw { hasRaw = badges.raw }
+                if hasLive != badges.live { hasLive = badges.live }
+            }
+    }
+}
+
+/// 相册看图项（URL 包一层供 fullScreenCover）
+private struct ViewingItem: Identifiable {
+    let url: URL
+    var id: String { url.path }
+}
+
+/// 滚动偏移引用盒子（赋值不触发 SwiftUI 刷新，见 AlbumView）
+private final class AlbumScrollBox {
+    var offsetY: CGFloat = 0
+}
+
+/// 格子 frame 表引用盒子（赋值不触发 SwiftUI 刷新，见 AlbumView）
+private final class AlbumCellFrameBox {
+    var frames: [String: CGRect] = [:]
+}
+
+/// 相册网格滚动偏移上报（下拉返回判断是否位于顶部）
+private struct AlbumScrollOffsetKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+private struct AlbumCellFrameKey: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect],
+                       nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+/// 相册大图预览：左右滑切换全部照片（TabView 分页，从点开的那张
+/// 开始，顶部显示张数）；捏合/双击放大，放大后拖动平移看其他
+/// 区域且锁定分页不误切页，缩回 1 倍恢复左右滑；未放大时下滑
+/// 关闭返回；「保存到系统相册」/「编辑」作用于当前滑到的那张。
+private struct PhotoViewerView: View {
+    let urls: [URL]
+    var onEdit: (URL) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var currentIndex: Int
+    @State private var currentID: String?
+    /// 当前正放大（>1 倍）的页下标：非 nil 时锁定 TabView 分页，
+    /// 放大平移绝不误切到下一张
+    @State private var zoomedIndex: Int?
+    /// 未放大下滑关闭的跟随位移（当前页上报，驱动背景变淡/控件淡出）
+    @State private var dismissOffset: CGFloat = 0
+    @State private var isExporting = false
+    @State private var showDeleteConfirm = false
+    @State private var toast: String?
+    /// 上滑信息卡（仿系统相册）：滤镜名 + 拍摄参数，快速对比
+    @State private var showInfo = false
+    @State private var info: PhotoInfo?
+
+    init(urls: [URL], initialIndex: Int, onEdit: @escaping (URL) -> Void) {
+        self.urls = urls
+        self.onEdit = onEdit
+        let start = urls.isEmpty ? 0
+            : min(max(initialIndex, 0), urls.count - 1)
+        _currentIndex = State(initialValue: start)
+        _currentID = State(initialValue: urls.indices.contains(start)
+                           ? urls[start].path : nil)
+    }
+
+    private var currentURL: URL? {
+        urls.indices.contains(currentIndex) ? urls[currentIndex] : urls.first
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(1 - min(dismissOffset / 420, 0.45))
+                .ignoresSafeArea()
+            // 原生横向分页 ScrollView：旧 TabView 分页被单页
+            // DragGesture/全屏 chrome 抢手势，真机左右滑不动。
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 0) {
+                    ForEach(Array(urls.enumerated()), id: \.element.path) { index, url in
+                        PhotoViewerPage(
+                            url: url,
+                            isCurrent: index == currentIndex,
+                            onZoomChanged: { zoomed in
+                                // 只在真变化时赋值，避免捏合每帧
+                                // 让整个看图页重算
+                                if zoomed, zoomedIndex != index {
+                                    zoomedIndex = index
+                                } else if !zoomed, zoomedIndex == index {
+                                    zoomedIndex = nil
+                                }
+                            },
+                            onDismissOffsetChanged: { offset in
+                                // 父级只驱动背景/控件淡出，2pt
+                                // 量化发布足够（图片跟随在页内）
+                                if index == currentIndex,
+                                   abs(offset - dismissOffset) >= 2
+                                    || offset == 0 {
+                                    dismissOffset = offset
+                                }
+                            },
+                            onDismiss: { dismiss() },
+                            onSwipeUp: {
+                                if index == currentIndex { openInfo() }
+                            })
+                            .equatable()
+                            .containerRelativeFrame(.horizontal)
+                            .id(url.path)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.paging)
+            .scrollPosition(id: $currentID)
+            .scrollDisabled(zoomedIndex != nil)
+            .onChange(of: currentID) { _, id in
+                if let id, let index = urls.firstIndex(where: { $0.path == id }) {
+                    currentIndex = index
+                }
+            }
+            // 层级审计：分页图 0、chrome（顶/底钮）2、信息卡 3；
+            // 删除确认挂下方根视图走系统呈现，恒在最上完整可见
+            chrome.zIndex(2)
+            if showInfo {
+                infoOverlay.zIndex(3)
+            }
+        }
+        .confirmationDialog("删除这张照片？",
+                            isPresented: $showDeleteConfirm,
+                            titleVisibility: .visible) {
+            Button("删除（含 Live/RAW 配对）", role: .destructive) {
+                if let currentURL {
+                    PhotoSaver.AppAlbum.delete(urls: [currentURL])
+                    NotificationCenter.default.post(
+                        name: .albumContentsChanged, object: nil)
+                }
+                dismiss()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只删 APP 相册里的副本，系统相册不受影响")
+        }
+        .task(id: currentIndex) {
+            // 预取左右各两张大图（HDR 同路径），滑到不转圈
+            let neighbors = [currentIndex - 2, currentIndex - 1,
+                             currentIndex + 1, currentIndex + 2]
+                .filter { urls.indices.contains($0) }
+                .map { urls[$0] }
+            AlbumImageCache.prefetchLarge(urls: neighbors)
+        }
+        .onChange(of: currentIndex) { _, _ in
+            toast = nil
+            dismissOffset = 0
+            // 信息卡开着左右滑：跟随当前张刷新，快速对比滤镜
+            if showInfo { loadInfo() }
+        }
+        .animation(.tapSelect, value: showInfo)
+        .appAppearance()
+        .buttonStyle(TapPressButtonStyle())
+    }
+
+    private func openInfo() {
+        loadInfo()
+        showInfo = true
+        Haptics.impact(.light)
+    }
+
+    private func loadInfo() {
+        guard let url = currentURL else { return }
+        info = nil
+        Task { @MainActor in
+            let loaded = await PhotoInfo.load(url: url)
+            // 滑太快时只认当前张的结果
+            if currentURL == url { info = loaded }
+        }
+    }
+
+    private var infoFilterLabel: String {
+        guard let info else { return "读取信息…" }
+        return info.filterName
+            ?? (info.isVideo ? "视频（原始录制）"
+                             : "滤镜未记录（旧照片）")
+    }
+
+    /// 信息卡（统一版式，照片/Live/视频同一套行序，左右滑
+    /// 对比时不跳版）：滤镜名置顶 + 类型徽标行（LIVE/RAW/
+    /// HDR/视频），下方固定行 类型/文件/尺寸/时间/参数/设备/
+    /// 位置/动态，缺项写「未记录」占位；下滑或点关闭收起。
+    private var infoOverlay: some View {
+        VStack {
+            Spacer()
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    // 加载中不误报「滤镜未记录」；原生照片的
+                    // 「原生」判定在 PhotoInfo.fillPhoto（9/10）
+                    Label(infoFilterLabel,
+                          systemImage: "camera.filters")
+                        .font(.headline).foregroundStyle(Color.appPrimaryText)
+                        .lineLimit(2)
+                    Spacer()
+                    Button {
+                        showInfo = false
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(Color.appPrimaryText)
+                            .frame(width: 32, height: 32)
+                            .liquidGlass(cornerRadius: 999, interactive: true)
+                            // 热区扩到 44 全圆：旧版只有 × 字形
+                            // 可点，点圆圈边缘无反应（item 2）
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .accessibilityLabel("关闭信息")
+                }
+                if let info {
+                    // 类型徽标行：Live 必有 LIVE 徽标（与大图左上
+                    // 角标一致），RAW/HDR/视频同理
+                    HStack(spacing: 6) {
+                        if info.hasLive {
+                            infoBadge("LIVE", icon: "livephoto")
+                        }
+                        if info.isVideo {
+                            infoBadge("视频", icon: "video.fill")
+                        }
+                        if info.hasRaw {
+                            infoBadge("RAW", icon: "doc.on.doc")
+                        }
+                        if info.hasHDR {
+                            infoBadge("HDR", icon: "sun.max.fill")
+                        }
+                        if !info.hasLive && !info.isVideo
+                            && !info.hasRaw && !info.hasHDR {
+                            infoBadge("照片", icon: "photo")
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    infoRow("类型", info.kindText)
+                    infoRow("文件", info.fileName)
+                    infoRow("尺寸", info.sizeText)
+                    infoRow("时间", info.dateText ?? "未记录")
+                    infoRow("参数", info.paramsText ?? "未记录")
+                    infoRow("设备", info.deviceText ?? "未记录")
+                    infoRow("位置", info.gpsText ?? "未记录")
+                    infoRow("动态", info.movieText ?? "无（静态照片）")
+                } else {
+                    ProgressView().tint(Color.appPrimaryText)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .padding(18)
+            .liquidGlass(cornerRadius: 28)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 14)
+            .contentShape(RoundedRectangle(cornerRadius: 28,
+                                           style: .continuous))
+            // simultaneous：卡片下滑关闭手势不抢 X 单点
+            // （旧版 .gesture 挂整卡，X 点按被拖动手势吞）
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24).onEnded { value in
+                if value.translation.height > 50 { showInfo = false }
+            })
+        }
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+
+    private func infoBadge(_ title: String, icon: String) -> some View {
+        Label(title, systemImage: icon)
+            .font(.caption2.bold())
+            .foregroundStyle(Color.appPrimaryText)
+            .padding(.horizontal, 9).padding(.vertical, 5)
+            // 信息卡本身已是玻璃，徽标用实色底免嵌套 backdrop 模糊
+            .liquidGlass(cornerRadius: 999)
+            .accessibilityLabel(title)
+    }
+
+    private func infoRow(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(title)
+                .font(.footnote).foregroundStyle(Color.appPrimaryText.opacity(0.55))
+                .frame(width: 36, alignment: .leading)
+            Text(value)
+                .font(.footnote).foregroundStyle(Color.appPrimaryText.opacity(0.92))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var chrome: some View {
+        VStack {
+            HStack {
+                Button { dismiss() } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(Color.appPrimaryText)
+                        .frame(width: 40, height: 40)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                        // 热区 44 全圆（旧版仅字形可点，单点
+                        // 圆圈边缘落到图片手势上无反应）
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
+                .accessibilityLabel("返回相册")
+                Spacer()
+                Button {
+                    if showInfo { showInfo = false } else { openInfo() }
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(Color.appPrimaryText)
+                        .frame(width: 40, height: 40)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                        // 热区 44 全圆（旧版仅字形可点，单点
+                        // 圆圈边缘落到图片手势上无反应）
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
+                .accessibilityLabel("照片信息（也可上滑打开）")
+                Button(role: .destructive) {
+                    // 先收信息卡再弹确认，弹窗不与面板叠压
+                    showInfo = false
+                    showDeleteConfirm = true
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.red)
+                        .frame(width: 40, height: 40)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                        // 热区 44 全圆（旧版仅字形可点，单点
+                        // 圆圈边缘落到图片手势上无反应）
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
+                .disabled(currentURL == nil)
+                .accessibilityLabel("删除这张照片")
+                if urls.count > 1 {
+                    Text("\(currentIndex + 1) / \(urls.count)")
+                        .font(.caption.bold().monospacedDigit())
+                        .foregroundStyle(Color.appPrimaryText)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .liquidGlass(cornerRadius: 999)
+                        .allowsHitTesting(false)
+                        .accessibilityLabel("第 \(currentIndex + 1) 张，共 \(urls.count) 张")
+                }
+            }
+            Spacer()
+            if let toast {
+                Text(toast)
+                    .font(.footnote).foregroundStyle(Color.appPrimaryText)
+                    .lineLimit(2).multilineTextAlignment(.center)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .liquidGlass(cornerRadius: 999)
+                    .allowsHitTesting(false)
+                    .padding(.bottom, 10)
+            }
+            HStack {
+                Button {
+                    exportToSystem()
+                } label: {
+                    Group {
+                        if isExporting {
+                            ProgressView().tint(Color.appPrimaryText)
+                        } else {
+                            Label("保存", systemImage: "square.and.arrow.down")
+                                .font(.headline).foregroundStyle(Color.appPrimaryText)
+                                .lineLimit(1).minimumScaleFactor(0.8).fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                    .padding(.horizontal, 22).padding(.vertical, 13)
+                    .liquidGlass(cornerRadius: 999, interactive: true)
+                    .contentShape(Capsule())
+                }
+                .disabled(isExporting || currentURL == nil)
+                .accessibilityLabel("保存")
+                Spacer()
+                Button {
+                    if let currentURL { onEdit(currentURL) }
+                } label: {
+                    Label("编辑", systemImage: "slider.horizontal.3")
+                        .font(.headline).foregroundStyle(.black)
+                        .padding(.horizontal, 30).padding(.vertical, 13)
+                        .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
+                        .contentShape(Capsule())
+                }
+                .disabled(currentURL == nil)
+                .accessibilityLabel("编辑这张照片")
+            }
+            .opacity(dismissOffset > 8 ? 0.25 : 1)
+        }
+        .padding(.horizontal, 18).padding(.vertical, 14)
+    }
+
+    /// 导出当前滑到的那张（同名 Live/RAW 配对由 exportToSystem 一并处理）
+    private func exportToSystem() {
+        guard !isExporting, let target = currentURL else { return }
+        isExporting = true
+        toast = nil
+        Task {
+            do {
+                try await PhotoSaver.AppAlbum.exportToSystem(url: target)
+                isExporting = false
+                Haptics.success()
+                toast = "已保存到系统相册"
+            } catch {
+                isExporting = false
+                toast = "导出失败：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+/// 大图单页：捏合/双击放大、放大平移（带边界）、未放大下滑关闭。
+/// 拖动手势与 TabView 分页同时识别（simultaneousGesture）：横滑
+/// 交给分页切图，本页只处理竖直下滑与放大后的平移；放大状态经
+/// onZoomChanged 上报父级锁定分页。滑走后自动复位缩放。
+private struct PhotoViewerPage: View, Equatable {
+    let url: URL
+    var isCurrent: Bool
+
+    /// 只比 url/当前页：父级 dismissOffset/信息卡等状态变化
+    /// 不再重建全部邻页（页内缩放/图片状态照常更新）
+    static func == (lhs: PhotoViewerPage, rhs: PhotoViewerPage) -> Bool {
+        lhs.url == rhs.url && lhs.isCurrent == rhs.isCurrent
+    }
+    var onZoomChanged: (Bool) -> Void
+    var onDismissOffsetChanged: (CGFloat) -> Void
+    var onDismiss: () -> Void
+    /// 未放大上滑 = 打开信息卡（仿系统相册）
+    var onSwipeUp: () -> Void = {}
+    @State private var image: UIImage?
+    @State private var scale: CGFloat = 1
+    @State private var baseScale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var baseOffset: CGSize = .zero
+    /// 未放大下滑关闭的跟随位移
+    @State private var dismissOffset: CGFloat = 0
+    @State private var loadFailed = false
+    /// 本次拖动已触发上滑信息卡，防重复触发
+    @State private var swipeUpTriggered = false
+    /// Live 长按播放：配对 .MOV 播放器，按住播松开停回静图
+    @State private var livePlayer: AVPlayer?
+    @State private var livePlaying = false
+    /// Live 配对路径只查一次（旧版 computed 每帧 body 都查
+    /// 文件系统，捏合/平移时每帧一次 syscall）
+    @State private var liveURL: URL?
+    /// 已上报的放大态：只在跨过 1 倍阈值时回调父级
+    @State private var reportedZoomed = false
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.clear
+                // 静图恒在层级里（Live 播放时只被 player 盖住）：
+                // 旧版播放时把 Image 换成 VideoPlayer，长按手势
+                // 挂在 Image 上随之下树被取消、onEnded 不触发，
+                // 松手/播完都停在视频帧，下滑/分页手势一并丢失。
+                if let image {
+                    // HDR EDR 显示（Fu：大图要像视频一样亮）：
+                    // loadImage 用 UIImageReader 保 gain map 解码，
+                    // 这里 allowedDynamicRange(.high) 放行 EDR
+                    // headroom；SDR 图无 gain map 时无副作用。
+                    // 旧版 ImageIO 缩略图降采样把 gain map 剥掉，
+                    // 大图恒 SDR 暗于视频/Live。
+                    Image(uiImage: image)
+                        .resizable().scaledToFit()
+                        .allowedDynamicRange(.high)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .scaleEffect(scale)
+                        .offset(x: offset.width,
+                                y: offset.height + dismissOffset)
+                        // 整框（含黑边）都是手势区，上滑/下滑
+                        // 从黑边起手也认；chrome 按钮在上层
+                        // 且热区完整，单点优先于本页手势
+                        .contentShape(Rectangle())
+                        .simultaneousGesture(dragGesture(
+                            container: geo.size, image: image))
+                        .simultaneousGesture(magnificationGesture(
+                            container: geo.size, image: image))
+                        .onTapGesture(count: 2) { toggleZoom() }
+                        // simultaneous：长按 Live 不再以独占
+                        // .gesture 压住分页/下滑/按钮单点
+                        .simultaneousGesture(livePressGesture)
+                    // Live 播放层盖在静图上但不吃手势：下滑关闭/
+                    // 横滑分页/松手停止全部穿透到静图手势
+                    if livePlaying, let livePlayer {
+                        VideoPlayer(player: livePlayer)
+                            .frame(width: geo.size.width,
+                                   height: geo.size.height)
+                            .allowsHitTesting(false)
+                    }
+                } else if loadFailed {
+                    Text("这张照片无法读取")
+                        .font(.footnote).foregroundStyle(Color.appPrimaryText.opacity(0.85))
+                } else {
+                    ProgressView().tint(Color.appPrimaryText)
+                }
+                if liveURL != nil {
+                    VStack {
+                        HStack {
+                            Label("LIVE", systemImage: "livephoto")
+                                .font(.caption2.bold())
+                                .foregroundStyle(Color.appPrimaryText)
+                                .padding(.horizontal, 9).padding(.vertical, 5)
+                                .liquidGlass(cornerRadius: 999)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 18).padding(.top, 64)
+                    .allowsHitTesting(false)
+                }
+                if scale > 1.01 {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Text(String(format: "%.1f×", scale))
+                                .font(.caption.bold().monospacedDigit())
+                                .foregroundStyle(Color.appPrimaryText)
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .liquidGlass(cornerRadius: 999)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 18).padding(.top, 64)
+                    .allowsHitTesting(false)
+                }
+            }
+        }
+        .task(id: url.path) {
+            if liveURL == nil {
+                let candidate = url.deletingPathExtension()
+                    .appendingPathExtension("MOV")
+                let exists = await Task.detached(priority: .utility) {
+                    FileManager.default.fileExists(atPath: candidate.path)
+                }.value
+                if exists, !Task.isCancelled { liveURL = candidate }
+            }
+            await loadImage()
+        }
+        .onChange(of: isCurrent) { _, current in
+            // 滑走即复位：回来是 1 倍全图，分页锁也随之释放
+            if !current { resetZoom(); stopLive() }
+        }
+        .onDisappear { stopLive() }
+        // 播到结尾自动停并移除 player 回静图（按住不松也恢复，
+        // 不停在最后一帧）；只认本页 player 的 item
+        .onReceive(NotificationCenter.default.publisher(
+            for: .AVPlayerItemDidPlayToEndTime)) { note in
+            if let item = note.object as? AVPlayerItem,
+               item === livePlayer?.currentItem {
+                stopLive()
+            }
+        }
+    }
+
+    private var livePressGesture: some Gesture {
+        LongPressGesture(minimumDuration: 0.3)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .onChanged { value in
+                if case .second(true, _) = value { startLive() }
+            }
+            .onEnded { _ in stopLive() }
+    }
+
+    private func startLive() {
+        guard scale <= 1.01, let liveURL, !livePlaying else { return }
+        if livePlayer == nil {
+            livePlayer = AVPlayer(url: liveURL)
+        }
+        livePlayer?.seek(to: .zero)
+        livePlayer?.play()
+        livePlaying = true
+        Haptics.impact(.light)
+    }
+
+    /// 停止并移除 player（不只 pause 留层）：静图手势/分页/
+    /// 下滑立即恢复，下次长按新建 player 从头播
+    private func stopLive() {
+        // 销毁顺序：先 pause、解绑 item，再置空 player，
+        // 最后撤播放层——不留残留句柄/观察目标二次崩溃
+        livePlayer?.pause()
+        livePlayer?.replaceCurrentItem(with: nil)
+        livePlaying = false
+        livePlayer = nil
+    }
+
+    private func resetZoom() {
+        scale = 1
+        baseScale = 1
+        offset = .zero
+        baseOffset = .zero
+        dismissOffset = 0
+        reportZoom(false)
+        onDismissOffsetChanged(0)
+    }
+
+    // MARK: 手势（放大平移 / 下滑关闭 / 横滑切页互不冲突）
+
+    private func magnificationGesture(container: CGSize,
+                                      image: UIImage) -> some Gesture {
+        MagnificationGesture()
+            .onChanged { value in
+                scale = min(max(baseScale * value, 1), 5)
+                offset = clamped(offset, scale: scale,
+                                 container: container, image: image)
+                reportZoom(scale > 1.01)
+            }
+            .onEnded { _ in
+                baseScale = scale
+                if scale <= 1.01 {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        scale = 1
+                        offset = .zero
+                    }
+                    baseScale = 1
+                    baseOffset = .zero
+                    reportZoom(false)
+                } else {
+                    baseOffset = offset
+                    reportZoom(true)
+                }
+            }
+    }
+
+    private func dragGesture(container: CGSize, image: UIImage) -> some Gesture {
+        DragGesture(minimumDistance: 24)
+            .onChanged { value in
+                // Live 播放中滑动（下滑关闭/横滑切页）先停播回
+                // 静图，手势不被播放层吞掉
+                if livePlaying,
+                   abs(value.translation.width) > 40
+                    || abs(value.translation.height) > 40 {
+                    stopLive()
+                }
+                if scale > 1.01 {
+                    // 放大时拖动 = 平移看其他区域，夹在边界内；
+                    // 父级已锁分页，横拖到边缘也不切页
+                    offset = clamped(
+                        CGSize(width: baseOffset.width + value.translation.width,
+                               height: baseOffset.height + value.translation.height),
+                        scale: scale, container: container, image: image)
+                } else if value.translation.height > 0
+                            && abs(value.translation.height)
+                                > abs(value.translation.width) {
+                    // 未放大竖直下滑 = 跟随关闭；横滑不处理，交给分页
+                    dismissOffset = value.translation.height
+                    onDismissOffsetChanged(dismissOffset)
+                } else if value.translation.height < -60
+                            && abs(value.translation.height)
+                                > abs(value.translation.width)
+                            && !swipeUpTriggered {
+                    // 未放大上滑 = 信息卡（滤镜名/参数快速对比）
+                    swipeUpTriggered = true
+                    onSwipeUp()
+                }
+            }
+            .onEnded { value in
+                swipeUpTriggered = false
+                if scale > 1.01 {
+                    baseOffset = offset
+                } else if dismissOffset > 110
+                            || (value.predictedEndTranslation.height > 220
+                                && abs(value.translation.height)
+                                    > abs(value.translation.width)) {
+                    onDismiss()
+                } else {
+                    withAnimation(.spring(response: 0.38, dampingFraction: 0.85)) {
+                        dismissOffset = 0
+                    }
+                    onDismissOffsetChanged(0)
+                }
+            }
+    }
+
+    private func toggleZoom() {
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            if scale > 1.01 {
+                scale = 1
+                offset = .zero
+            } else {
+                scale = 2.5
+            }
+        }
+        baseScale = scale
+        baseOffset = offset
+        reportZoom(scale > 1.01)
+    }
+
+    private func reportZoom(_ zoomed: Bool) {
+        guard zoomed != reportedZoomed else { return }
+        reportedZoomed = zoomed
+        onZoomChanged(zoomed)
+    }
+
+    /// 平移边界：放大后图片超出容器的部分才可平移，边缘不露黑边外
+    private func clamped(_ proposed: CGSize, scale: CGFloat,
+                         container: CGSize, image: UIImage) -> CGSize {
+        let imageSize = image.size
+        guard imageSize.width > 0, imageSize.height > 0 else { return .zero }
+        let fit = min(container.width / imageSize.width,
+                      container.height / imageSize.height)
+        let displayed = CGSize(width: imageSize.width * fit * scale,
+                               height: imageSize.height * fit * scale)
+        let maxX = max(0, (displayed.width - container.width) / 2)
+        let maxY = max(0, (displayed.height - container.height) / 2)
+        return CGSize(width: min(max(proposed.width, -maxX), maxX),
+                      height: min(max(proposed.height, -maxY), maxY))
+    }
+
+    private func loadImage() async {
+        guard image == nil else { return }
+        // HDR 大图走共享缓存（去重：预取/邻页同图只解一次，
+        // gain map 保留逻辑在 AlbumImageCache.loadLarge）
+        let loaded = await AlbumImageCache.loadLarge(url: url)
+        guard !Task.isCancelled else { return }
+        image = loaded
+        loadFailed = loaded == nil
+    }
+}
+
+/// 相册上滑信息卡数据（统一拍摄信息）：照片/Live/视频同一
+/// 字段集——滤镜名（EXIF UserComment）+ 类型/尺寸/时间/参数/
+/// 设备/位置 + 动态影像（Live 配对或视频本体：时长·分辨率·
+/// 帧率）。async load（AVAsset 元数据异步读），主线程展示。
+struct PhotoInfo {
+    var fileName: String
+    var filterName: String?
+    /// 照片 / Live 照片 / 视频（+ RAW/HDR 后缀）
+    var kindText: String
+    var sizeText: String
+    var dateText: String?
+    var paramsText: String?
+    var deviceText: String?
+    var gpsText: String?
+    /// Live 配对/视频本体信息；静态照片为 nil
+    var movieText: String?
+    var hasLive: Bool
+    var hasRaw: Bool
+    var hasHDR: Bool
+    var isVideo: Bool
+
+    private static let videoExtensions: Set<String> =
+        ["mov", "mp4", "m4v"]
+
+    static func load(url: URL) async -> PhotoInfo? {
+        let base = url.deletingPathExtension()
+        let isVideo = videoExtensions.contains(
+            url.pathExtension.lowercased())
+        let liveURL = base.appendingPathExtension("MOV")
+        let hasLive = !isVideo && FileManager.default.fileExists(
+            atPath: liveURL.path)
+        let hasRaw = FileManager.default.fileExists(
+            atPath: base.appendingPathExtension("DNG").path)
+        let fileSize = (try? url.resourceValues(
+            forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        var info = PhotoInfo(
+            fileName: url.lastPathComponent,
+            filterName: nil, kindText: "", sizeText: "",
+            dateText: nil, paramsText: nil, deviceText: nil,
+            gpsText: nil, movieText: nil,
+            hasLive: hasLive, hasRaw: hasRaw,
+            hasHDR: false, isVideo: isVideo)
+
+        if isVideo {
+            await fillVideo(&info, url: url, fileSize: fileSize)
+        } else {
+            // 按需读元数据（续批二十）：CGImageSourceCreateWithURL
+            // 只读 EXIF/gain map 存在性，不把 24/48MP 原图
+            // 整张读入内存，左右滑信息卡内存不抖。
+            guard let source = CGImageSourceCreateWithURL(
+                    url as CFURL, nil) else { return nil }
+            fillPhoto(&info, source: source, fileSize: fileSize)
+            if hasLive {
+                info.movieText = await movieSummary(url: liveURL)
+            }
+        }
+        var kind = isVideo ? "视频" : hasLive ? "Live 照片" : "照片"
+        if hasRaw { kind += " · RAW" }
+        if info.hasHDR { kind += " · HDR" }
+        info.kindText = kind
+        return info
+    }
+
+    // MARK: 照片（EXIF）
+
+    /// 参数/设备/时间/位置/滤镜统一走 PhotoSaver.ShootingInfo
+    /// 解析（续批二十），信息卡不再自 parse EXIF 字典，
+    /// 与编辑页/水印/导出同一口径不漂移。
+    private static func fillPhoto(_ info: inout PhotoInfo,
+                                  source: CGImageSource,
+                                  fileSize: Int) {
+        info.hasHDR = PhotoSaver.hasGainMap(source)
+        let shot = PhotoSaver.shootingInfo(from: source)
+        // 原生判定（9/10）：写了「原片」或无滤镜名但有
+        // 拍摄元数据（设备/镜头/参数/时间任一）= 原生无
+        // 模拟，不再误报「滤镜未记录（旧照片）」；两者皆
+        // 无才是真旧照片。导入的系统原图同理显示原生。
+        let recorded = shot.filterName?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasMetadata = shot.make != nil || shot.model != nil
+            || shot.lensModel != nil
+            || !shot.summaryLine.isEmpty
+            || shot.dateTimeOriginal != nil
+        if recorded == "原片" || recorded == "原生" {
+            info.filterName = "原生"
+        } else if let recorded, !recorded.isEmpty {
+            info.filterName = recorded
+        } else {
+            info.filterName = hasMetadata ? "原生" : nil
+        }
+        var sizeParts: [String] = []
+        if let w = shot.pixelWidth, let h = shot.pixelHeight,
+           w > 0, h > 0 {
+            sizeParts.append("\(w) × \(h)")
+            sizeParts.append(String(format: "%.0f MP",
+                                    Double(w * h) / 1_000_000))
+        }
+        sizeParts.append(String(format: "%.1f MB",
+                                Double(fileSize) / 1_000_000))
+        info.sizeText = sizeParts.joined(separator: " · ")
+        if let date = shot.dateTimeOriginal {
+            info.dateText = formatDate(date)
+        }
+        info.paramsText = shot.summaryLine.isEmpty
+            ? nil : shot.summaryLine
+        info.deviceText = shot.cameraLine.isEmpty
+            ? nil : Self.localizedDevice(shot.cameraLine)
+        if let lat = shot.latitude, let lon = shot.longitude {
+            info.gpsText = String(format: "%.5f, %.5f", lat, lon)
+        }
+    }
+
+    // MARK: 视频本体 / Live 配对（AVAsset）
+
+    private static func fillVideo(_ info: inout PhotoInfo,
+                                  url: URL, fileSize: Int) async {
+        let asset = AVURLAsset(url: url)
+        var sizeParts: [String] = []
+        if let track = try? await asset.loadTracks(
+            withMediaType: .video).first {
+            let natural = (try? await track.load(.naturalSize)) ?? .zero
+            let transform = (try? await track.load(
+                .preferredTransform)) ?? .identity
+            let display = natural.applying(transform)
+            let w = Int(abs(display.width).rounded())
+            let h = Int(abs(display.height).rounded())
+            if w > 0, h > 0 { sizeParts.append("\(w) × \(h)") }
+            if let fps = try? await track.load(.nominalFrameRate),
+               fps > 0 {
+                info.paramsText = String(format: "%.0f fps", fps)
+            }
+        }
+        sizeParts.append(String(format: "%.1f MB",
+                                Double(fileSize) / 1_000_000))
+        info.sizeText = sizeParts.joined(separator: " · ")
+        info.movieText = await movieSummary(url: url)
+        if let item = try? await asset.load(.creationDate),
+           let date = try? await item.load(.dateValue) {
+            info.dateText = formatDate(date)
+        }
+        if let metadata = try? await asset.load(.metadata) {
+            var deviceParts: [String] = []
+            for item in metadata {
+                guard let id = item.identifier else { continue }
+                if id == .commonIdentifierMake
+                    || id == .commonIdentifierModel,
+                   let value = try? await item.load(.stringValue),
+                   !value.isEmpty {
+                    deviceParts.append(value)
+                }
+                if id == .quickTimeMetadataLocationISO6709,
+                   let value = try? await item.load(.stringValue),
+                   !value.isEmpty {
+                    info.gpsText = value
+                }
+            }
+            if !deviceParts.isEmpty {
+                info.deviceText = Self.localizedDevice(
+                    deviceParts.joined(separator: " "))
+            }
+        }
+    }
+
+    /// 动态影像一行：时长 · 分辨率 · 帧率（Live 配对/视频共用）
+    private static func movieSummary(url: URL) async -> String? {
+        let asset = AVURLAsset(url: url)
+        var parts: [String] = []
+        if let duration = try? await asset.load(.duration),
+           duration.seconds.isFinite, duration.seconds > 0 {
+            parts.append(String(format: "%.1f 秒", duration.seconds))
+        }
+        if let track = try? await asset.loadTracks(
+            withMediaType: .video).first {
+            let natural = (try? await track.load(.naturalSize)) ?? .zero
+            let transform = (try? await track.load(
+                .preferredTransform)) ?? .identity
+            let display = natural.applying(transform)
+            let w = Int(abs(display.width).rounded())
+            let h = Int(abs(display.height).rounded())
+            if w > 0, h > 0 { parts.append("\(w) × \(h)") }
+            if let fps = try? await track.load(.nominalFrameRate),
+               fps > 0 {
+                parts.append(String(format: "%.0f fps", fps))
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// 设备/镜头行中文化（10）：EXIF LensModel 英文镜头名
+    /// （如 iPhone 16 Pro back triple camera 6.765mm f/1.78）
+    /// 显示为中文镜头名，长词组优先替换、大小写不敏感，
+    /// 机型/焦距/光圈原样保留
+    private static func localizedDevice(_ text: String) -> String {
+        var result = text
+        let pairs: [(String, String)] = [
+            ("back triple camera", "主摄像头"),
+            ("back dual camera", "主摄像头"),
+            ("back ultra wide camera", "超广角摄像头"),
+            ("back telephoto camera", "长焦摄像头"),
+            ("back wide camera", "主摄像头"),
+            ("back camera", "主摄像头"),
+            ("front camera", "前置摄像头"),
+            ("ultra wide camera", "超广角摄像头"),
+            ("telephoto camera", "长焦摄像头"),
+        ]
+        for (english, chinese) in pairs {
+            result = result.replacingOccurrences(
+                of: english, with: chinese,
+                options: .caseInsensitive)
+        }
+        return result
+    }
+
+    private static func formatDate(_ date: Date) -> String {
+        let out = DateFormatter()
+        out.locale = Locale(identifier: "zh_CN")
+        out.dateFormat = "yyyy年M月d日 HH:mm"
+        return out.string(from: date)
+    }
+}

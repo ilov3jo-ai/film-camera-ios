@@ -1,0 +1,950 @@
+import SwiftUI
+import AVFoundation
+import CoreMotion
+import CoreImage
+import MetalKit
+import UIKit
+import UniformTypeIdentifiers
+import ImageIO
+import Photos
+import CoreLocation
+
+// 全局状态/枚举/设置页（拆包：自 ContentView.swift 纯结构迁移，逻辑不变）
+
+/// 439MP 根源：UIGraphicsImageRenderer(size:) 默认 format.scale =
+/// 屏幕 scale(3)，size 又是像素尺寸，宽高各乘 3、像素数乘 9
+/// （48MP -> 约 439MP）。绘制层已固定 format.scale=1；导出后这里
+/// 再校验像素尺寸 = 原图，不一致降采样回原图尺寸，绝不存放大图。
+enum MarkExportRenderer {
+    static func jpeg(processed: CIImage, adj: FilmAdjustments) -> Data? {
+        let extent = processed.extent
+        guard extent.width > 0, extent.height > 0,
+              extent.width.isFinite, extent.height.isFinite else { return nil }
+        let pixelSize = CGSize(width: extent.width.rounded(),
+                               height: extent.height.rounded())
+        // 水印/日期由 FilmProcessor.drawMarks 统一绘制（format.scale=1）；
+        // 这里再做像素尺寸归一化兜底，双保险防 439MP 复发。
+        guard let data = FilmProcessor.shared.renderEncodedData(processed, adj: adj)
+        else { return nil }
+        return ExportImageNormalizer.exactPixelSize(data, target: pixelSize)
+    }
+}
+
+/// 兜底归一化：导出数据像素尺寸与原图不一致（例如上游渲染又乘了
+/// scale）时，用 ImageIO 降采样解码回原图尺寸再编码，绝不把
+/// 放大图存进相册。尺寸已一致时原样返回、不重编码。
+enum ExportImageNormalizer {
+    static func exactPixelSize(_ data: Data, target: CGSize) -> Data {
+        let targetW = Int(target.width.rounded())
+        let targetH = Int(target.height.rounded())
+        guard targetW > 0, targetH > 0,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+                as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int
+        else { return data }
+        if width == targetW && height == targetH { return data }
+        // HEIF（带 HDR gain map）尺寸不一致也绝不转 JPEG
+        // 归一化——转码丢 gain map 且扩展名契约被破坏；
+        // renderHEIFData 输出尺寸恒等于 extent，此处不一致
+        // 只可能是取整差，原样返回保 HDR，落盘按魔数 .HEIC。
+        if PhotoSaver.isHEIF(data) { return data }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(targetW, targetH)]
+        guard let thumb = CGImageSourceCreateThumbnailAtIndex(
+            source, 0, options as CFDictionary) else { return data }
+        if thumb.width == targetW && thumb.height == targetH {
+            return UIImage(cgImage: thumb).jpegData(compressionQuality: 0.98) ?? data
+        }
+        // 宽高比取整差 1px 时按目标尺寸 scale=1 重绘对齐
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(
+            size: CGSize(width: targetW, height: targetH), format: format)
+            .image { _ in
+                UIImage(cgImage: thumb).draw(
+                    in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+            }
+        return image.jpegData(compressionQuality: 0.98) ?? data
+    }
+
+    /// 文件缩略图/看图降采样（ImageIO，不全图进内存）
+    static func downsampledImage(url: URL, maxPixelSize: CGFloat) -> UIImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(
+            source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+}
+
+/// 触感反馈（设置页可关）：统一入口，避免各处直调
+enum Haptics {
+    static var enabled: Bool {
+        UserDefaults.standard.object(forKey: "setHaptics") as? Bool ?? true
+    }
+    // 常驻 generator：临时创建不 prepare 时 Taptic Engine
+    // 冷启动，轻震经常没感觉（Live 长按无震动根源）。
+    static let lightGenerator =
+        UIImpactFeedbackGenerator(style: .light)
+    static let mediumGenerator =
+        UIImpactFeedbackGenerator(style: .medium)
+    static let heavyGenerator =
+        UIImpactFeedbackGenerator(style: .heavy)
+    /// 按下瞬间预热，触发时刻震感立即到位
+    static func prepareLight() {
+        guard enabled else { return }
+        if Thread.isMainThread {
+            lightGenerator.prepare()
+        } else {
+            DispatchQueue.main.async { lightGenerator.prepare() }
+        }
+    }
+    static func impact(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
+        guard enabled else { return }
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { impact(style) }
+            return
+        }
+        let generator: UIImpactFeedbackGenerator
+        switch style {
+        case .light: generator = lightGenerator
+        case .medium: generator = mediumGenerator
+        case .heavy: generator = heavyGenerator
+        default: generator = lightGenerator
+        }
+        generator.prepare()
+        generator.impactOccurred(intensity: 1.0)
+    }
+    /// 系统级轻震双弹跳（Live 长按结束反馈）
+    static func doubleLight() {
+        guard enabled else { return }
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { doubleLight() }
+            return
+        }
+        mediumGenerator.prepare()
+        mediumGenerator.impactOccurred(intensity: 1.0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            mediumGenerator.prepare()
+            mediumGenerator.impactOccurred(intensity: 1.0)
+        }
+    }
+    static func success() {
+        guard enabled else { return }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+}
+
+/// 曝光条隐藏计时节流盒子（见 scheduleApertureHide）
+final class ApertureHideBox {
+    var lastScheduledAt: TimeInterval = 0
+}
+
+/// 设备倾斜角（度，竖屏正握为 0）。模拟器无传感器时恒为 0，不崩。
+final class LevelMonitor: ObservableObject {
+    @Published var rollDegrees: Double = 0
+    let motion = CMMotionManager()
+
+    func start() {
+        guard motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive else { return }
+        motion.deviceMotionUpdateInterval = 0.05
+        motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
+            guard let self, let gravity = data?.gravity else { return }
+            // 量化到 0.25° 并节流发布：发布只被 LevelOverlayHost
+            // 观察（ContentView 不再订阅），20Hz 更新也只重绘
+            // 三根小线，水平线跟手不迟滞。静止/微抖时不发布；
+            // 跨过水平阈值
+            // （±1° 变色）时立即发布，保证水平判定不迟滞。
+            let raw = atan2(gravity.x, -gravity.y) * 180 / Double.pi
+            let quantized = (raw * 4).rounded() / 4
+            let crossedLevel = (abs(quantized) < 1) != (abs(self.rollDegrees) < 1)
+            if crossedLevel || abs(quantized - self.rollDegrees) >= 0.25 {
+                self.rollDegrees = quantized
+            }
+        }
+    }
+
+    func stop() {
+        if motion.isDeviceMotionActive { motion.stopDeviceMotionUpdates() }
+    }
+}
+
+/// 直方图数据仓：发布只被 HistogramOverlayHost 观察，
+/// ContentView 不订阅，bins 更新不再重算整个拍摄页
+final class HistogramStore: ObservableObject {
+    @Published var bins: [Double] = []
+}
+
+/// 全部风格缩略图的内存缓存：只生成一次（192px 小图，十余张内存可忽略），
+/// 之后打开抽屉/六点菜单直接取，不再现算。锁保护，任意线程可读可写。
+/// 编辑页不用此缓存（缩略图要反映当前照片），走 StyleThumbnailStrip 原路径。
+/// 固定样片（打包进 App 的两张图）：样片/拍摄页缩略图只用它，
+/// 不从取景器抓帧，避免每次打开都不一样、看不出滤镜差异。
+enum FixedSample {
+    /// 样片只解码一次并缓存：旧版每次取都新建 CIImage，
+    /// 样片页 body 每帧还重取 UIImage(named:)
+    static let primaryUIImage: UIImage? = UIImage(named: "SampleA")
+    static let primary: CIImage? = primaryUIImage.flatMap { CIImage(image: $0) }
+    static func image(named name: String) -> CIImage? {
+        name == "SampleA" ? primary
+            : UIImage(named: name).flatMap { CIImage(image: $0) }
+    }
+}
+
+final class StyleThumbnailCache {
+    static let shared = StyleThumbnailCache()
+    let lock = NSLock()
+    var images: [String: UIImage] = [:]
+    /// 生成时已加载的 LUT 数；LUT 后到（数量变多）时清缓存重生成，
+    /// 避免把「无 LUT 版」缩略图永久缓存。
+    var cubeCount = -1
+    init() {}
+
+    func prepare(cubeCount count: Int) {
+        lock.lock(); defer { lock.unlock() }
+        if count > cubeCount {
+            if cubeCount >= 0 { images.removeAll() }
+            cubeCount = count
+        }
+    }
+
+    func cachedImages() -> [String: UIImage] {
+        lock.lock(); defer { lock.unlock() }
+        return images
+    }
+
+    func store(_ newImages: [String: UIImage]) {
+        lock.lock(); defer { lock.unlock() }
+        for (id, image) in newImages { images[id] = image }
+    }
+
+    var isComplete: Bool {
+        let cached = cachedImages()
+        return FilmStock.all.allSatisfy { cached[$0.id] != nil }
+    }
+
+    /// 后台预生成缺失的风格缩略图（启动后/首次打开菜单时调用，重复调用无副作用）
+    func prewarm(baseImage: CIImage, adj: FilmAdjustments,
+                 cubeCache: [String: CubeLUT]) {
+        prepare(cubeCount: cubeCache.count)
+        let cached = cachedImages()
+        let missing = FilmStock.all.filter { cached[$0.id] == nil }
+        guard !missing.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            let rendered = StyleThumbnailCache.render(
+                baseImage: baseImage, stocks: missing,
+                adj: adj, cubeCache: cubeCache)
+            StyleThumbnailCache.shared.store(rendered)
+        }
+    }
+
+    /// 用底图逐个风格渲染缩略图（中心裁方、降采样 192px、去颗粒/暗角，干净可辨）
+    static func render(baseImage: CIImage, stocks: [FilmStock],
+                       adj: FilmAdjustments,
+                       cubeCache: [String: CubeLUT]) -> [String: UIImage] {
+        var image = baseImage
+        let extent = image.extent
+        guard extent.width > 0, extent.height > 0,
+              extent.width.isFinite, extent.height.isFinite else { return [:] }
+        let side = min(extent.width, extent.height)
+        image = image.cropped(to: CGRect(
+            x: extent.midX - side / 2, y: extent.midY - side / 2,
+            width: side, height: side))
+        if side > 192 {
+            let scale = 192 / side
+            image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        }
+        var thumbAdj = adj
+        thumbAdj.grainEnabled = false
+        thumbAdj.vignette = 0
+        thumbAdj.lightLeak = 0
+        thumbAdj.halation = 0          // 缩略图不带红晕，防过红失真
+        thumbAdj.exposure = 0
+        thumbAdj.contrast = 1
+        thumbAdj.saturation = 1
+        thumbAdj.paletteTone = 0
+        thumbAdj.paletteColor = 0
+        thumbAdj.aperture = 16
+        thumbAdj.strength = 0.80 // 逐款覆盖为各自默认强度（见下）
+        thumbAdj.originalMode = false
+        thumbAdj.texture = .standard
+        thumbAdj.markStyle = .off
+        // 其余字段也归一：缩略图只由 stock+LUT+调色板决定，
+        // 缓存 key 不漏参数（清晰度/锐化/颗粒大小等不串图）
+        thumbAdj.clarity = 0
+        thumbAdj.sharpeningEnabled = false
+        thumbAdj.grainSize = 0.5
+        thumbAdj.textureIntensity = 0
+        thumbAdj.paletteIntensity = 100
+        var result: [String: UIImage] = [:]
+        for item in stocks {
+            var itemAdj = thumbAdj
+            itemAdj.strength = item.defaultStrength
+            let lut = item.cubeName.flatMap { cubeCache[$0] }
+            let processed = FilmProcessor.shared.process(
+                image, stock: item, adj: itemAdj, cubeLUT: lut, seed: 7)
+            if let cg = FilmProcessor.shared.context.createCGImage(
+                processed, from: processed.extent) {
+                result[item.id] = UIImage(cgImage: cg)
+            }
+        }
+        return result
+    }
+}
+
+/// 收藏风格的唯一状态源：风格条/相机条/三级色彩配置共用同一实例，
+/// 星标一改三处立即刷新排序（此前两处各持一份 @AppStorage 同 key，
+/// 跨视图不保证刷新，相机条看不到置顶）。持久化仍用同一 UserDefaults
+/// key「favoriteStockIDs」（逗号分隔 stock id），旧数据无缝延续。
+final class FavoriteStocksStore: ObservableObject {
+    static let shared = FavoriteStocksStore()
+    @Published private(set) var ids: Set<String>
+
+    init() {
+        let raw = UserDefaults.standard.string(forKey: "favoriteStockIDs") ?? ""
+        ids = Set(raw.split(separator: ",").map(String.init))
+    }
+
+    func contains(_ id: String) -> Bool { ids.contains(id) }
+
+    /// 切换收藏并落盘；返回切换后是否已收藏
+    @discardableResult
+    func toggle(_ id: String) -> Bool {
+        if ids.contains(id) { ids.remove(id) } else { ids.insert(id) }
+        UserDefaults.standard.set(ids.sorted().joined(separator: ","),
+                                  forKey: "favoriteStockIDs")
+        return ids.contains(id)
+    }
+
+    /// 收藏置顶、其余保持原顺序（稳定分区，不用 sorted 比较器）
+    func ordered(_ stocks: [FilmStock]) -> [FilmStock] {
+        stocks.filter { ids.contains($0.id) }
+            + stocks.filter { !ids.contains($0.id) }
+    }
+}
+
+enum EditPanelTab: String, CaseIterable, Identifiable {
+    case style, texture, adjust
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .style: return "风格"
+        case .texture: return "质感"
+        case .adjust: return "调整"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .style: return "square.grid.3x3.fill"
+        case .texture: return "sparkles"
+        case .adjust: return "slider.horizontal.3"
+        }
+    }
+}
+
+/// 拍摄画幅（顶栏画幅图标点按循环，原生式）：4:3 / 1:1 / 16:9
+enum CaptureAspect: CaseIterable, Equatable {
+    case ratio43, ratio32, square, ratio169
+    var label: String {
+        switch self {
+        case .ratio43: return "4:3"
+        case .ratio32: return "3:2"
+        case .square: return "1:1"
+        case .ratio169: return "16:9"
+        }
+    }
+    /// 宽/高（竖屏）
+    var value: CGFloat {
+        switch self {
+        case .ratio43: return 3.0 / 4.0
+        case .ratio32: return 2.0 / 3.0
+        case .square: return 1
+        case .ratio169: return 9.0 / 16.0
+        }
+    }
+    var next: CaptureAspect {
+        switch self {
+        case .ratio43: return .ratio32
+        case .ratio32: return .square
+        case .square: return .ratio169
+        case .ratio169: return .ratio43
+        }
+    }
+}
+
+/// 拍摄模式：视频（原始录制）/ 照片（胶片）/ Live（防抖+滤镜）
+enum CaptureMode: String, CaseIterable {
+    case video = "视频", photo = "照片", live = "Live"
+}
+
+/// 取景框顶部按钮的二级菜单（防抖/闪光/Live/画幅/格式像素/HDR/常亮灯/视频格式）：
+/// 点顶栏按钮在顶栏正下方展开液态玻璃选择卡，一次只开一个、互不重叠；
+/// 再点同一按钮或点菜单外区域收起，点其他顶栏按钮直接切换。
+enum TopMenu: Equatable, Hashable {
+    case stabilization, flash, aspect, format, hdr, torch, videoFormat
+    /// 玻璃形变 id：顶栏按钮（菜单关时）与菜单卡（开时）
+    /// 同 id 互斥出现，呼出/收起液态形变
+    var morphID: String { "topMenu-\(self)" }
+    /// 选择卡横向锚点：靠左的按钮卡片靠左，靠右的靠右，中间的居中，
+    /// 卡片始终在顶栏下方，不压顶栏、不与底部控件重叠
+    var alignment: Alignment {
+        switch self {
+        // HDR 紧跟闪光灯后（顶栏靠左），选择卡同样靠左展开
+        case .stabilization, .flash, .torch, .hdr: return .leading
+        case .aspect: return .center
+        case .format, .videoFormat: return .trailing
+        }
+    }
+    var cardWidth: CGFloat {
+        switch self {
+        case .videoFormat: return 292
+        case .stabilization, .aspect: return 320
+        case .format: return 292
+        case .flash, .hdr, .torch: return 264
+        }
+    }
+}
+
+struct SettingsView: View {
+    /// 水印/时间戳只在设置里调，直接绑拍摄 adj，所见即所得
+    @Binding var adj: FilmAdjustments
+    var onRewatchGuide: () -> Void
+    var onClearCache: () -> Void
+    @Environment(\.dismiss) var dismiss
+
+    @AppStorage("setGrid") var grid = true
+    @AppStorage("setLevel") var level = true
+    @AppStorage("setHistogram") var histogram = false
+    @AppStorage("setZebra") var zebra = false
+    @AppStorage("setMirror") var mirror = true
+    @AppStorage("setRetain") var retain = true
+    @AppStorage("setSound") var sound = true
+    @AppStorage("setLocation") var location = true
+    @AppStorage("setHaptics") var haptics = true
+    /// 外观：0 跟随系统 / 1 浅色 / 2 深色（App 根视图同 key 生效）
+    @AppStorage(AppAppearance.storageKey) var appearanceRaw = 0
+    @Environment(\.colorScheme) var colorScheme
+    @State var cacheMessage: String?
+    @State var showVersionNotes = false
+    // 权限开关与系统授权状态同步（进设置页/从系统设置回来时刷新）
+    @State var photoStatus: PHAuthorizationStatus = PhotoSaver.authorizationStatus
+    @State var locationStatus: CLAuthorizationStatus = .notDetermined
+    @State var permissionAlert: PermissionAlert?
+    @Environment(\.scenePhase) var scenePhase
+
+    struct PermissionAlert: Identifiable {
+        let id = UUID()
+        let title: String
+        let message: String
+    }
+
+    var photoAuthorized: Bool {
+        photoStatus == .authorized || photoStatus == .limited
+    }
+    var locationAuthorized: Bool {
+        locationStatus == .authorizedWhenInUse || locationStatus == .authorizedAlways
+    }
+
+    /// 相册开关直接反映系统权限：打开未授权→弹系统弹窗/提示去设置；
+    /// 已授权想关→iOS 不允许 App 内撤销，提示去系统设置（开关保持真实状态）。
+    var photoBinding: Binding<Bool> {
+        Binding(get: { photoAuthorized },
+                set: { on in handlePhotoToggle(on) })
+    }
+
+    /// 位置开关 = 用户意愿（setLocation）且系统已授权，两者都真才亮。
+    var locationBinding: Binding<Bool> {
+        Binding(get: { location && locationAuthorized },
+                set: { on in handleLocationToggle(on) })
+    }
+
+    /// 浅色模式文字转深色，深色保持原白字（取景/编辑照片面仍深色）
+    var primaryText: Color { colorScheme == .dark ? .white : .black }
+    var pageGradient: [Color] {
+        colorScheme == .dark
+            ? [Color(red: 0.05, green: 0.05, blue: 0.09), .black]
+            : [Color(red: 0.97, green: 0.96, blue: 0.95),
+               Color(red: 0.92, green: 0.91, blue: 0.90)]
+    }
+
+    var versionText: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.2"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "版本 \(version)（\(build)）"
+    }
+
+    var body: some View {
+            ZStack {
+                LinearGradient(colors: pageGradient,
+                               startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea()
+                Circle().fill(RadialGradient(
+                    colors: [Color.sunset.opacity(0.13), .clear],
+                    center: .center, startRadius: 0, endRadius: 150))
+                    .frame(width: 300, height: 300)
+                    .offset(x: -140, y: -340)
+                    .allowsHitTesting(false)
+
+                VStack(spacing: 14) {
+                    HStack {
+                        Text("设置").font(.title3.bold())
+                            .foregroundStyle(primaryText)
+                        Spacer()
+                        Button { dismiss() } label: {
+                            Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
+                                .padding(.horizontal, 18).padding(.vertical, 8)
+                                .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
+                        }
+                    }
+                    .padding(.horizontal, 20).padding(.top, 18)
+
+                    ScrollView {
+                        VStack(spacing: 16) {
+                            appearanceSettingsCard
+                            viewfinderSettingsCard
+                            markSettingsCard
+                            permissionSettingsCard
+                            shootingSettingsCard
+                            soundSettingsCard
+                            generalSettingsCard
+                            aboutSettingsCard
+                        }
+                        .padding(.horizontal, 16).padding(.bottom, 28)
+                    }
+                }
+            }
+        .presentationDetents([.large])
+        .presentationBackground(colorScheme == .dark ? .black : .white)
+        .appAppearance()
+        .buttonStyle(TapPressButtonStyle())
+        .animation(.tapSelect, value: appearanceRaw)
+        .sheet(isPresented: $showVersionNotes) {
+            VersionNotesView()
+                .pageEntrance(distance: 8)
+        }
+        .onAppear { syncPermissionStatus() }
+        .onChange(of: scenePhase) { _, phase in
+            // 从系统设置改完权限回来，开关立刻同步真实状态
+            if phase == .active { syncPermissionStatus() }
+        }
+        .alert(item: $permissionAlert) { alert in
+            Alert(title: Text(alert.title),
+                  message: Text(alert.message),
+                  primaryButton: .default(Text("去系统设置")) {
+                      if let url = URL(string: UIApplication.openSettingsURLString) {
+                          UIApplication.shared.open(url)
+                      }
+                  },
+                  secondaryButton: .cancel(Text("取消")))
+        }
+    }
+
+    func syncPermissionStatus() {
+        photoStatus = PhotoSaver.authorizationStatus
+        locationStatus = LocationTracker.shared.authorizationStatus
+    }
+
+    func handlePhotoToggle(_ on: Bool) {
+        Haptics.impact(.light)
+        if on {
+            Task { @MainActor in
+                photoStatus = await PhotoSaver.requestAuthorizationStatus()
+                if photoStatus == .denied || photoStatus == .restricted {
+                    permissionAlert = PermissionAlert(
+                        title: "相册权限未开启",
+                        message: "没有相册权限，照片没法保存到系统相册。请在系统设置里允许 Lumen Film 访问照片。")
+                }
+            }
+        } else if photoAuthorized {
+            permissionAlert = PermissionAlert(
+                title: "在系统设置里关闭",
+                message: "相册权限只能在系统设置里关闭。关闭后照片将无法保存到系统相册。")
+        }
+    }
+
+    func handleLocationToggle(_ on: Bool) {
+        Haptics.impact(.light)
+        if on {
+            LocationTracker.shared.requestAuthorization { status in
+                locationStatus = status
+                switch status {
+                case .authorizedWhenInUse, .authorizedAlways:
+                    location = true
+                    LocationTracker.shared.refresh()
+                case .denied, .restricted:
+                    location = false
+                    permissionAlert = PermissionAlert(
+                        title: "位置权限未开启",
+                        message: "没有位置权限，照片没法记录拍摄地点。请在系统设置里允许 Lumen Film 使用位置。")
+                default:
+                    break
+                }
+            }
+        } else {
+            location = false
+            LocationTracker.shared.stop()
+        }
+    }
+
+    var photoStatusText: String {
+        switch photoStatus {
+        case .authorized: return "已授权：可保存到系统相册"
+        case .limited: return "仅所选照片：建议在系统设置改成全部照片"
+        case .denied, .restricted: return "未授权：打开开关去系统设置开启"
+        case .notDetermined: return "未询问：打开开关弹出授权"
+        @unknown default: return "状态未知"
+        }
+    }
+
+    var locationStatusText: String {
+        switch locationStatus {
+        case .authorizedWhenInUse, .authorizedAlways:
+            return location ? "已授权：照片写入拍摄地点" : "已授权但开关关：不记录位置"
+        case .denied, .restricted: return "未授权：打开开关去系统设置开启"
+        case .notDetermined: return "未询问：打开开关弹出授权"
+        @unknown default: return "状态未知"
+        }
+    }
+
+    /// 外观：跟随系统 / 浅色 / 深色，持久化并全 App 生效
+    /// （App 根 + 各 sheet/全屏页同走 appAppearance 修饰符）
+    var appearanceSettingsCard: some View {
+        card("外观") {
+            HStack(spacing: 8) {
+                ForEach(AppAppearance.allCases) { mode in
+                    let selected = appearanceRaw == mode.rawValue
+                    Button {
+                        withAnimation(.tapSelect) {
+                            appearanceRaw = mode.rawValue
+                        }
+                        Haptics.impact(.light)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: mode.icon)
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(mode.label).font(.subheadline.bold())
+                                .lineLimit(1).minimumScaleFactor(0.8)
+                        }
+                        .foregroundStyle(selected ? .black : primaryText)
+                        .frame(maxWidth: .infinity).padding(.vertical, 10)
+                        .liquidGlass(cornerRadius: 999, interactive: true, tint: selected ? Color.sunset : nil)
+                        .contentShape(Capsule())
+                        .scaleEffect(selected ? 1.03 : 1)
+                    }
+                    .animation(.tapSelect, value: selected)
+                    .accessibilityLabel("外观 \(mode.label)")
+                    .accessibilityValue(selected ? "当前" : "")
+                }
+            }
+            Text("跟随系统随 iPhone 外观自动切换；取景与照片编辑面保持深色，方便看图。")
+                .font(.caption2).foregroundStyle(primaryText.opacity(0.5))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// 水印/时间戳唯一入口（默认关闭）：样式/位置/自定义文字
+    var markSettingsCard: some View {
+        card("水印 / 时间戳") {
+            MarkControlsView(adj: $adj).equatable()
+            Text("默认关闭。开启后拍摄预览与成片同位置显示。")
+                .font(.caption2).foregroundStyle(primaryText.opacity(0.5))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    var permissionSettingsCard: some View {
+        card("权限") {
+            toggleRow("相册权限", "photo.on.rectangle", photoBinding)
+            Text(photoStatusText)
+                .font(.caption2).foregroundStyle(primaryText.opacity(0.5))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            toggleRow("地理位置", "location.fill", locationBinding)
+            Text(locationStatusText)
+                .font(.caption2).foregroundStyle(primaryText.opacity(0.5))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    var viewfinderSettingsCard: some View {
+        card("取景") {
+            toggleRow("网格", "grid", $grid)
+            toggleRow("水平仪", "level", $level)
+            toggleRow("直方图", "chart.bar.fill", $histogram)
+            toggleRow("过曝斑马纹", "exclamationmark.triangle", $zebra)
+            toggleRow("镜像前置", "arrow.left.and.right.righttriangle.left.righttriangle.right", $mirror)
+        }
+    }
+
+    var shootingSettingsCard: some View {
+        card("拍摄") {
+            // 格式/像素/Live/防抖/HDR 在拍摄菜单里调，设置页不重复；
+            // 地理位置在上方「权限」卡（与系统授权同步）
+            toggleRow("保留设置", "pin.fill", $retain)
+            Text("保留设置关：每次打开回到默认格式/像素/影调开关")
+                .font(.caption2).foregroundStyle(primaryText.opacity(0.5))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    var soundSettingsCard: some View {
+        card("声音与触感") {
+            toggleRow("快门声音", "speaker.wave.2.fill", $sound)
+            toggleRow("触感反馈", "iphone.radiowaves.left.and.right", $haptics)
+        }
+    }
+
+    var generalSettingsCard: some View {
+        card("通用") {
+            buttonRow("重看新手引导", "questionmark.circle") {
+                onRewatchGuide()
+            }
+            buttonRow("清除缓存", "trash") {
+                let freed = PhotoSaver.clearCache()
+                onClearCache()
+                cacheMessage = freed > 0
+                    ? String(format: "已清理 %.1f MB 临时文件",
+                             Double(freed) / 1_000_000)
+                    : "没有可清理的缓存"
+                Haptics.impact(.medium)
+            }
+            if let cacheMessage {
+                Text(cacheMessage)
+                    .font(.caption2).foregroundStyle(primaryText.opacity(0.55))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    var aboutSettingsCard: some View {
+        card("关于") {
+            HStack {
+                Label("Lumen Film", systemImage: "camera.aperture")
+                    .foregroundStyle(primaryText)
+                Spacer()
+                Text(versionText)
+                    .font(.subheadline).foregroundStyle(primaryText.opacity(0.6))
+            }
+            HStack {
+                Label("作者", systemImage: "person.fill")
+                    .foregroundStyle(primaryText)
+                Spacer()
+                Text("Fu × Muse")
+                    .font(.subheadline).foregroundStyle(primaryText.opacity(0.6))
+            }
+            buttonRow("版本更新", "arrow.down.circle") {
+                withAnimation(.pageSpring) { showVersionNotes = true }
+            }
+            Text("Lumen Film 是一款胶片模拟相机：诺基亚 808、哈苏 X2D、iPhone 5s、理光 GR、富士经典、华为 P9 徕卡，自然不锐化、油润直出，支持 RAW 双存与导入 LUT。")
+                .font(.caption2).foregroundStyle(primaryText.opacity(0.5))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    func card<Content: View>(_ title: String,
+                                     @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 13) {
+            Text(title).font(.subheadline.bold()).foregroundStyle(primaryText.opacity(0.85))
+            content()
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .liquidGlass(cornerRadius: 28)
+    }
+
+    func toggleRow(_ title: String, _ icon: String,
+                           _ binding: Binding<Bool>) -> some View {
+        Toggle(isOn: binding) {
+            Label(title, systemImage: icon).foregroundStyle(primaryText)
+        }
+        .tint(Color.sunset)
+    }
+
+    func buttonRow(_ title: String, _ icon: String,
+                           action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.impact(.light)
+            action()
+        } label: {
+            HStack {
+                Label(title, systemImage: icon).foregroundStyle(primaryText)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.bold()).foregroundStyle(primaryText.opacity(0.45))
+            }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .liquidGlass(cornerRadius: 16, interactive: true)
+            .contentShape(Rectangle())
+        }
+    }
+}
+
+/// 版本更新：每版一个可折叠 DisclosureGroup，最新版默认展开（与 VERSION.md 一致）
+struct VersionNotesView: View {
+    @Environment(\.dismiss) var dismiss
+    @Environment(\.colorScheme) var colorScheme
+    var primaryText: Color { colorScheme == .dark ? .white : .black }
+    @State var expanded102 = true
+    @State var expanded101 = false
+    @State var expanded100 = false
+
+    /// 用户向更新说明：只写亮点，详细账见仓库 CHANGELOG-detail.md
+    let sections102: [(String, [String])] = [
+        ("光圈景深", [
+            "ƒ/1.4–ƒ/8 实时预览虚化，点哪清哪，前后景自然渐虚",
+            "拍完还能在编辑里重调光圈；静物、宠物也能虚化",
+        ]),
+        ("油润直出", [
+            "点「油润」自动 48MP、无滤镜、无锐化；质感更干净通透，细节立得住，高光不过曝、不油腻",
+            "原生与油润分得更清：原生带锐化、油润干净自然，照片信息里也写得明明白白",
+        ]),
+        ("视频与 Live", [
+            "4K120 实时录制不再慢动作、点录制不再闪退，HDR 杜比视界，打开视频更稳",
+            "Live 按下轻震、结束双震，静图信息与格式对齐原生相册",
+        ]),
+        ("液态玻璃与操作", [
+            "界面更通透紧凑，变焦与模式气泡拖动时横向拉成椭圆，松手弹回吸附",
+            "落日橙对焦框连着小太阳，上下拖动调明暗，看得清也顺手",
+            "原生、油润面板按内容收紧，不再占满屏幕",
+        ]),
+        ("色彩与稳定", [
+            "几款相机性格再拉开，暗部更透、不过艳",
+            "高光更耐看、肤色和美食不发腻，渐变不易断层，颗粒更细腻",
+        ]),
+        ("相册与面板", [
+            "相册长按滑动拖选、多选时直接滑动连选；取景上滑不再误开风格抽屉，点六点里的「风格」打开",
+            "切模式、相册、编辑更顺手，少闪退少卡顿",
+        ]),
+    ]
+
+    let sections101: [(String, [String])] = [
+        ("三模式", [
+            "视频 / 照片 / Live 三模式：Live 独立相机，长按合成前后各 1.5 秒，滤镜烘入片段",
+            "视频纯原生：不套滤镜、不要防抖，4K 各档可录，拍摄信息对齐原生",
+        ]),
+        ("画质与对焦", [
+            "最高质量采集，油润不降画质；点按对焦灵敏并跟随主体",
+            "HDR 预览与相册大图更亮堂，胶片下也不减弱",
+        ]),
+        ("色彩", [
+            "13 种风格差异更明显，满格不过艳；强度默认在约三分之二处",
+            "华为 P9 德味加强，iPhone 5s 不再发黄，理光正片不再发灰过曝",
+        ]),
+        ("相册与编辑", [
+            "长按播放 Live、滑动拖选、导入照片、批量删除与导出",
+            "编辑可放大看细节，调色盘可返回，参数页整页可滑",
+        ]),
+        ("外观与流畅", [
+            "浅色 / 深色 / 跟随系统，全 App 生效",
+            "页面过渡与点选动画更顺滑，操作更跟手",
+        ]),
+    ]
+
+    let sections100: [(String, [String])] = [
+        ("模拟相机", [
+            "诺基亚 808、哈苏 X2D、iPhone 5s、理光 GR、富士、华为 P9 徕卡，13 种风格各有性格",
+            "可导入自己的滤镜文件，收藏常用风格置顶，样片上下对比看效果",
+        ]),
+        ("拍摄", [
+            "原生 / 油润 / 胶片一键切换，HDR 默认开，锐化可开可关",
+            "Live、防抖、光圈虚化、12/24/48MP 与 RAW，拍摄信息完整",
+            "按住取景看原图，定时拍摄，水印与时间戳可选",
+        ]),
+        ("界面与相册", [
+            "液态玻璃界面，菜单呼出隐藏、互不重叠，下滑返回",
+            "内置相册先存后导出，信息卡看滤镜与参数，批量导出到系统相册",
+        ]),
+    ]
+
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: colorScheme == .dark
+                               ? [Color(red: 0.05, green: 0.05, blue: 0.09), .black]
+                               : [Color(red: 0.97, green: 0.96, blue: 0.95),
+                                  Color(red: 0.92, green: 0.91, blue: 0.90)],
+                           startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+            VStack(spacing: 14) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("版本更新").font(.title3.bold()).foregroundStyle(primaryText)
+                        Text("点版本号展开 / 收起")
+                            .font(.caption).foregroundStyle(primaryText.opacity(0.55))
+                    }
+                    Spacer()
+                    Button { dismiss() } label: {
+                        Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
+                            .padding(.horizontal, 18).padding(.vertical, 8)
+                            .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
+                    }
+                }
+                .padding(.horizontal, 20).padding(.top, 18)
+
+                ScrollView {
+                    VStack(spacing: 16) {
+                        versionGroup(title: "1.0.2 · 光圈景深 · 油润直出",
+                                     sections: sections102, expanded: $expanded102)
+                        versionGroup(title: "1.0.1 · 三模式 · 画质色彩",
+                                     sections: sections101, expanded: $expanded101)
+                        versionGroup(title: "1.0.0 · 初版",
+                                     sections: sections100, expanded: $expanded100)
+                        Text("Fu × Muse")
+                            .font(.caption).foregroundStyle(primaryText.opacity(0.45))
+                            .padding(.top, 2)
+                    }
+                    .padding(.horizontal, 16).padding(.bottom, 28)
+                }
+            }
+        }
+        .presentationDetents([.large])
+        .presentationBackground(colorScheme == .dark ? .black : .white)
+        .appAppearance()
+        .buttonStyle(TapPressButtonStyle())
+    }
+
+    func versionGroup(title: String, sections: [(String, [String])],
+                              expanded: Binding<Bool>) -> some View {
+        DisclosureGroup(isExpanded: expanded) {
+            VStack(alignment: .leading, spacing: 16) {
+                ForEach(sections, id: \.0) { section in
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(section.0)
+                            .font(.subheadline.bold())
+                            .foregroundStyle(Color.sunset)
+                        ForEach(section.1, id: \.self) { item in
+                            HStack(alignment: .top, spacing: 8) {
+                                Circle().fill(Color.sunset.opacity(0.8))
+                                    .frame(width: 5, height: 5)
+                                    .padding(.top, 6)
+                                Text(item)
+                                    .font(.footnote)
+                                    .foregroundStyle(primaryText.opacity(0.85))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 0)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.top, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } label: {
+            Text(title)
+                .font(.headline)
+                .foregroundStyle(primaryText)
+        }
+        .tint(Color.sunset)
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .liquidGlass(cornerRadius: 28)
+    }
+}

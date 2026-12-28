@@ -1,0 +1,500 @@
+import AVFoundation
+import CoreImage
+import ImageIO
+import CoreLocation
+import Photos
+import UIKit
+import AudioToolbox
+import VideoToolbox
+
+// Live 相机：帧环/合成/配对（拆包：自 CameraManager extension 纯结构迁移，逻辑不变）
+
+// MARK: - Live 相机（视频管线防抖 + 滤镜烘片段）
+
+extension CameraManager {
+    /// ContentView 同步当前滤镜：参数一变立即更新，合成时
+    /// 读最新值，绝不缓存旧滤镜（Fu：优化不能把功能优化没）
+    func setLiveFilter(stock: FilmStock, adj: FilmAdjustments,
+                       cubeLUT: CubeLUT?) {
+        liveFilterLock.lock()
+        // 未变化的重复同步直接跳过（UI 高频 onChange）；
+        // 任一参数变化立即写入，合成读到的恒是最新值，
+        // 不存在缓存旧参数的问题
+        let unchanged = liveFilterStock == stock
+            && liveFilterAdj == adj
+            && liveFilterCube?.id == cubeLUT?.id
+            && liveFilterCube?.data.count == cubeLUT?.data.count
+        if !unchanged {
+            liveFilterStock = stock
+            liveFilterAdj = adj
+            liveFilterCube = cubeLUT
+        }
+        liveFilterLock.unlock()
+    }
+
+    func clearLiveRing() {
+        liveQueue.async {
+            self.liveRingFrames.removeAll()
+            self.stateLock.lock()
+            self.liveRingAudio.removeAll()
+            self.stateLock.unlock()
+        }
+    }
+
+    /// 环形缓冲存降采样 JPEG 帧（1080 宽）：4K 原始帧
+    /// 90 张内存爆炸，JPEG 约 9MB。编码忙时丢帧不积压，
+    /// 预览帧回调绝不被编码阻塞。
+    func appendLiveRingFrame(_ image: CIImage, time: Double) {
+        // 派发前门控：编码忙或距上次编码 <1/30 秒直接丢帧，
+        // liveQueue 不堆积；环形片段 30fps 足够（静图取
+        // lastFrame 全尺寸帧，不受此节流）
+        liveRingGateLock.lock()
+        let accepted = !liveEncodeBusy && !liveSynthesizingGate
+            && (time - lastLiveRingEncodeTime >= 1.0 / 30.0
+                || time < lastLiveRingEncodeTime)
+        if accepted {
+            liveEncodeBusy = true
+            lastLiveRingEncodeTime = time
+        }
+        liveRingGateLock.unlock()
+        guard accepted else { return }
+        liveQueue.async {
+            defer {
+                self.liveRingGateLock.lock()
+                self.liveEncodeBusy = false
+                self.liveRingGateLock.unlock()
+            }
+            var frame = image
+            // 长边封顶 1280（竖帧 2160x3840 旧版只看宽
+            // 缩到 1920x3413，90 帧合成内存爆炸偶发闪退）
+            let longSide = max(frame.extent.width, frame.extent.height)
+            if longSide > 1280 {
+                let scale = 1280 / longSide
+                frame = frame.transformed(
+                    by: CGAffineTransform(scaleX: scale, y: scale))
+            }
+            guard let data = try? FilmProcessor.shared.context
+                .jpegRepresentation(of: frame,
+                                    colorSpace: FilmProcessor.sRGBSpace,
+                                    options: [CIImageRepresentationOption(
+                                        rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.82])
+            else { return }
+            self.liveRingFrames.append((time, data))
+            self.liveRingFrames.removeAll { time - $0.time > 3.5 }
+        }
+    }
+
+    /// Live 点按照片：取最新全尺寸帧走现有直存管线套滤镜
+    func captureLiveStill() {
+        guard isLiveMode, state == .running, !isCapturing,
+              !isLiveSynthesizing else { return }
+        frameLock.lock(); let frame = lastFrame; frameLock.unlock()
+        guard let frame else {
+            onVideoMessage?("画面未就绪，请重试")
+            return
+        }
+        deliverLiveCapture(still: frame, liveURL: nil)
+    }
+
+    /// Live 长按：定格静图，等后 1.5 秒进环形缓冲后合成
+    /// 前后各 1.5 秒片段（滤镜逐帧烘入）。合成失败只丢
+    /// 片段、静图照常保存，绝不丢照片。
+    func captureLivePhoto() {
+        guard isLiveMode, state == .running, !isCapturing,
+              !isLiveSynthesizing else { return }
+        frameLock.lock(); let frame = lastFrame; frameLock.unlock()
+        guard let frame else {
+            onVideoMessage?("画面未就绪，请重试")
+            return
+        }
+        isLiveSynthesizing = true
+        isCapturing = true
+        // 不在按下时关环形门控（GPT 审查 P0）：后 1.5 秒
+        // 帧还要进环形缓冲，门控改到快照冻结后、合成前
+        onVideoMessage?("Live 合成中，保持稳定…")
+        // 配对标识在按下时生成：同一 UUID 写进片段
+        // content.identifier 并随 CapturedPhoto 交给保存层
+        // 写静图 MakerApple 17，两边一致系统才认 Live
+        let liveID = UUID().uuidString
+        LocationTracker.shared.refresh()
+        let pressLocation = LocationTracker.shared.latestLocation
+        // 按下瞬间定格拍摄参数（ISO/快门/镜头/滤镜），
+        // 合成耗时 1.5 秒后 device 状态已变，不拿事后值冒充
+        let pressMetadata = currentShootingMetadata(
+            filterName: liveFilterName(),
+            pixelSize: frame.extent.size, location: pressLocation)
+        let pressTime = CACurrentMediaTime()
+        // 静图按下瞬间物化拷贝（GPT 审查 P0）：lastFrame
+        // 背靠像素缓冲池，延迟物化时缓冲可能已被回收复用
+        let stillCopy: CIImage = {
+            if let cg = FilmProcessor.shared.context
+                .createCGImage(frame, from: frame.extent) {
+                return CIImage(cgImage: cg)
+            }
+            return frame
+        }()
+        // 环形帧时间戳是采集时钟，与 CACurrentMediaTime 同源
+        liveQueue.asyncAfter(deadline: .now() + 1.55) {
+            // 快照冻结（数组拷贝，独立于环形缓冲后续写入），
+            // 此刻才关门控暂停环形编码，合成与编码不并发
+            // 抢共享 CIContext；后 1.5 秒帧已完整入环
+            let frames = self.liveRingFrames.filter {
+                $0.time >= pressTime - 1.55 && $0.time <= pressTime + 1.55
+            }
+            self.stateLock.lock()
+            let audio = self.liveRingAudio.filter {
+                $0.time >= pressTime - 1.55 && $0.time <= pressTime + 1.55
+            }
+            self.stateLock.unlock()
+            self.liveRingGateLock.lock()
+            self.liveSynthesizingGate = true
+            self.liveRingGateLock.unlock()
+            self.synthesizeLiveClip(
+                frames: frames, audio: audio, pressTime: pressTime,
+                aspect: self.captureAspect, liveContentIdentifier: liveID,
+                location: pressLocation) { url in
+                self.liveRingGateLock.lock()
+                self.liveSynthesizingGate = false
+                self.liveRingGateLock.unlock()
+                DispatchQueue.main.async {
+                    self.isLiveSynthesizing = false
+                    self.isCapturing = false
+                    if url == nil {
+                        self.onVideoMessage?("Live 合成失败，已保存照片")
+                    }
+                    self.deliverLiveCapture(
+                        still: stillCopy, liveURL: url,
+                        liveContentIdentifier: url == nil ? nil : liveID,
+                        metadata: pressMetadata,
+                        location: pressLocation)
+                }
+            }
+        }
+    }
+
+    /// 当前 Live 滤镜名（EXIF UserComment 用，与直存管线
+    /// 命名口径一致）；参数变化由 setLiveFilter 立即更新，
+    /// 这里读到的恒是最新值，不缓存旧滤镜名。
+    func liveFilterName() -> String? {
+        liveFilterLock.lock()
+        let stock = liveFilterStock
+        let adj = liveFilterAdj
+        liveFilterLock.unlock()
+        guard let stock else { return nil }
+        return adj.originalMode
+            ? (adj.sharpeningEnabled ? "原生" : "油润直出")
+            : "\(stock.cameraName) · \(stock.name)"
+                + " · 强度 \(Int((adj.strength * 100).rounded()))%"
+    }
+
+    func deliverLiveCapture(
+        still: CIImage, liveURL: URL?,
+        liveContentIdentifier: String? = nil,
+        metadata: [String: Any]? = nil,
+        location: CLLocation? = nil) {
+        LocationTracker.shared.refresh()
+        let captureLocation = location
+            ?? LocationTracker.shared.latestLocation
+        // 静图全量 EXIF：相机/镜头/ISO/焦距/光圈/快门/GPS/
+        // 滤镜。长按路径用按下瞬间定格的 metadata，点按
+        // 路径此刻现采 device 状态，两条都不再交空字典。
+        let captureMetadata = metadata ?? currentShootingMetadata(
+            filterName: liveFilterName(),
+            pixelSize: still.extent.size, location: captureLocation)
+        let capture = CapturedPhoto(
+            orientedImage: still, rawData: nil, liveURL: liveURL,
+            size: still.extent.size, isRAW: false,
+            cropAspect: captureAspect,
+            location: captureLocation,
+            metadata: captureMetadata,
+            liveContentIdentifier: liveContentIdentifier,
+            isLiveCameraCapture: true)
+        DispatchQueue.main.async {
+            self.lastCaptureInfo = liveURL != nil
+                ? "Live · 防抖合成" : "Live 相机照片"
+            self.onCapture?(capture)
+        }
+    }
+
+    /// 片段合成（liveQueue）：逐帧解码 JPEG -> 同款滤镜 ->
+    /// AVAssetWriter HEVC。静图由直存管线套同一滤镜，
+    /// 两边同色。音频有样本才加音轨，失败静音不拖垮片段。
+    func synthesizeLiveClip(
+        frames: [(time: Double, data: Data)],
+        audio: [(time: Double, buffer: CMSampleBuffer)],
+        pressTime: Double, aspect: CGFloat?,
+        liveContentIdentifier: String, location: CLLocation?,
+        completion: @escaping (URL?) -> Void) {
+        guard frames.count >= 10,
+              let firstRaw = CIImage(data: frames[0].data) else {
+            completion(nil); return
+        }
+        // 片段与静图同画幅中心裁切，配对画幅一致
+        func croppedToAspect(_ image: CIImage) -> CIImage {
+            guard let aspect, aspect > 0 else { return image }
+            let e = image.extent
+            guard e.width > 0, e.height > 0 else { return image }
+            let current = e.width / e.height
+            if abs(current - aspect) < 0.01 { return image }
+            let size = current > aspect
+                ? CGSize(width: e.height * aspect, height: e.height)
+                : CGSize(width: e.width, height: e.width / aspect)
+            return image.cropped(to: CGRect(
+                x: e.midX - size.width / 2, y: e.midY - size.height / 2,
+                width: size.width, height: size.height))
+        }
+        let first = croppedToAspect(firstRaw)
+        liveFilterLock.lock()
+        let stock = liveFilterStock ?? FilmStock.all[0]
+        let adj = liveFilterAdj
+        let cube = liveFilterCube
+        liveFilterLock.unlock()
+        let width = Int(first.extent.width) / 2 * 2
+        let height = Int(first.extent.height) / 2 * 2
+        guard width > 0, height > 0 else { completion(nil); return }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("live-\(UUID().uuidString).mov")
+        guard let writer = try? AVAssetWriter(outputURL: url,
+                                              fileType: .mov) else {
+            completion(nil); return
+        }
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.hevc,
+            AVVideoWidthKey: width, AVVideoHeightKey: height])
+        videoInput.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: videoInput, sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String:
+                    kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height])
+        guard writer.canAdd(videoInput) else { completion(nil); return }
+        writer.add(videoInput)
+        var audioInput: AVAssetWriterInput?
+        if !audio.isEmpty {
+            // 音频参数取源样本真实格式（写死 44.1k/单声道与
+            // 48k 源不匹配时 append 抛异常偶发闪退）
+            var sampleRate = 48000.0
+            var channels = 1
+            if let desc = CMSampleBufferGetFormatDescription(audio[0].buffer),
+               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee {
+                if asbd.mSampleRate > 0 { sampleRate = asbd.mSampleRate }
+                if asbd.mChannelsPerFrame > 0 {
+                    channels = Int(asbd.mChannelsPerFrame)
+                }
+            }
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: channels])
+            input.expectsMediaDataInRealTime = false
+            if writer.canAdd(input) {
+                writer.add(input)
+                audioInput = input
+            }
+        }
+        // Live 配对标识（与静图 MakerApple 17 同一 UUID，
+        // 按下时生成随 CapturedPhoto 传递）+ 静图时刻 +
+        // 创建时间/机型/软件/镜头/位置全量 metadata
+        let idItem = AVMutableMetadataItem()
+        idItem.keySpace = .quickTimeMetadata
+        idItem.key = "com.apple.quicktime.content.identifier" as NSString
+        idItem.value = liveContentIdentifier as NSString
+        idItem.dataType = kCMMetadataBaseDataType_UTF8 as String
+        writer.metadata = [idItem]
+            + movieMetadataItems(location: location)
+        // still-image-time 必须是独立定时元数据轨道
+        // （GPT 审查 P0），不是顶层 metadata 项：用
+        // AVAssetWriterInputMetadataAdaptor 写 timed sample，
+        // 时间点 = 按下时刻在片段中的偏移
+        var metadataAdaptor: AVAssetWriterInputMetadataAdaptor?
+        var metadataInput: AVAssetWriterInput?
+        var formatDesc: CMMetadataFormatDescription?
+        let spec: [String: Any] = [
+            kCMMetadataFormatDescriptionMetadataSpecificationKey_Identifier
+                as String:
+                "mdta/com.apple.quicktime.still-image-time",
+            kCMMetadataFormatDescriptionMetadataSpecificationKey_DataType
+                as String: kCMMetadataBaseDataType_SInt8 as String]
+        let descStatus = CMMetadataFormatDescriptionCreateWithMetadataSpecifications(
+            allocator: kCFAllocatorDefault,
+            metadataType: kCMMetadataFormatType_Boxed,
+            metadataSpecifications: [spec] as CFArray,
+            formatDescriptionOut: &formatDesc)
+        if descStatus == noErr, let formatDesc {
+            let input = AVAssetWriterInput(
+                mediaType: .metadata, outputSettings: nil,
+                sourceFormatHint: formatDesc)
+            input.expectsMediaDataInRealTime = false
+            if writer.canAdd(input) {
+                writer.add(input)
+                metadataInput = input
+                metadataAdaptor = AVAssetWriterInputMetadataAdaptor(
+                    assetWriterInput: input)
+            }
+        }
+        guard writer.startWriting() else {
+            BootLog.write("live writer start failed: \(String(describing: writer.error))")
+            completion(nil); return
+        }
+        writer.startSession(atSourceTime: .zero)
+        if let metadataAdaptor {
+            let timeItem = AVMutableMetadataItem()
+            // 无系统常量（quickTimeMetadataStillImageTime
+            // 不存在），用 mdta 标识字符串；真机 Live 的
+            // 样本值恒 -1，时刻由样本 PTS 表达
+            timeItem.identifier = AVMetadataIdentifier(
+                rawValue: "mdta/com.apple.quicktime.still-image-time")
+            timeItem.dataType = kCMMetadataBaseDataType_SInt8 as String
+            timeItem.value = NSNumber(value: -1)
+            let stillOffset = max(0, pressTime - frames[0].time)
+            let group = AVTimedMetadataGroup(
+                items: [timeItem],
+                timeRange: CMTimeRange(
+                    start: CMTime(seconds: stillOffset,
+                                  preferredTimescale: 600),
+                    duration: CMTime(value: 1, timescale: 600)))
+            if !metadataAdaptor.append(group) {
+                BootLog.write("live still-image-time append failed: \(String(describing: writer.error))")
+            }
+        }
+        metadataInput?.markAsFinished()
+        let startTime = frames[0].time
+        var pool: CVPixelBufferPool?
+        let poolStatus = CVPixelBufferPoolCreate(nil, nil, [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height] as CFDictionary, &pool)
+        if poolStatus != kCVReturnSuccess || pool == nil {
+            BootLog.write("live pixel pool failed status=\(poolStatus)")
+            writer.cancelWriting(); completion(nil); return
+        }
+        var appended = 0
+        var lastPTS = -1.0
+        for (index, frame) in frames.enumerated() {
+          autoreleasepool {
+            guard let raw = CIImage(data: frame.data) else { return }
+            let ci = croppedToAspect(raw)
+            let processed = FilmProcessor.shared.process(
+                ci, stock: stock, adj: adj, cubeLUT: cube,
+                seed: CGFloat(index), preview: false)
+            var pixelBuffer: CVPixelBuffer?
+            if let pool {
+                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer)
+            }
+            guard let pixelBuffer else { return }
+            let placed = processed.transformed(by: CGAffineTransform(
+                translationX: -processed.extent.origin.x,
+                y: -processed.extent.origin.y))
+            FilmProcessor.shared.context.render(
+                placed, to: pixelBuffer,
+                bounds: CGRect(x: 0, y: 0, width: width, height: height),
+                colorSpace: FilmProcessor.sRGBSpace)
+            // pts 严格递增（重复/倒退 pts writer 报错）
+            let rawPTS = max(0, frame.time - startTime)
+            let ptsSeconds = max(rawPTS, lastPTS + 1.0 / 60.0)
+            lastPTS = ptsSeconds
+            let pts = CMTime(seconds: ptsSeconds,
+                             preferredTimescale: 600)
+            var waited = 0
+            while !videoInput.isReadyForMoreMediaData, waited < 200,
+                  writer.status == .writing {
+                Thread.sleep(forTimeInterval: 0.005); waited += 1
+            }
+            if writer.status == .writing {
+                if adaptor.append(pixelBuffer,
+                                  withPresentationTime: pts) {
+                    appended += 1
+                } else {
+                    BootLog.write("live video append failed: \(String(describing: writer.error))")
+                }
+            }
+          }
+        }
+        videoInput.markAsFinished()
+        if let audioInput {
+            var lastAudioPTS = -1.0
+            for item in audio {
+                // timing 条目数只能是 0/1/numSamples（官方
+                // CMSampleBuffer.h），没有按条目数查询的 API：
+                // 先 entryCount=0/arrayToFill=nil 查询实际条目数
+                // （头文件只保证这种问法回填 entriesNeededOut，
+                // 数组够大成功时不保证），再按实际值分配填充，
+                // CreateCopy 也只传实际值（传 numSamples 会把
+                // 未填充的空条目一起传进去被判 InvalidEntryCount）；
+                // pts 严格递增；等 writer 就绪再 append，
+                // 不就绪硬 append 会抛 ObjC 异常闪退
+                let numSamples = CMSampleBufferGetNumSamples(
+                    item.buffer)
+                guard numSamples > 0 else { continue }
+                var entriesNeeded: CMItemCount = 0
+                let queryStatus =
+                    CMSampleBufferGetSampleTimingInfoArray(
+                        item.buffer, entryCount: 0,
+                        arrayToFill: nil,
+                        entriesNeededOut: &entriesNeeded)
+                guard queryStatus == noErr,
+                      entriesNeeded == 1 ||
+                        entriesNeeded == numSamples else {
+                    BootLog.write("live audio timing query failed status=\(queryStatus) entries=\(entriesNeeded) samples=\(numSamples)")
+                    continue
+                }
+                var timings = [CMSampleTimingInfo](
+                    repeating: CMSampleTimingInfo(),
+                    count: entriesNeeded)
+                let timingStatus =
+                    CMSampleBufferGetSampleTimingInfoArray(
+                        item.buffer, entryCount: entriesNeeded,
+                        arrayToFill: &timings,
+                        entriesNeededOut: nil)
+                guard timingStatus == noErr else {
+                    BootLog.write("live audio timing failed status=\(timingStatus)")
+                    continue
+                }
+                let basePTS = max(0, item.time - startTime)
+                guard basePTS > lastAudioPTS else { continue }
+                let shift = basePTS
+                    - timings[0].presentationTimeStamp.seconds
+                for i in timings.indices {
+                    timings[i].presentationTimeStamp = CMTime(
+                        seconds: timings[i].presentationTimeStamp.seconds
+                            + shift,
+                        preferredTimescale: 600)
+                }
+                var copy: CMSampleBuffer?
+                let copyStatus = CMSampleBufferCreateCopyWithNewTiming(
+                    allocator: nil, sampleBuffer: item.buffer,
+                    sampleTimingEntryCount: entriesNeeded,
+                    sampleTimingArray: timings,
+                    sampleBufferOut: &copy)
+                guard copyStatus == noErr, let copy else {
+                    BootLog.write("live audio copy failed status=\(copyStatus)")
+                    continue
+                }
+                var waited = 0
+                while !audioInput.isReadyForMoreMediaData,
+                      waited < 100, writer.status == .writing {
+                    Thread.sleep(forTimeInterval: 0.005)
+                    waited += 1
+                }
+                if writer.status == .writing,
+                   audioInput.isReadyForMoreMediaData,
+                   audioInput.append(copy) {
+                    lastAudioPTS = basePTS
+                }
+            }
+            audioInput.markAsFinished()
+        }
+        writer.finishWriting {
+            if writer.status == .failed {
+                BootLog.write("live writer failed: \(String(describing: writer.error))")
+            }
+            let ok = writer.status == .completed && appended >= 10
+                && FileManager.default.fileExists(atPath: url.path)
+            BootLog.write("live synthesize frames=\(appended) audio=\(audio.count) ok=\(ok)")
+            if !ok { try? FileManager.default.removeItem(at: url) }
+            completion(ok ? url : nil)
+        }
+    }
+}
+
