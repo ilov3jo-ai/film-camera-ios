@@ -312,3 +312,159 @@
 8. 删多余「风格」按钮（CameraView）：六点面板顶栏删按钮（面板内已有相机条+风格条）；抽屉保留自定义调色板，入口改风格条「自定义」openFilmDrawer(palette: true)，openFilmDrawer 新增 palette 参数；引导/VERSION/App 内文案同步。
 9. 相机条长按框中框（CameraView/GlassComponents）：六点面板与样片页相机条按钮改 interactive:false 玻璃、删描边 overlay、plain 按钮样式，横滑功能不变。
 - VERSION/App 内 1.0.2 亮点同步：4K120 SDR、Live 合成完成双震、相册左右滑/浅色跟随/缩略图首显/删多余按钮。未动：油润/滤镜色彩、液态玻璃拍摄面、视频纯原生、像素档、拖选状态机。
+
+## 续批四十一（2026-12-28 真机反馈 4 项，按模块修，未发）
+1. 相册大图仍不能左右滑（AlbumManager）：真凶为 ScrollView 分页与页内 simultaneous DragGesture（未放大下滑/上滑）+长按+双击及全屏 chrome 覆盖层抢识别，续批四十只删了长按 sequenced drag 不够。改父级单一 DragGesture 手工分页（轴锁定：横滑切页带首尾橡皮筋/预测量、竖下滑关闭、竖上滑信息卡），只渲染当前±1 页、其余占位保偏移，宽 HStack 锚定左上保分页数学；页内拖动只剩放大平移，双击/捏合/Live 长按保留；chrome Spacer 全部 allowsHitTesting(false) 不挡分页触摸；删 currentID/scrollPosition 路径。
+2. 风格缩略图偶发灰格（AppState/GlassComponents）：根因多重——generationKey 不含底图身份，底图后到不重跑；底图缺失重试仅 precache 且 4 轮耗尽即弃；预热与缩略图条并发渲染同一 CIContext 偶发出空图；垫图只在 onAppear 且 plain 失败无兜底。修：key 带底图 ObjectIdentifier、重试 8 轮×400ms（编辑页底图缺失同重试）、render 串行锁、seedPlainThumbnails 抽函数 onAppear+refreshToken 变化补垫、plain 失败垫固定样片原图、视图层 precache 缺图直接显示样片原图，永不灰格。
+3. 砍 4K120（CameraTypes/CameraView/VideoRecorder/CameraControl）：Fu 确认。删 VideoFormatOption.uhd120 档位与菜单项，fps 最高 60，视频最高 4K60 HDR；queueUsesWriter120 恒 false、wantWriter 恒 false、wantMovie 纯视频恒挂 movieOutput，writer120 代码保留但永不启用（安全优先，不大删录制管线）；toast/HDR 分支删 120 特判，effectiveHDRAllowed 回归 hdrAllowed。VERSION/App 内亮点同步。
+4. Live 仍闪退+无震动（LiveCapture/CameraView/AppState）：震动改重震 livePress + 进 Live 模式 primeLive 预热 + 合成完成重震/中震/成功通知三路（间隔 0.18s）；合成防御续加：视频 append 未就绪宁丢帧绝不硬 append（ObjC 异常面）、音频 duration 改单样本时长且与上一段尾部重叠跳过、metadataInput 改视频写完后 markAsFinished、静图物化从主线程移 liveQueue（CIImage 持缓冲引用安全）、新增 still materialized/video appended/audio done 检查点日志定位下次崩点。无新崩溃日志，属防御性修复，真机复现看 BootLog 最后一行。
+- 未动：油润/滤镜色彩、液态玻璃、像素档、拖选状态机、保存管线、4K60 及以下录制。
+
+## 续批四十二（2026-12-28 彻底删除 4K120 writer 管线，未发）
+- Fu 确认删除：续批四十一只删档位/菜单并禁用 writer，本批按清理清单整套删除——CameraControl 删 writerVideoOutput/writerAudioOutput/writerQueue 与全部 writer120* 状态、queueUsesWriter120/isWriter120Active/configureWriter120Output，recordOutputReady 只认 movieOutput，reconcileRecordOutputs 简化为纯视频只挂 movieOutput、Live/照片卸下，applyConnectionSettings/applyStabilization 删 writer 连接，sessionInterrupted/deviceOrientationChanged 删 writer 分支，帧回调删 writer 样本直通。
+- VideoRecorder 删 armWriter120/makeWriter120/appendWriter120Video/appendWriter120Audio/failWriter120/finishWriter120 全函数，toggleRecording/startRecording 只走 movieOutput（HEVC/HDR Main10/杜比元数据下发不变，最高 4K60 HDR），ensureRecordingAudioInput/ensureLiveAudioInput 删 writerAudioOutput 互斥分支（麦克风+movieOutput 同事务挂齐、录制入口不改会话配置的续批三十七防闪退口径不变），删无用 AudioToolbox import。
+- 菜单无残留：VideoFormatOption 仅 hd30/hd60/uhd30/uhd60，videoFormatMenuCard 仅四档（续批四十一已删，本批复核）。LiveCapture 的 AVAssetWriter 是 Live 合成管线，非 4K120，保留不动。
+- 自检：writer120/writerVideoOutput/writerAudioOutput/writerQueue/queueUsesWriter120/isWriter120Active/configureWriter120Output/uhd120 全仓 Swift 零引用；括号配平与 check_luts 见本批报告。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟打包。
+
+## 续批四十三（2026-12-28 液态玻璃三项优化，未发）
+- LiquidGlassSurface 主题/垫层：新增 padOpacity——拍摄面 forceDark 恒深色与深色外观保留极轻黑垫 0.10 保白字；编辑面板 forceDark=false 且浅色外观时黑垫为 0，免白底面板发灰发脏。叠层顺序不变（暗垫贴内容、玻璃在外只管折射高光）。
+- 圆角收敛两档：新增 GlassRadius.small=22（小控件/编辑面板）/ large=32（大浮层/抽屉/菜单卡），胶囊仍 999。CameraView 六处面板 28/30/32/34 归 large、20 归 small；EditView 22 归 small；LiquidGlassSurface 默认值改 GlassRadius.large。
+- clear 玻璃限定：全仓复核 clearGlass:true 仅 LiquidDragBubble 一处（.5/1×/模式极短标签），带文字按钮本就全走 regular；clearGlass 注释明示禁用范围，防后续误用。
+- 未动：玻璃材质/染色/interactive、容器 spacing、拍摄面恒深色、其余功能。本机无 swiftc，未构建未上传。
+
+## 续批四十四（2026-12-28 相册大图手势手感微调，未发）
+- AlbumManager PhotoViewerView.pageDragGesture(pageWidth:) 按 GPT 手感诊断微调：首尾橡皮筋由线性 0.35 改渐近阻尼 rubberBand（仿 UIScrollView，起步约 0.55 倍跟手、越拉越沉、上限一屏宽）；横滑翻页阈值加宽度兜底——慢拖 max(60, 屏宽×0.28) 或快扫预测量 max(140, 屏宽×0.45) 才翻页，轻微斜滑/停顿调整不误翻；回弹弹簧 response 0.38→0.32、damping 0.88/0.85→0.95（分页与下滑关闭回弹同档，减少拖泥带水）。
+- 轴锁定延后：DragGesture minimumDistance 仍 12，但位移满 16pt 才锁横/竖轴并锁死本轮方向，防中途抖动串向；新一轮手势 onChanged 清 pageSwipeUpFired 残留，横滑时清 dismissOffset、竖滑时清 pageDragX，状态互斥。
+- 放大态整手势短路：zoomedIndex 非 nil 时 pageDragGesture onChanged/onEnded 直接返回（旧版只挡当前页），横滑分页、竖滑关图、上滑信息卡全不接，捏合松手不误关、放大平移不误切；urls 为空同守卫。
+- 未动：竖滑关图阈值 110/预测 220、上滑信息卡 60、页内双击/捏合/Live 长按/放大平移、chrome 层级与信息卡。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟打包；真机验首尾橡皮筋、慢拖/快扫翻页、放大后竖滑不误关。
+
+## 续批四十五（2026-12-28 相册大图 onEnded 状态收口，未发）
+- AlbumManager PhotoViewerView.pageDragGesture onEnded 顶部统一收口：先快照 axis/pageSwipeUpFired 再清 pageDragAxis 与上滑标记；横/竖分支互清对侧偏移（横滑清 dismissOffset、竖滑回弹清 pageDragX、关图前清 pageDragX），未锁轴轻触双偏移弹簧兜底归零，斜向试探/手势打断不留残影。
+- 放大/空相册守卫兜底双清：zoomedIndex 非 nil 或 urls 为空时 onEnded 同时清 pageDragX 与 dismissOffset（旧版只清横向），捏合松手残留竖向偏移不串下一轮。
+- 首尾索引守卫：横滑目标页=当前页（首尾越界或未过阈值）时只弹簧回弹偏移、不写 currentIndex 走切页分支，免同值赋值与偏移归零同帧跳帧；真翻页路径不变。
+- 上滑信息卡与下滑关闭互斥：onChanged 开卡前双偏移归零，本轮已开卡后同手势下拖不再积 dismissOffset；onEnded 快照 swipeUpFired 时只归零偏移直接返回，绝不走关图/回弹分支，信息卡不被拉扯。
+- 未动：续批四十四阈值/橡皮筋/弹簧参数、竖滑关图 110/预测 220、上滑 60、页内双击/捏合/Live 长按/放大平移、信息卡本体。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟打包；真机验快划翻页、首尾回弹、上滑开卡后连拖、竖滑关图后立刻重开无残留偏移（建议 0.25x 慢动作录屏）。
+
+## 续批四十六（2026-12-28 拖动气泡液态玻璃形变收口，未发）
+- 按 GPT 排查三因照做（GlassComponents/CameraView）：撤双重形变——变焦/模式气泡外部果冻 scaleEffect（横 1.34×/纵 0.85×）+速度弹簧拉伸（zoom/modeBubbleStretch 状态整删）+scale 转场全撤，thumb 按下 1.08/1.06 外部缩放同撤；按下/松手只剩 0.18/0.15s 淡入淡出，拖动跟手无动画，方向拉长/触点隆起/回正全交原生 interactive+clear 玻璃。注：椭圆果冻拉伸为续批三十四 Fu 要求，本批按 Fu「按他说的照做」撤下，真机若觉气泡太圆再议。
+- 描边/阴影跟形变：LiquidDragBubble 色散角向描边+白描边+外阴影 iOS 26 全撤（原生 clear 自带边缘折射高光，硬描边不跟轮廓），仅旧系统降级保留定义轮廓；模式 thumb 白描边 overlay 整删。泡内标签小阴影保留保可读（非轮廓阴影）。
+- 容器作用域：审计发现 LiquidGlassContainer 此前零调用、胶囊与气泡不在同一 GlassEffectContainer；变焦/模式胶囊 ZStack 整组套 liquidGlassContainer()（spacing 8），气泡与胶囊同作用域靠近先融合再分离。旧系统容器透传、降级描边阴影不变。
+- 未动：点选类 scaleEffect（预设/画幅/编辑页签选中强调、TapPressButtonStyle 按压反馈、风格条选中）非拖动形变不在本批范围；胶囊档位/吸附/震动/切倍率切模式逻辑、气泡尺寸标签位置。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟打包；真机慢动作拖变焦/模式胶囊验融合/拉长/回正、气泡不被容器裁切、标签可读。
+
+## 续批四十七（2026-12-28 单一胶囊滑块，方案1，未发）
+- Fu 截图实证模式气泡穿模/叠字/边缘发浑，选方案1收口：CameraView 模式胶囊与变焦胶囊删 64pt 上抬 LiquidDragBubble（GlassComponents 结构体整删，全仓零引用，clearGlass 参数保留无调用），只留轨道内单一 thumb——轨道高 48、thumb 高 40（上下各 4 呼吸边，模式宽 70/变焦宽 40），静止无独立大圆球、拖动不越轨道上下缘。
+- 拖动 thumb 极轻微胀 scaleEffect 1.04（高 41.6 仍在轨道内），跟手无动画；按下到位与松手吸附统一弹簧 response 0.30/dampingFraction 0.90，thumb 与选中态同步吸附无二次跳回（旧 0.18/0.15 easeOut 淡入淡出撤）。
+- 文字恒清晰：删拖动档单档淡出（opacity 0.2）与 thumb 退淡（0.35），三档/四档文字全程可见，选中落日橙、未选中白 0.9；相邻文字不被气泡折射裁切出字根。
+- 未动：档位/中心 clamp/跨档震动/即时切倍率/松手切模式与录制合成锁定、liquidGlassContainer 作用域、其余玻璃与功能。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟打包；真机验静止/拖动/松手三态与横滑切 Live/视频指示器不跳出轨道。
+
+## 续批四十八（2026-12-28 全 App 玻璃统一收口，未发）
+- 设计令牌：GlassRadius 补 control=16（小按钮/菜单项）/capsule=999（工具条/轨道/Toast），与 small=22/large=32 成四档；全仓散值圆角 14/16/18/20/28 全部归令牌（liquidGlass 与 contentShape 同步），Toast 本就全胶囊、Sheet（设置/样片/版本）presentationCornerRadius 统一 large。新增 AppIcon 令牌（toolbar 17/small 15/large 44）+ appIcon() 修饰（semibold）：相册/编辑关闭导入返回、顶栏斜杠叠图标由 bold 归 semibold，引导/占位/空相册大图标由 light 归 medium；文字 bold（档位/数值/倒计时）非图标不改。
+- 二级菜单同容器：审计发现 CameraView mainScene 注释写大容器但实际未套——顶栏触发钮与 topMenuPanel/胶片抽屉/六点面板此前不在同一 GlassEffectContainer。mainScene ZStack 整组套 liquidGlassContainer(spacing:8)（取景/快门/缩略图不套 glassEffect 不受影响，变焦/模式内层容器为子作用域）；相册页（顶栏/多选底栏）、大图页（chrome/信息卡）、编辑页（顶栏/面板/页签）同法整组套容器。
+- glass-on-glass 收口：二级菜单 segmentButton 由玻璃改实色底（选中落日橙底黑字/未选 appFill 0.14，圆角 control）；信息卡徽标由玻璃改实色 Capsule 底（注释原写实色、代码却套玻璃，本批对齐）。面板内其余选中芯片（预设/相机条/风格条）保留轻玻璃选中态，未全改实色防观感跳变，真机再议。
+- 落日橙范围：liquidGlass tint 中央收敛——iOS26 glass.tint 改 tint.opacity(0.55)、旧系统染色层 0.40→0.22，整块玻璃不再重染发闷，激活态靠落日橙文字/图标本身；主操作胶囊（完成/保存/导出/编辑）仍轻染可辨。旧系统降级描边渐变 0.45/0.08/0.25→0.28/0.05/0.14、阴影 0.35/r14→0.22/r10，暗角不出生硬白边。
+- 审计清单（liquidGlass 引用数）：CameraView 48、GlassComponents 19、AlbumManager 18、EditView 9、AppState 6，其余文件 0；clearGlass 全仓零调用（带文字控件无 clear）。未动：功能逻辑/手势/管线/色彩。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟；真机验顶栏菜单 morph 融合、面板内分段实色观感、主操作轻染可辨、旧系统降级边缘。
+
+## 续批四十九（2026-12-28 拍照三头优化，未发）
+- 取景对焦（CameraControl/CameraView）：新增 AE/AF 长按锁定——取景按住约 0.95 秒（0.3 秒看原图分档不冲突，松手取消计时）锁定对焦/曝光点（.locked 不支持退单次 auto 定格，手动 ISO/快门只锁对焦），成功震动+对焦框加粗+「AE/AF 锁定」标签+toast 确认；锁定期间取消 4 秒恢复连续、subjectAreaDidChange 不自动解锁，点按新点/切模式/换镜头解锁恢复连续。
+- 快门手感与连拍（CameraView/CameraControl）：照片/视频 touch down 即内圆下沉 0.92+中震（旧版松手才震、无下沉），松手不重复震，Live 按下震不变；拍摄中快门不禁用不变灰，高频点按由 isCapturing 守卫吞掉。captureConfigVerified 定版标志：reconcile 成功后连拍不再每张 begin/commit 重配会话，像素/RAW/光圈深度开关跨档/切模式/换镜头失效后首张重探。
+- 预览轻量 vs 成片全量（FilmFilterEngine）：中间调大半径微反差（逐帧重活）改成片档独占，预览只跑曝光/LUT/曲线/守护等色彩步（颗粒/halation/暗角/漏光/质感本就成片独占，复核确认），所见色调一致、取景帧率与发热改善。
+- 切模式清缓冲（VideoRecorder/CameraControl/FilmFilterEngine/CameraView）：setPipelineMode 清旧预览帧/快照/景深掩膜、进出 Live 都清环形缓冲、解锁 AE/AF；UI 同步清对焦框/曝光小太阳/看原图/快门按下态，切回拍照不闪旧画面不带旧焦点。
+- 高光保护（TextureRefiner）：色彩守护高光肩部阈值 0.80→0.78、压缩系数 0.10→0.16（回退曲线肩部 0.02→0.03 同步），逆光/夜景亮部留层次不死白，暗部不靠提亮硬拉；油润 -0.3EV 与 1→0.97 肩部不变，原生直通不碰。
+- 落盘不阻塞（CameraView，审计确认+提速）：保存本就在 Task.detached(userInitiated) 后台跑（处理/编码/AppAlbum 写文件全后台），拍完可立即下一张；左下缩略图在 onCapture 即生成不等落盘，本批渲染队列 utility→userInitiated 立即出图。
+- 未动：滤镜色彩性格/默认强度、油润参数、视频纯原生、Live 合成管线、像素档。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟打包；真机验长按锁定/点按解锁、快门下沉震动、连拍不卡、切模式首帧、逆光高光。
+
+## 续批五十（2026-12-28 GPT 四块隐藏成本优化，未发）
+- 油润暗光保底（CameraControl/CameraView）：帧回调每秒采样 device.iso 发布 currentISO（变化<5%不发布）；油润预设且实际档 48MP/ISO>=1600 或 24MP/ISO>=3200 置 oilyDarkHint（回落阈值 0.8 倍解除，迟滞防闪），UI 进入暗光弹一次 toast 建议切 24/12MP——只建议不自动切档，像素是用户选择。FrameState 快照补 oilyPreset/photoTierRaw，applyPhotoTier 成功即 publish。
+- LUT 常驻复用（FilmFilterEngine）：CubeLUT.load 加 residentCache（键=路径+大小+修改时间，容量 32），切模式/风格只换绑定不重读重解析 .cube；同名文件替换键必变不串旧色。原有 cubeCache 字典+CIColorCube 模板 LRU 不变。
+- 预览降级（CameraView）：reducedPreview 由仅面板开扩为面板开/变焦>=2x/ISO>=1600 任一触发，预览降采样 640 宽保帧率，成片仍全分辨率管线、参数变化下一帧生效不变。
+- 无障碍（GlassComponents/CameraView）：LiquidGlassModifier 源头读 accessibilityReduceTransparency，开启时全 App 玻璃统一回退近实色 appBackground 0.96+轻染色+细描边（forceDark 面恒黑、编辑浅色恒白），各页面不各写降级；模式/变焦胶囊无障碍大字号时档宽高×1.25+minimumScaleFactor 0.7，文字不截断不越轨，普通字号尺寸不变。
+- 落盘标记（PhotoSaver/CameraView）：EXIF UserComment=人读滤镜名+" || Lumen:"+mode/pixel(档+实际尺寸)/crop(倍率)/degraded(darkISO/none)，原生直通与处理管线两路都写（Live 静图同路 mode=live）；ShootingInfo 解析剥离标记单存 captureMarker，信息卡只显人读名，旧照片无标记兼容。
+- 自检：13 文件花括号全配平（FilmFilterEngine 圆括号差为既有字符串内容）；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟；真机验暗光 toast 只弹一次、减弱透明度面板实色、大字号胶囊不截断、信息卡滤镜名无标记尾巴。
+
+## 续批五十一（2026-12-28 油润五刀小步调，未发）
+- 旁路复核（TextureRefiner/FilmFilterEngine）：油润走主管线原片分支只进 applyOilyClean 后提前 return，恒不进 applyTexture 质感精修与 applySoftnessClarity 锐化；本批去锐化模糊混合 0.14→0.10，少压毛发高频、只卸 Deep Fusion 边缘峰，防蜡像感。
+- 色噪/亮噪分离（新增 oilyChromaKernel，成片档）：亮度恒取原图（底噪颗粒/发丝全保留），色度按亮度在原图与小半径（长边 0.12%）模糊图间混合——暗部保留原色度 0.25 压紫绿彩噪斑，中高亮 0.85 保色彩分离与肤色；不整体降饱和。核不可用跳过不失效，预览不跑（保帧率）。
+- 高光软肩：油润影调曲线 0.5→0.495、0.75→0.725、1→0.96（旧 0.5/0.73/0.97），高光慢收口不硬切白，黑位锚定与暗部压实不变，-0.3EV 不变。
+- 微反差小半径低量：unsharp 半径长边 0.8%→0.35%、量 0.10→0.07，只动中高频局部过渡（皮肤/布料立体咬合），不拉大反差、无边缘白边、暗部噪点不放大。
+- 色彩分离/中性肤色：饱和 0.96→0.98、对比 1.02→1.015（少压色分离、少手机 HDR 感），不移色相；复用色彩守护低量 0.30 收过饱和暖色与暗部串色，预览同步影调/色彩/守护步。
+- 一变量纪律：本批五项均为小步量级，真机同机位对照原生/油润48MP/油润24MP（发丝/睫毛/亮部边缘/暗部过渡）后再定下一刀，不叠加拧。自检：13 文件花括号全配平；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟。
+
+## 续批五十二（2026-12-28 流畅优化，未发）
+- 变焦发布合并（CameraControl）：捏合每步发布 zoom 让整个拍摄页每步重算，改 publishZoom 封顶约 30Hz+最新值尾随补发，松手最终倍率精确；设备 videoZoomFactor 本身不节流立即生效，变焦胶囊 thumb 由拖动坐标驱动不受影响，参数立即生效口径不变。预览帧回调本就封顶 60fps+同帧同参跳绘+面板/高倍/暗光降采样（复核确认），本批不动防参数延迟回归。
+- 直方图快照移后台（CameraView）：histogramLoop 旧版在主线程 snapshotFrame 渲染 480px 快照，每 0.7 秒卡一小下；改快照+统计全在 utility 后台（snapshotFrame 自带锁），主线程只收 bins 且变化明显才发布（原口径不变）。
+- 相册打开编辑去主线程重活（AlbumManager）：open() 读文件/CIImage 解码/EXIF+GPS+Live 标识解析/景深 sidecar 全移后台，DepthSidecar.load 由连读五次同一 JSON 改只读一次（depth/matte 图各取一次），主线程只组装 CapturedPhoto；读图失败清 live-edit 临时副本口径不变。
+- 相册拖选去重（AlbumManager）：indexAt 改 path->下标映射单趟扫（旧版每可见格子 firstIndex 线性找，拖选每帧 O(格子×总数) 且每帧调两次）；同格内移动跳过重建选中集与自动滚动（lastDragIndex 门控，锚点/松手重置）；autoScroll 改收现成 index 且 min/max 单趟不建临时数组。拖选语义/震动/边缘滚动不变。
+- BootLog 常驻句柄（FilmCameraApp）：旧版每行查目录+开文件+seek+关文件，切模式一串检查点在会话队列同步十余次文件往返拖慢模式切换；改句柄常驻每行一次 write（已写数据在内核缓冲，崩溃检查点不丢），句柄失效重开一次再写。日志格式/路径不变。
+- 未动：预览管线与参数生效路径、滤镜/油润色彩、玻璃、手势阈值、录制/Live 管线、缩略图缓存策略（共享解码+预取复核已完备）。自检：13 文件花括号全配平（FilmFilterEngine 圆括号差为既有字符串内容）；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟；真机验捏合变焦跟手且松手倍率准、直方图开着不卡、相册点编辑不卡、拖选连选顺滑、切模式响应。
+
+## 续批五十三（2026-12-28 版本号升 1.0.3，未发）
+- Fu 定版：本次大批（续批四十一至五十二）版本号由 1.0.2 升 1.0.3。MARKETING_VERSION 同步 project.yml 与 project.pbxproj（Debug/Release 两处），CURRENT_PROJECT_VERSION 维持 1；Info.plist 走 $(MARKETING_VERSION) 变量无需改，AppState 版本兜底文案同步 1.0.3。
+- VERSION.md 与 App 内版本页新增 1.0.3 用户向亮点（简化口径，只写亮点不写代码级修复）：液态玻璃单一胶囊滑块、相册大图滑动、风格缩略图首显、视频最高 4K60 HDR、Live 按下震/合成双震、拍照优化（长按锁 AE/AF/快门反馈/油润高光）、流畅；1.0.2 及更早版本介绍保留在下方。App 内 1.0.3 默认展开、1.0.2 收起。
+- IPA 交付文件名同步为 LumenFilm-1.0.3.ipa（保留 .ipa 后缀）；云端产物仍为 FilmCamera-unsigned.ipa，下载后改名交付。本批只改版本号与文案，未构建未上传，等 Fu 说发再冒烟打包。
+
+## 续批五十四（2026-12-28 发布兜底，未发）
+- 保存失败恢复队列（PhotoSaver 新增 SaveRecovery + CameraView 接线）：旧版三条保存失败路径（原生直通写失败/编码失败/处理管线写失败）只弹 toast、成片在内存里直接丢。现失败先把成片（编码失败退系统原文件）+RAW+Live 副本+标记清单（滤镜名含落盘标记/Live 标识/GPS）暂存 Documents/PendingSaves/<UUID>/，toast 改「保存失败，已暂存待自动恢复」；下次启动 handleAppear 后台 retryAll 逐条重试入 APP 相册，成功删暂存并提示恢复张数，仍失败保留等下轮。队列上限 20 条超限删最旧（LumenConstants.saveRecoveryMaxEntries），暂存本身失败（真没空间）才只弹失败。景深 sidecar 不进恢复包（重试后光圈重调不可用，成片/RAW/Live 本体不丢，如实说明）。快门不被保存阻塞口径不变（保存全程 detached 后台，isCapturing 各失败/超时/解码路径复核均复位+errorMessage，不卡死）；导出系统相册失败原文件仍在 APP 相册可重试，权限拒绝有明确报错（复核确认）。
+- 元数据闭环补字段（PhotoSaver.captureMarker/CameraView）：落盘标记新增 aspect（独立画幅裁切，与倍率 crop 分开记，旧版注释写了画幅实际没写）与 backlight（油润/胶片固定逆光软肩记 fixedCurve、原生直通记 none；自动门限待四类样张卡阈值后再细化 applied/none，不假装已检测）。模式/像素档+实际尺寸/倍率/暗光降级原有字段不变，旧照片无新字段兼容（标记为不透明串、信息卡只显人读名）。导出侧复核：creationDate=EXIF 拍摄时刻、location=EXIF GPS、相机/镜头/ISO/焦距/EV/快门全量读回重嵌、Live 标识逐项校验，信息卡与系统相册读数同源。
+- 调试开关隔离（FilmCameraApp）：新增 DebugFlags 单一出口，BootLog.verbose 详细检查点仅 #if DEBUG 写、Release 零开销；高频非关键三处（方向变化/变焦/曝光偏置，拖动连发）由 write 降 verbose。BootLog.write 崩溃检查点保留全构建——侧载包靠它定位闪退，是产品诊断非调试残留。全仓审计：无 print、无调试叠加层/水印/帧率探针、无未接线 LUT 路径。
+- 常量单一来源审计（CameraTypes 新增 LumenConstants）：跨文件散值收拢——油润暗光 ISO 阈值 1600/3200（CameraControl）、预览降级 ISO 1600（CameraView）、恢复队列上限 20，调用处引用不写散值。既有单源复核：GlassRadius/AppIcon（GlassComponents）、markerSeparator（PhotoSaver）、像素档位（PhotoResolution）。未做大重构搬家，防修 A 坏 B。
+- 自检：13 文件花括号全配平；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟。真机验：存储将满/权限拒绝连拍快门不卡、失败暂存后重开 App 自动恢复入册、信息卡滤镜名无标记尾巴、导出三档样张尺寸/倍率/时间/位置一致。
+
+## 续批五十五（2026-12-28 深处盲区收口，未发）
+- 会话打断/回前台恢复（CameraControl/CameraView）：sessionInterrupted 解析 interruption reason 并置 isInterrupted+isRunning=false（旧版只打日志，预览冻结但按钮装作能点）；interruptionEnded 重启后只有 session 真 running 才清打断态（后台结束时启动被系统拒绝则保留，不假装恢复）；runtimeError 自愈成功同步清打断态。新增 recoverSessionIfNeeded：CameraView scenePhase 回 .active 必校验 session 真在跑（错过中断结束通知也能自愈）、补后台期间错过的设备方向到连接（录制中不改配置）、系统设置里刚打开相机权限自动 start、刷新左下相册缩略图防漏刷；进后台/.inactive 取消倒计时/Live 长按/AE-AF 长按计时并清快门按下/看原图瞬态，不留回前台自动触发。打断期间取景叠「相机被系统打断，恢复中…」提示，拍照/Live/录制入口明确拒绝并提示，不吞按。
+- 热降级连拍节流（CameraControl/CameraView/LiveCapture/VideoRecorder/CameraTypes）：监听 thermalStateDidChange 发布 thermalState；serious/critical 时预览自动降采样（并入既有 reducedPreview）+ toast 一次；thermalCaptureGate 节流连拍最小间隔 serious 0.7s/critical 1.5s/低电量 0.4s（LumenConstants 单源），单张与间隔够久恒放行，高频连按拒绝并 5 秒节流提示，不排队积压成片处理与后台保存防系统发热杀任务；Live 合成同口径节流，视频录制不拦（用户明确意图）只提示可能降帧。
+- 方向对齐审计+一处修复（EditView）：成片 applyOrientationProperty 一次转正、保存像素 orientation=1、相册/左下缩略图 ImageIO WithTransform、回前台补连接方向，口径一致复核无双转。修复 RAW 编辑方向默认值：EXIF 缺失/非法旧版默认 6，横拍 RAW 无 EXIF 时先转竖再被宽高比兜底转一次成倒置；改默认 1（不猜）+ EXIF 值 1...8 校验，缺失时靠与成片宽高比对齐补转。
+- LUT 校验兜底（FilmFilterEngine/CameraView）：CubeLUT.parse 新增校验——带 LUT_1D 表或 DOMAIN 非标准 0..1 直接判无效（CIColorCube 只认纯 3D 标准域，硬套错色/发黑），数值绝对值 >4 判无效；原有维度 2...64、格点数精确、有限值、64MB 上限不变。内置 13 款均为 33^3 标准域已逐个核文件头，不误杀。load 缺失/损坏打 BootLog 并退原图（apply 本就 nil 回退原图，不黑图不崩）；启动加载内置 LUT 缺失/损坏时 toast 明示「部分滤镜文件缺失，已用原图」，不静默；用户导入无效文件只记日志不每次启动弹（导入当下已有校验提示）。
+- Info.plist 权限文案对齐实际功能：相机「拍摄照片、Live Photo 和视频」、相册读「导入套滤镜+保存照片/Live/视频」、相册写「保存照片、Live Photo 和视频」、麦克风「为视频和 Live Photo 录制声音」；运动（水平仪）/位置（照片和视频、可关）原文已对齐不改。UIFileSharingEnabled 保留（Documents 放导入 LUT/看 crashlog 的既有用途），竖屏锁定保留（UI 竖屏、成片方向靠设备方向感知）。
+- 死代码审计与清理：全仓声明引用扫描后删除零引用孤立入口——Haptics.prepareLight/prepareMedium、LiveStabilizationLevel.rank、FilmProcessor.drawWatermark/drawDateStamp 旧兼容入口、GlassIfModifier/liquidGlassIf、MarkPosition.uiIsTop、PhotoSaver.embeddingLiveIdentifier/embeddingGPS/saveStill/SaveRecovery.pendingCount（同类活路径 embeddingMetadata/save/saveVideo/movieWithLiveIdentifier 不动）。保留说明：手动 ISO/快门 setter 当前无 UI 调用（曝光面板已撤），但 applyManualExposure 是切格式/视频时恢复连续自动+EV 重申的活路径且 queueManual 检查散布对焦/AE-AF 逻辑，整链删除风险大于收益，本批不拆；livePhotoEnabled 恒 false 兼容字段与 queueLiveEnabled 防抖搜索快照仍在用，不删。协议/委托回调（captureOutput/fileOutput/makeCoordinator 等）为系统调用不算死代码。
+- 自检：13 个 Swift 文件花括号全配平（FilmFilterEngine 圆括号差为既有字符串内容，未新增）；tools/check_luts.py exit 0，14 条既有警告同前；死代码符号全仓零残留复查通过。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟打包。上传清单（与续批四十一至五十四合并去重）：FilmCamera/CameraControl.swift、CameraView.swift、CameraTypes.swift、LiveCapture.swift、VideoRecorder.swift、FilmFilterEngine.swift、EditView.swift、GlassComponents.swift、AppState.swift、PhotoSaver.swift、Info.plist + 根目录 CHANGELOG-detail.md。真机验：来电/控制中心打断后预览自动恢复且打断中快门有提示、切后台回前台不黑屏、连续拍 48MP 发热时连拍被放慢有提示且单张照常、横拍 RAW 进编辑方向正确、删/改坏一个导入 LUT 不黑图。
+
+## 续批五十六（2026-12-28 胶片真实度五点小步调，未发）
+- 先软肩再 LUT（TextureRefiner 新增 applyPreLUTShoulder，FilmFilterEngine cubeLUT 路径调用）：进 3D .cube 前极克制高光肩压缩（0.5→0.498、0.75→0.735、1→0.955，拐点前置缓降），防 iPhone 成片亮部冲顶直喂查表算成发灰/偏紫/塑料死白；中灰以下恒等不碰通透肤色。非 LUT 路径已有 stock.toneCurve 肩部不叠加；强度混合后色彩守护肩部收尾不变，两层量小不叠爆。预览/成片同曲线。
+- 影调分区（新增 tonalZonesKernel/applyTonalZones，主管线 9.25 步、色彩守护之后）：拆三段不做全亮度统一调色——暗部轻冷/中性底（向 lum×(0.97,1,1.04) 混 0.10×强度，黑位仍锚 0）、中灰极轻补饱和（×(1+0.04×强度) 保肤色微反差）、亮部向中性微暖收口（lum×(1.02,1,0.97) 混 0.12×强度抑高光色偏）；量随实际强度缩放、强度 0 恒等，黑白风格跳过不染色，核不可用原样返回。预览/成片同参。
+- 颗粒亮度门控+分辨率缩放（grainKernel/主管线第 10 步）：本已 LUT 后、落盘前单色亮度加权，本批极值衰减加深——钟形收窄（0.05–0.38 升、0.62–0.95 降）且权重下限 0.25→0.12，中灰最明显、极黑/纯白约 1/8 防暗部彩噪感；缩放由宽/1400 改长边/1800，横竖幅与 12/48MP 颗粒占画面比例一致不糊块。颗粒仍仅成片叠（取景逐帧种子会闪烁且耗帧率），缩放公式同源。
+- 暗角克制（主管线第 8 步）：CIVignetteEffect 强度系数 0.7→0.55、半径 0.75→0.85 长边，宽半径低强度只收视线；默认 adj.vignette 0.04 本就近乎无感，用户调高也不露重黑边滤镜感。仍仅成片。
+- 预览/导出同源同参复核：色彩步（LUT 前软肩、LUT 本体常驻句柄、黑位锚定、强度混合、色彩守护、影调分区）预览与成片共用同一 processImpl 同参数，仅分辨率不同；颗粒/halation/暗角/漏光/质感/微反差为成片独占（取景保帧率与通透，既有口径），色调所见即所得、纹理成片更立。禁锐化口径不变（模拟相机不叠 USM，applySoftnessClarity 仅用户开锐化或机身柔化时动）。
+- 协调：开工时续批五十五（深处盲区）正改 FilmFilterEngine 等文件，等其落盘稳定后基于最新版小步改，未覆盖。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟；自检 13 文件花括号全配平（FilmFilterEngine 圆括号差为既有字符串内容）、tools/check_luts.py exit 0（14 条既有警告同前）。上传清单（与续批四十一至五十五合并去重）：FilmCamera/FilmFilterEngine.swift、TextureRefiner.swift + 根目录 CHANGELOG-detail.md。真机验：高反差窗边/灯牌亮部过渡无色块偏紫、肤色不脏黄、颗粒暗部/高光衰减与 48MP 细腻度、暗角不露边、预览与相册成片色调一致。
+
+## 续批五十七（2026-12-28 GPT pending 全改：管线硬收口+预设外层锚点+LUT 警告，未发）
+- 硬旁路分流（FilmFilterEngine/CameraTypes/CameraView）：process 入口先 sanitized 数值钳制（非有限/越界回合法域），originalMode 直接分流新抽出的 processOriginal（油润干净向+光圈+斑马纹），永不进胶片 processImpl、不靠参数归零假旁路；normalizedForOriginal 清强度/颗粒/质感/调色板/对比饱和/暗角/漏光残留作第二道保险，直调 processImpl 带 originalMode 记降级日志退原图。切回原生/油润预设 clearFilmResidue 清 UI 侧残留，切胶片强度回该款默认不带零强度。
+- 预览降采样前置+位深（FilmFilterEngine/CameraTypes）：process(preview:) 进色彩映射前先收到 960 宽（取景层已降 640/854 不重复缩，焦点归一化/深度按 extent 对齐不串位），成片全分辨率；CIContext workingFormat 改 RGBAh 半浮点中间缓冲，LUT 前后不反复转 8-bit（理光正片灰阶跳/天空肤色断层收口），最终 HEIF/JPEG 仍显式 RGBA8 收敛。强度混合在半浮点完成非低位深插值（A/B 放大器排查：输入不覆盖内嵌 ICC、sRGB 工作空间由 CIContext 声明 P3 正确转换、strength 为 mix(原图,LUT结果) 公式不变、gain map 合成时机见下）。
+- HDR gain map 冲突拦截（FilmFilterEngine）：processPairs 登记补 stockID/uiStrength/originalMode，成片登记在 process 内即时完成；重风格（理光正片/P9 鲜艳/诺基亚浓/富士 CC）强度>=0.75 或任意胶片强度>=0.85 时 renderHEIFData 显式降级纯 SDR（记单行日志，调用方回退 JPEG/HEIF 静图不丢图），中强度走既有逐像素补偿保留 HDR，原片/纯转码不拦截。
+- CubeLUT 硬校验+并发（FilmFilterEngine）：apply 前校验维度 2...64 与数据长度=dim^3×16 字节，坏表退原图+限频单行日志；parse 串行锁+双检缓存（前台预览/后台成片同载只解析一次，读缓存短临界不阻塞帧）；parse 收紧——重复/非法 LUT_3D_SIZE、数值行非恰 3 个有限数（NaN/Inf/残行整表无效防格点错位）、数值绝对值>2 判无效，DOMAIN/LUT_1D 校验不变，内置 13 款 33^3 标准域 0...1 不误杀。
+- 预设外层锚点（CameraTypes/TextureRefiner/FilmFilterEngine）：十三款 saturation/contrast/toneCurve 不再全平——按九机型表阻尼映射（.cube 已烘焙性格，外层只补约 1/3 量防叠双份死黑/肤色脏）：诺基亚中偏硬微降饱和、哈苏中偏柔长肩、5s 略淡、理光正片外层小补（LUT 强 S 线回拨）、富士 CC 低饱和灰/CN 暖/NN 柔、P9 德味对比。LUT 路径在 LUT 后依次套外层对比饱和+机型软肩曲线+stockAnchors 核（诺基亚暗部去色度 shadowChroma 0.5/0.3 收浓灰偏、富士 NN 黑位锚定 0.6 清灰雾、理光负片 0.2），非 LUT 路径用同一组字段不重复叠；量随强度混合缩放，预览/成片同参。
+- LUT 警告四项收口：哈苏高光裁切 17%——highlightShoulder 机型倍率（哈苏 1.7/1.6、5s 1.5/1.4、诺基亚 1.2/1.1、理光正片 0.9）放大 LUT 前软肩+外层曲线肩部 1→0.95；理光灰阶跳——RGBAh 半浮点+外层 contrast 只补 1.06 不放大；诺基亚浓灰偏——暗部去色度+颗粒权重下调（grain 0.05→0.04）；富士 NN 灰偏——黑位锚定+趾部曲线 0.25→0.24。离线重采样 .cube 未做（外层修补优先，真机 A/B 后再议）。
+- 强度/颗粒拆开+颗粒门控：grainAmount 改用户滑杆×机型权重（0.35+stock.grain×1.8，干净机低/纪实负片与 5s 高，旧 stock.grain 分支恒不可达已修），十三款 grain 按表重排（哈苏 0.02/P9 0.025-0.035/理光正负 0.10/0.14/富士 0.08-0.10/5s 0.28/0.16）；颗粒核极值权重下限 0.12→0.08（暗部压底防彩噪、高光衰减、中间调峰值），长边/1800 缩放与 LUT 后落盘前位置不变，核失效记降级日志走 overlay。
+- 暗角机型基准+裁切锚点：FilmStock 新增 vignette 九机型表值（哈苏/诺基亚 0.06-0.08、理光 0.20-0.26、富士 0.15-0.18、P9 0.22-0.25、5s 0.10-0.14），成片有效暗角=用户值+机型值×0.30（adj=0 为明确关，缩略图不带），中心取裁切后 extent 中心与 EXIF 转正方向同源，竖/横/独立裁切不偏心；宽半径低强度口径不变。
+- 背压/热限流/保存解耦（FilmFilterEngine/CameraView）：新增 RenderGate 成片并发门（正常 3/serious 或低电量 2/critical 1，LumenConstants 单源），拍摄保存处理+编码+写库在后台槽内排队（快门已释放、缩略图先行、登记即时），排队深度 verbose 日志；低电量并入 reducedPreview 预览降级（热 serious/critical 既有），连拍节流既有 thermalCaptureGate 不变。失败降级可观测：LUT 缺失/无效/apply 失效、gain map 降级、stockAnchors/颗粒核失效、processImpl 误用均单行 BootLog。
+- 未动：.cube 文件本体、油润参数、视频纯原生、Live 合成、玻璃 UI、像素档、强度混合公式与默认观感量级（默认强度仅干净机微降 0.65-0.66）。自检：13 文件花括号全配平（FilmFilterEngine 圆括号差为既有字符串内容，与改前一致）；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟。上传清单（与续批四十一至五十六合并去重）：FilmCamera/CameraTypes.swift、FilmFilterEngine.swift、TextureRefiner.swift、CameraView.swift + 根目录 CHANGELOG-detail.md。真机验：哈苏/5s 逆光高光不死白偏紫、理光正片天空渐变无色带、诺基亚暗部不脏灰、富士 NN 不蒙雾、切原生/油润/胶片无残留强度颗粒、连拍 10 张保存不卡快门且发热时排队不丢图、重风格满强度导出为 SDR 不光晕、中强度 HDR 仍亮。
+
+## 续批五十八（2026-12-28 颗粒/暗角按机身物理底子默认，未发）
+- 表值（CameraTypes FilmStock.grain/vignette，语义改「默认是否启用+量」）：诺基亚 808 浓郁/自然 颗粒 0、暗角 0（大底高解析不铺颗粒抹脏）；哈苏 X2D HNCS/人像 0/0（中画幅靠影调肤色）；华为 P9 徕卡标准颗粒 0/暗角 0.12、鲜艳 0/0.14（干净底子只留极轻暗角）；iPhone 5s 古早微暖 0.06/0.14、清透日常 0.12/0.10（老机极轻）；理光 GR 正片 0.16/0.16、负片 0.24/0.22（街拍机默认带亮度门控颗粒）；富士 CC 0.14/0.16、CN 0.18/0.14、NN 0.10/0.12（胶片底子）。导入 LUT 未知底子 0/0。
+- 语义接线（CameraTypes 新增 FilmAdjustments.applyStockDefaults）：切风格（CameraView stock 变化、从原生/油润切回胶片、EditView 换风格与重置参数）把机型默认写入 adj.grain/grainEnabled/grainSize/adj.vignette；已在胶片内重复点胶片不重置，保留用户滑杆。FilmAdjustments/clearFilmResidue/sanitized 的 grain、vignette 基线由 0.35/0.04 改 0/0（adj=0 即关，初始诺基亚默认与 adj 基线一致）。
+- 引擎只认 adj（FilmFilterEngine）：颗粒去掉机型权重（旧 0.35+stock.grain×1.8）与 texture==.grain 门控，grainAmount=adj.grainEnabled ? adj.grain×0.9 : 0，默认颗粒可与标准/柔肤/光晕共存，亮度门控核与长边/1800 缩放不变；暗角去掉机型基准×0.30 叠加，effectiveVignette=adj.vignette，关暗角不动外层锚点与 LUT。缩略图/样片 adj 颗粒关+暗角 0 口径不变（复核仍全关）。
+- 滑杆可关可开：质感颗粒滑杆（拍摄/编辑共用 TextureControlsView）setter 同步 grainEnabled=值>0.001，拉到 0 关、拉起开，干净机选颗粒档仍按原逻辑开到 0.5 手动量；暗角滑杆在编辑调整页（拍摄页本无暗角滑杆，未新增 UI），拉到 0 关、拉起开。
+- 自检：13 个 Swift 文件花括号全配平（FilmFilterEngine 圆括号差为既有字符串内容）；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟。上传清单（与续批四十一至五十七合并去重）：FilmCamera/CameraTypes.swift、FilmFilterEngine.swift、CameraView.swift、EditView.swift、GlassComponents.swift + 根目录 CHANGELOG-detail.md。真机验：诺基亚/哈苏成片无颗粒无暗角、P9 无颗粒极轻暗角、理光/富士默认颗粒暗角可见且滑杆拉 0 全关、干净机手动开颗粒有效、切原生/油润再切回胶片默认恢复、胶片内关颗粒后重复点胶片不被重置。
+
+## 续批五十九（2026-12-28 最小改动先止血：十三款默认分档+gain map 告警守门，未发）
+- FilmStock 默认值按机格拆分（CameraTypes，强度/颗粒/暗角）：哈苏 HNCS 0.46/0/0、人像 0.48/0/0（降强度+既有高光软肩倍率保肤色亮部，堵 17% 高光裁切）；富士 NN 0.50/0.10/0（先清灰雾再分色，黑位锚定不变）；诺基亚浓郁 0.62/0/0、自然 0.58/0/0（暗部去色度不变，收浓灰偏）；华为 P9 标准 0.54/0/0、鲜艳 0.58/0/0（暗角默认改 0，保德味干净，滑杆可手动开）；iPhone 5s 古早 0.60/0.06/0.12、清透 0.56/0.12/0；理光正片 0.64/0.16/0.14、负片 0.58/0.24/0.12（外层 contrast 回拨口径不变防灰阶跳）；富士 CC 0.60/0.14/0、CN 0.58/0.18/0。十三款不再全守强度 0.64-0.68；.cube 主干与外层锚点不动，颗粒/暗角仍切风格写入 adj、滑杆拉 0 即关。
+- 管线顺序复核（FilmFilterEngine，未改顺序）：process 入口 sanitized 后原片/油润硬分流 processOriginal 并清残留；预览进色彩映射前降采样至 960 宽、成片全分辨率；CIContext workingFormat RGBAh 半浮点；cubeLUT 路径先 applyPreLUTShoulder 软肩再查 33^3 .cube，再外层锚点/强度混合/守护/分区；颗粒 grain=0 或未启用时 grainAmount=0 跳过 pass、暗角 vignette=0 时 effectiveVignette=0 跳过 pass，非零颗粒亮度门控+长边/1800 缩放不变；CubeLUT 常驻缓存维度/长度/NaN-Inf 校验与坏表退原图+单行日志不变；暗角开关只改 adj.vignette 权重，不重置强度/锚点/LUT。
+- HDR gain map 告警守门收紧（FilmFilterEngine 新增 warningGainDowngradeStocks）：哈苏 HNCS、理光正片、诺基亚浓、富士 NN 四告警预设强度 >0.58 时 renderHEIFData 显式降级纯 SDR 并记单行日志（调用方回退静图不丢图）；既有重风格 >=0.75、任意胶片 >=0.85 降级保留。默认强度下哈苏 0.46/NN 0.50 保留 HDR 补偿，诺基亚浓 0.62/理光正片 0.64 默认降级 SDR，防 EDR 提亮放大裁切/灰阶跳/灰偏。
+- 自检：十三款表值脚本核对与目标表一致；13 个 Swift 文件花括号全配平（FilmFilterEngine 圆括号差为既有字符串内容）；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟。上传清单（与续批四十一至五十八合并去重）：FilmCamera/CameraTypes.swift、FilmFilterEngine.swift + 根目录 CHANGELOG-detail.md。真机验：哈苏逆光肤色不死白、理光正片天空无色带、富士 NN 不蒙雾、诺基亚暗部不脏绿、P9/富士无默认暗角、理光/5s 古早颗粒暗角可见且可关、诺基亚浓/理光正片默认导出 SDR 无光晕而哈苏/NN 默认 HDR 仍亮。
+
+## 续批六十（2026-12-28 六机型真实色彩逻辑对齐，未发）
+- LUT 前色彩核（TextureRefiner 新增 preLUTColorKernel/applyPreLUTColor，FilmFilterEngine 在高光软肩后、.cube 查表前调用，预览/成片同参）：肤色保护与高光软肩统一放 LUT 前——肤色区（r>g>b 中等色度中高亮）先进安全区收过量色度，强性格预设不先崩脸，辨识度靠色相分裂方向不靠谁更灰更糊。FilmStock 新增六字段 skinProtect/warmMidHigh/redYellowCap/separation/midContrast/fogClear（默认肤色保护 0.35 中等兜底、其余 0 恒等，导入 LUT 只吃中等肤色保护）。
+- 诺基亚 808：暗部去色度自 LUT 后锚点核前移 LUT 前（阴影杂色不进查表放大，浓郁 shadowChroma 0.5/自然 0.3 量不变，LUT 后锚点核只留黑位锚定防双叠）；墨绿深蔚靠 separation 0.45 青绿/深蓝中等色度分离（自然 0.25），不整块黑绿。
+- 哈苏 X2D 低侵略性：skinProtect HNCS 0.85/人像 0.95 全场最高，外层饱和再收（HNCS 1.01→1.0、人像 1.0→0.99），配合既有软肩倍率 1.7/1.6 与低默认强度，脸颊不死白不发绿；干净肤色准比 HNCS 更克制（饱和更低、肤色保护更高）。
+- iPhone 5s 暖偏只给中高亮：warmMidHigh 古早 0.7/清透 0.3，暖意集中中亮部琥珀区、阴影保留克制灰底不染黄；古早另 redYellowCap 0.3 防暖溢出，高光硬切仍靠软肩倍率 1.5/1.4 早收口。
+- 理光拆反差：正片外层 contrast 1.06→1.03、saturation 1.04→1.03，拆出 midContrast 0.55 受控中间调反差（高光/阴影两端不参与），陡 S 线不撕灰阶、天空渐变保连续；负片 midContrast 0.25+skinProtect 0.5，色相骨架与正片拉开不只靠颗粒，阴影呼吸感（抬黑曲线+黑位锚定 0.2）不变。
+- 富士：NN fogClear 0.6 中灰清雾（绕 0.42 轻展开）+warmMidHigh 0.35 琥珀高光+redYellowCap 0.35，黑位锚定 0.6 LUT 后收尾不变，先清雾再分色不与 CC 撞脸；CN redYellowCap 0.7 近景人像收红黄溢出、外层饱和 1.02→1.0、warmMidHigh 0.25，青绿阴影分色不动；CC fogClear 0.2 轻清灰保冷灰纪实通透。
+- 华为 P9 分离不靠饱和：标准 saturation 1.02→1.0/contrast 1.05→1.04+separation 0.45，鲜艳 saturation 1.04→1.01/contrast 1.06→1.04+separation 0.7+midContrast 0.2——红绿蓝分离度与微对比撑德味张力，不无脑拉全局饱和，中性灰与暗部密度守住不与哈苏撞脸。
+- 未动：.cube 本体、默认强度/颗粒/暗角分档、油润/原生硬旁路、gain map 守门、强度混合公式。自检：13 个 Swift 文件花括号全配平（FilmFilterEngine 圆括号差为既有字符串内容）；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟。上传清单（与续批四十一至五十九合并去重）：FilmCamera/CameraTypes.swift、FilmFilterEngine.swift、TextureRefiner.swift + 根目录 CHANGELOG-detail.md。真机验：哈苏逆光人像脸颊不死白不发绿、诺基亚树影水面绿蓝有层次暗部不脏、5s 古早阴影不发黄、理光正片天空无色带、富士 NN 不蒙雾且与 CC 分得开、CN 近景人脸不红黄溢出、P9 鲜艳分离强但不廉价艳、哈苏标准与 P9 标准盲测分得开。
+
+## 续批六十一（2026-12-28 预览克制档，未发）
+- 预览强度衰减（CameraTypes LumenConstants 新增 previewStrengthFactor 0.8/previewAggressiveStrengthFactor 0.75/previewShadowChromaFloor 0.35 单源；FilmFilterEngine 新增 previewAggressiveStocks 理光正片/诺基亚浓郁）：processImpl 强度混合前 uiStrength 预览乘系数只做风格定调不吃成片满血，守护/影调分区量随 effectiveStrength 同步收；用户对比/饱和微调偏离量预览同乘 0.8。成片强度/微调原量不变，预览与成片差为合理收口（成片多解析力与终版量）。
+- 预览颗粒/暗角复核全关（既有口径确认）：颗粒 grainAmount 预览恒 0、暗角/halation/漏光/质感/微反差均 !preview 门控，暗光取景不叠噪糊阴影；成片颗粒亮度门控+长边/1800 缩放、暗角只认 adj 不变。
+- 防糊闸前置（FilmFilterEngine/TextureRefiner）：预览进 33^3 .cube 前高光软肩倍率 ×1.15（函数封顶 2.0，逆光灯牌不炸死白/发紫）；applyPreLUTColor 新增 previewShadowChroma 参数，预览全机型暗部去色度下限 0.35（max(机型表值,下限)，诺基亚表值 0.5/0.3 不被拉低），成片传 0 只认表值。中间缓冲 RGBAh 半浮点复核不变，软肩→LUT→混合不转 8-bit。
+- 胶片预览去 HDR 提亮（CameraView）：hdrHighlightBoost 与扩展色域 layer/render colorspace 只留视频直通与原生/油润（originalMode，保 Fu 原生预览亮堂口径）；模拟相机胶片预览按 SDR sRGB 受控动态范围看准肤色/边缘，不用 gain map 逻辑二次拔高，成片落盘再走 gain map 守门。apply() 增 originalMode 翻转判定同步切 layer colorspace 防残留。
+- 切档无残留（CameraView）：参数快照原子替换+paramsVersion 强制重绘既有机制复核（stock/adj/cubeLUT 同锁同快照，上一帧 adj 不串下一帧）；draw 检出 stock 变化时 clearPreviewMask 清光圈预览掩膜缓存。不做交叉淡化过渡（淡化本身即残影/糊）。
+- 未动：.cube 本体、成片管线量、油润/原生硬旁路、默认强度/颗粒/暗角分档、gain map 守门。自检：13 个 Swift 文件花括号全配平（FilmFilterEngine 圆括号差为既有字符串内容）；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传，等 Fu 说发再冒烟。上传清单（与续批四十一至六十合并去重）：FilmCamera/CameraTypes.swift、FilmFilterEngine.swift、TextureRefiner.swift、CameraView.swift + 根目录 CHANGELOG-detail.md。真机验：理光正片/富士 CN 取景红黄边缘不溢色成块、窗边灯牌亮部有过渡阴影有轮廓、预览与成片饱和差可接受且切档不掉帧无残影、原生/油润预览仍亮堂、胶片预览不再过艳糊成一坨。
