@@ -2,7 +2,7 @@
 """LUT 单一真源 + 质量校验（CI 护栏）。
 
 硬失败（exit 1）：
-- FilmStock.swift 的 cubeName 清单与 FilmCamera/LUTs/ 文件不一一对应
+- CameraTypes.swift 的 cubeName 清单与 FilmCamera/LUTs/ 文件不一一对应
 - 格式非法、数据行数 != size^3、NaN/Inf、数值越界 [0,1]（容差 1e-4）
 - DOMAIN 不是 0..1（管线按 sRGB 0..1 采样，声明不符会整体偏色）
 - 灰阶轴亮度明显倒退（>0.002）或单步跳变 >0.10（渐变断层/色带）
@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-STOCK = ROOT / "FilmCamera" / "FilmStock.swift"
+STOCK = ROOT / "FilmCamera" / "CameraTypes.swift"
 LUT_DIR = ROOT / "FilmCamera" / "LUTs"
 
 RANGE_TOL = 1e-4

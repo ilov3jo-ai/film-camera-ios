@@ -30,6 +30,7 @@ import argparse
 import copy
 import math
 import os
+import re
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -62,11 +63,16 @@ def rgb_to_hsv(rgb):
     h[m] = (60.0 * ((b - r) / safe_diff) + 120.0)[m]
     m = nz & (mx == b)
     h[m] = (60.0 * ((r - g) / safe_diff) + 240.0)[m]
-    s = np.where(np.abs(mx) > 1e-12, diff / np.where(mx == 0, 1, mx), 0.0)
-    return h % 360.0, s, mx
+    # mx<=0（矩阵串扰极端色块）时饱和定义为 0，防负饱和/
+    # 除零；正常像素与旧公式一致，不改色彩。
+    s = np.where(mx > 1e-12, diff / np.where(mx > 1e-12, mx, 1.0), 0.0)
+    return h % 360.0, np.clip(s, 0.0, 1.0), mx
 
 
 def hsv_to_rgb(h, s, v):
+    # s 钳 [0,1] 防极端色块色相跳变；v 不钳（>1 交曲线/
+    # 末端 clip，与旧管线一致，不改色彩）。
+    s = np.clip(s, 0.0, 1.0)
     h = np.mod(h, 360.0) / 60.0
     i = np.floor(h).astype(int) % 6
     f = h - np.floor(h)
@@ -279,14 +285,15 @@ def nokia808_strong():
 
 
 def nokia808_natural():
-    """808 自然：中性偏暖、绿只微青、对比柔，与浓款方向/影调都不同。"""
+    """808 自然：中性偏暖、绿微青、对比柔（续批二十一与
+    5s 清透冷净/HNCS 冷净拉开：暖白平衡+绿饱和略提）。"""
     return Transform(
-        wb=(1.01, 1.0, 0.99),
+        wb=(1.025, 1.0, 0.975),
         bands=[
             Band(0,   38, dhue=+2,  sat=1.02, val=0.94),
             Band(38,  38, dhue=+2,  sat=0.98, val=1.01),
             Band(62,  30, dhue=-2,  sat=0.98, val=1.02),
-            Band(108, 50, dhue=+10, sat=1.18, val=0.86),
+            Band(108, 50, dhue=+14, sat=1.26, val=0.84),
             Band(185, 36, dhue=+2,  sat=1.08, val=1.00),
             Band(218, 48, dhue=+2,  sat=1.18, val=1.02),
             Band(300, 45, dhue=0,   sat=1.00, val=1.00),
@@ -307,14 +314,14 @@ def hasselblad_hncs():
             Band(0,   40, dhue=-4,  sat=1.02, val=0.92),
             Band(30,  35, dhue=-4,  sat=0.78, val=1.04),   # 橙退（肤色净）
             Band(55,  35, dhue=-6,  sat=0.80, val=1.04),
-            Band(110, 55, dhue=+18, sat=1.14, val=0.90),
+            Band(110, 55, dhue=+10, sat=1.10, val=0.92),
             Band(185, 40, dhue=+8,  sat=1.08, val=1.00),
             Band(218, 50, dhue=-6,  sat=1.36, val=1.02),   # 蓝蔚蓝（往紫蓝）
             Band(280, 45, dhue=0,   sat=1.10, val=1.02),
         ],
         vibrance=0.06,
         curve=Curve(k=0.20, hi_thresh=0.72, hi_factor=0.80,
-                    black_lift=0.024, gain=1.06),
+                    black_lift=0.032, gain=1.08),
         split_shadow=(-0.006, +0.002, +0.010),
         split_highlight=(+0.004, +0.002, -0.004),
     )
@@ -351,8 +358,8 @@ def iphone5s_vintage():
             Band(30,  40, dhue=+4,  sat=1.00, val=1.05),
             Band(55,  40, dhue=-8,  sat=0.94, val=1.04),
             Band(95,  65, dhue=-9,  sat=0.82, val=1.10),   # 绿微黄绿
-            Band(185, 45, dhue=-8,  sat=1.10, val=0.98),   # 青往绿青
-            Band(215, 60, dhue=-10, sat=1.45, val=0.82),   # 蓝往青跳
+            Band(185, 45, dhue=-4, sat=1.06, val=0.98),   # 青微绿（续批二十一回收）
+            Band(215, 60, dhue=-4, sat=1.34, val=0.86),   # 蓝微青（旧 -20° 实测过青）
             Band(280, 50, dhue=+6,  sat=0.88, val=1.02),
         ],
         global_sat=0.95,
@@ -364,20 +371,21 @@ def iphone5s_vintage():
 
 
 def iphone5s_clear():
-    """5s 清透：冷净、低饱和、黑位不抬，与古早暖褪拉开。"""
+    """5s 清透：冷净、低饱和、黑位不抬（续批二十一与
+    808 自然暖/HNCS 净拉开：更冷白平衡+蓝饱和略提）。"""
     return Transform(
-        wb=(0.99, 1.0, 1.04),
+        wb=(0.975, 1.0, 1.055),
         bands=[
             Band(0,   45, dhue=+2,  sat=0.94, val=1.02),
             Band(30,  40, dhue=0,   sat=0.90, val=1.03),
             Band(55,  40, dhue=-4,  sat=0.90, val=1.02),
             Band(95,  60, dhue=-6,  sat=0.88, val=1.04),
             Band(185, 45, dhue=+4,  sat=1.06, val=1.00),
-            Band(215, 55, dhue=-10, sat=1.26, val=0.92),
+            Band(215, 55, dhue=-8, sat=1.34, val=0.90),
             Band(280, 50, dhue=0,   sat=0.92, val=1.00),
         ],
         global_sat=0.96,
-        curve=Curve(k=0.18, black_lift=0.002, gain=1.005,
+        curve=Curve(k=0.23, black_lift=0.002, gain=1.005,
                     hi_thresh=0.80, hi_factor=0.86),
         split_shadow=(-0.008, +0.002, +0.012),
         split_highlight=(-0.004, 0.0, +0.008),
@@ -423,13 +431,14 @@ def fuji_cc_increment():
 
 
 def fuji_cn_increment():
-    """CN 增量（叠 Provia）：绿墨青 +26°、影青、高光暖、强 S。"""
+    """CN 增量（叠 Provia）：绿墨青（续批二十一 +26->+13，
+    实测绿 +32° 过青）、影青、高光暖、强 S。"""
     return Transform(
         bands=[
             Band(0,  38, dhue=+8, sat=1.02, val=0.94),
             Band(30,  32, dhue=-2, sat=0.80, val=1.00),
             Band(55,  28, dhue=-4, sat=0.66, val=1.02),
-            Band(105, 50, dhue=+26, sat=0.86, val=0.94),
+            Band(105, 50, dhue=+13, sat=0.90, val=0.94),
             Band(185, 38, dhue=+10, sat=1.00, val=0.96),
             Band(218, 48, dhue=+2, sat=0.96, val=0.96),
             Band(300, 42, dhue=0,  sat=0.92, val=0.97),
@@ -467,8 +476,12 @@ def huawei_p9_leica(vivid=False):
         wb=(0.975, 1.0, 1.045),
         matrix=((1.03, -0.01, -0.01), (0.00, 1.01, -0.01), (-0.01, -0.02, 1.04)),
         bands=[
-            Band(0,   38, dhue=-4,  sat=1.30, val=0.80),   # 红扎实深沉
-            Band(30,  34, dhue=-2,  sat=0.90, val=1.00),
+            # 鲜艳续批二十一：红/橙饱和再提、明度回收少死黑；
+            # 标准档参数不变（德味深沉保留）
+            Band(0,   38, dhue=-4,  sat=1.42 if vivid else 1.30,
+                 val=0.87 if vivid else 0.80),
+            Band(30,  34, dhue=-2,  sat=1.06 if vivid else 0.90,
+                 val=1.02 if vivid else 1.00),
             Band(55,  30, dhue=-5,  sat=0.98, val=0.98),
             Band(105, 50, dhue=+16, sat=1.30, val=0.66),   # 绿沉下去
             Band(185, 38, dhue=+6,  sat=1.16, val=0.90),
@@ -477,7 +490,8 @@ def huawei_p9_leica(vivid=False):
         ],
         vibrance=0.22 if vivid else 0.10,
         global_sat=1.08 if vivid else 0.95,
-        curve=Curve(k=0.38 if vivid else 0.46, hi_thresh=0.82, hi_factor=0.84),  # 深暗部+高光滚降
+        curve=Curve(k=0.30 if vivid else 0.46, hi_thresh=0.82, hi_factor=0.84,
+                    black_lift=0.014 if vivid else 0.0),  # 鲜艳少死黑
         split_shadow=(-0.010, -0.006, +0.040),             # 影蓝紫（德味）
         split_highlight=(+0.038, +0.012, -0.030),          # 高光橙黄（德味）
     )
@@ -597,13 +611,13 @@ def build_luts():
 
 # ---------------------------------------------------------------- 烘焙
 
-def bake(name, title, fn):
+def bake(name, title, fn, lut_dir=LUT_DIR):
     axis = np.linspace(0.0, 1.0, SIZE)
     # 标准 .cube 顺序：for b, for g, for r（r 变化最快）
     bb, gg, rr = np.meshgrid(axis, axis, axis, indexing="ij")
     grid = np.stack([rr.ravel(), gg.ravel(), bb.ravel()], axis=1)
     out = np.clip(fn(grid), 0.0, 1.0)
-    path = os.path.join(LUT_DIR, name + ".cube")
+    path = os.path.join(lut_dir, name + ".cube")
     with open(path, "w") as fh:
         fh.write(f'TITLE "{title}"\n')
         fh.write(f"LUT_3D_SIZE {SIZE}\n")
@@ -618,19 +632,51 @@ def bake(name, title, fn):
 # ---------------------------------------------------------------- 验证
 
 def load_cube(path):
+    """读 .cube 并严格校验：尺寸/行数/DOMAIN/有限值，
+    异常抛带路径的 ValueError（旧版裸 assert 难定位）。"""
     data = []
     size = None
-    with open(path) as fh:
-        for line in fh:
-            line = line.strip()
+    domain_min = np.zeros(3)
+    domain_max = np.ones(3)
+    with open(path, encoding="utf-8") as fh:
+        for lineno, raw in enumerate(fh, 1):
+            line = raw.strip()
             if not line or line.startswith("#"):
                 continue
-            if line.startswith("LUT_3D_SIZE"):
-                size = int(line.split()[-1])
-            elif line[0].isdigit() or line[0] in "+-.":
-                data.append([float(x) for x in line.split()[:3]])
-    arr = np.array(data)
-    assert size == SIZE and len(arr) == SIZE ** 3, (path, size, len(arr))
+            try:
+                if line.startswith("LUT_3D_SIZE"):
+                    if size is not None:
+                        raise ValueError("LUT_3D_SIZE 重复")
+                    size = int(line.split()[-1])
+                elif line.startswith("DOMAIN_MIN"):
+                    domain_min = np.array(
+                        [float(v) for v in line.split()[1:4]])
+                    if len(domain_min) != 3:
+                        raise ValueError("DOMAIN_MIN 须 3 个数")
+                elif line.startswith("DOMAIN_MAX"):
+                    domain_max = np.array(
+                        [float(v) for v in line.split()[1:4]])
+                    if len(domain_max) != 3:
+                        raise ValueError("DOMAIN_MAX 须 3 个数")
+                elif line[0].isdigit() or line[0] in "+-.":
+                    parts = line.split()
+                    if len(parts) != 3:
+                        raise ValueError(f"数据行须 3 列，实际 {len(parts)}")
+                    data.append([float(x) for x in parts])
+            except ValueError as exc:
+                raise ValueError(f"{path}:{lineno}: {exc}") from exc
+    if size != SIZE:
+        raise ValueError(f"{path}: 期望 LUT_3D_SIZE {SIZE}，实际 {size}")
+    if len(data) != SIZE ** 3:
+        raise ValueError(
+            f"{path}: 期望 {SIZE ** 3} 行数据，实际 {len(data)}")
+    if not (np.allclose(domain_min, 0.0)
+            and np.allclose(domain_max, 1.0)):
+        raise ValueError(
+            f"{path}: 不支持的 DOMAIN {domain_min}..{domain_max}")
+    arr = np.array(data, dtype=np.float64)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"{path}: 数据含 NaN/Inf")
     return arr.reshape(SIZE, SIZE, SIZE, 3)   # [b, g, r]
 
 
@@ -738,12 +784,44 @@ def to_lab(rgb):
                      200 * (f[..., 1] - f[..., 2])], axis=-1)
 
 
-def check():
+def verify_defaults_sync():
+    """DEFAULTS 与 FilmStock.defaultStrength 单一数据源校验：
+    解析 Swift 源码 cubeName/defaultStrength 对，漂移即报错，
+    防改一处漏一处导致对比图与 App 默认强度对不上。"""
+    swift = os.path.join(ROOT, "FilmCamera", "CameraTypes.swift")
+    with open(swift, encoding="utf-8") as fh:
+        text = fh.read()
+    found = {name: float(value) for name, value in re.findall(
+        r'cubeName:\s*"(\w+)",\s*defaultStrength:\s*([0-9.]+)', text)}
+    if found != DEFAULTS:
+        raise ValueError(
+            f"DEFAULTS 与 FilmStock.defaultStrength 不一致: "
+            f"swift={found} bake={DEFAULTS}")
+    print("DEFAULTS 与 FilmStock.defaultStrength 一致（13 款）")
+
+
+def verify_ricoh_positive(lut):
+    """理光正片中性轴门禁：灰阶单调、中灰不异常抬升
+    （源拟合 LUT 曾 0.5->0.70 发灰过曝，校正后须守住）。"""
+    ramp = np.linspace(0.0, 1.0, 33)
+    probe = np.stack([ramp, ramp, ramp], axis=1).reshape(-1, 1, 3)
+    lum = luminance(apply_lut(lut, probe).reshape(-1, 3))
+    if np.any(np.diff(lum) < -0.005):
+        raise ValueError(f"RicohGRPositive 中性轴非单调: {lum}")
+    mid = float(lum[16])
+    if not 0.42 <= mid <= 0.62:
+        raise ValueError(f"RicohGRPositive 中灰异常: {mid:.3f}")
+    print(f"RicohGRPositive 中性轴单调，中灰 {mid:.3f}")
+
+
+def check(lut_dir=LUT_DIR, out_dir=None):
     import itertools
     from PIL import Image, ImageDraw, ImageFont
 
-    luts = {name: load_cube(os.path.join(LUT_DIR, name + ".cube"))
+    verify_defaults_sync()
+    luts = {name: load_cube(os.path.join(lut_dir, name + ".cube"))
             for name, _ in LABELS}
+    verify_ricoh_positive(luts["RicohGRPositive"])
     print("13 个 .cube 数据行校验通过：35937 行 (33^3)")
     probe = np.array([[[0.0, 0.0, 0.0], [0.5, 0.5, 0.5], [1.0, 1.0, 1.0]]])
     for name, label in LABELS:
@@ -809,8 +887,9 @@ def check():
                 draw.text((x + 12, y + 6), label, fill=(240, 240, 240),
                           font=font)
             print()
-        out_path = os.path.expanduser(
-            f"~/workspace/your_files/lumen-color-compare-{tag}.jpg")
+        out_path = os.path.join(
+            out_dir or os.path.expanduser("~/workspace/your_files"),
+            f"lumen-color-compare-{tag}.jpg")
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         sheet.save(out_path, quality=90)
         print(f"对比图 -> {out_path}  {sheet.size}")
@@ -819,14 +898,23 @@ def check():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--check", action="store_true", help="读回 .cube 按 App 管线套图验证并出对比图")
+    ap.add_argument("--check", action="store_true",
+                    help="读回 .cube 按 App 管线套图验证并出对比图")
+    ap.add_argument("--check-only", action="store_true",
+                    help="只验证现有 .cube，不重烘")
+    ap.add_argument("--lut-dir", default=LUT_DIR,
+                    help="LUT 输出/读取目录（默认 FilmCamera/LUTs）")
+    ap.add_argument("--out-dir", default=None,
+                    help="对比图输出目录（默认 ~/workspace/your_files）")
     args = ap.parse_args()
-    os.makedirs(LUT_DIR, exist_ok=True)
-    for name, (title, fn) in build_luts().items():
-        bake(name, title, fn)
-    if args.check:
+    verify_defaults_sync()
+    if not args.check_only:
+        os.makedirs(args.lut_dir, exist_ok=True)
+        for name, (title, fn) in build_luts().items():
+            bake(name, title, fn, lut_dir=args.lut_dir)
+    if args.check or args.check_only:
         print()
-        check()
+        check(lut_dir=args.lut_dir, out_dir=args.out_dir)
 
 
 if __name__ == "__main__":
