@@ -102,6 +102,12 @@ extension CameraManager {
     func captureLivePhoto() {
         guard isLiveMode, state == .running, !isCapturing,
               !isLiveSynthesizing else { return }
+        if isInterrupted {
+            onVideoMessage?("相机被系统打断，恢复后即可拍摄")
+            return
+        }
+        // Live 合成是重活，发热时与拍照同口径节流（续批五十五）
+        guard thermalCaptureGate() else { return }
         frameLock.lock(); let frame = lastFrame; frameLock.unlock()
         guard let frame else {
             onVideoMessage?("画面未就绪，请重试")
@@ -125,15 +131,10 @@ extension CameraManager {
             filterName: liveFilterName(),
             pixelSize: frame.extent.size, location: pressLocation)
         let pressTime = CACurrentMediaTime()
-        // 静图按下瞬间物化拷贝（GPT 审查 P0）：lastFrame
-        // 背靠像素缓冲池，延迟物化时缓冲可能已被回收复用
-        let stillCopy: CIImage = {
-            if let cg = FilmProcessor.shared.context
-                .createCGImage(frame, from: frame.extent) {
-                return CIImage(cgImage: cg)
-            }
-            return frame
-        }()
+        // 静图物化移 liveQueue（续批四十一）：主线程同步
+        // createCGImage 全尺寸帧内存尖峰+卡顿；CIImage
+        // 持有像素缓冲引用，延迟物化不会被池回收复用
+        let stillFrame = frame
         // 环形帧时间戳是采集时钟，与 CACurrentMediaTime 同源
         liveQueue.asyncAfter(deadline: .now() + 1.55) {
             // 快照冻结（数组拷贝，独立于环形缓冲后续写入），
@@ -150,6 +151,14 @@ extension CameraManager {
             self.liveRingGateLock.lock()
             self.liveSynthesizingGate = true
             self.liveRingGateLock.unlock()
+            let stillCopy: CIImage = {
+                if let cg = FilmProcessor.shared.context
+                    .createCGImage(stillFrame, from: stillFrame.extent) {
+                    return CIImage(cgImage: cg)
+                }
+                return stillFrame
+            }()
+            BootLog.write("live still materialized")
             self.synthesizeLiveClip(
                 frames: frames, audio: audio, pressTime: pressTime,
                 aspect: self.captureAspect, liveContentIdentifier: liveID,
@@ -379,7 +388,6 @@ extension CameraManager {
                 BootLog.write("live still-image-time append failed: \(String(describing: writer.error))")
             }
         }
-        metadataInput?.markAsFinished()
         let startTime = frames[0].time
         // 用 adaptor 自己的 pixelBufferPool（续批四十，
         // Apple 文档口径）：自建 pool 属性与 adaptor
@@ -421,17 +429,25 @@ extension CameraManager {
                   writer.status == .writing {
                 Thread.sleep(forTimeInterval: 0.005); waited += 1
             }
-            if writer.status == .writing {
+            // 未就绪绝不 append（续批四十一）：等满超时
+            // 仍未就绪时硬 append 会抛 ObjC 异常闪退，
+            // 宁丢一帧保合成
+            if writer.status == .writing,
+               videoInput.isReadyForMoreMediaData {
                 if adaptor.append(pixelBuffer,
                                   withPresentationTime: pts) {
                     appended += 1
                 } else {
                     BootLog.write("live video append failed: \(String(describing: writer.error))")
                 }
+            } else {
+                BootLog.write("live video frame dropped notReady status=\(writer.status.rawValue)")
             }
           }
         }
         videoInput.markAsFinished()
+        metadataInput?.markAsFinished()
+        BootLog.write("live video appended=\(appended)")
         if let audioInput {
             var lastAudioPTS = -1.0
             for item in audio {
@@ -472,7 +488,9 @@ extension CameraManager {
                     continue
                 }
                 let basePTS = max(0, item.time - startTime)
-                guard basePTS > lastAudioPTS else { continue }
+                // 与上一段音频尾部重叠也跳过，writer 对
+                // 音频时间重叠报错/异常
+                guard basePTS >= lastAudioPTS else { continue }
                 let shift = basePTS
                     - timings[0].presentationTimeStamp.seconds
                 for i in timings.indices {
@@ -484,7 +502,7 @@ extension CameraManager {
                     // 源样本 duration 可能 invalid，带进
                     // CreateCopy 后 append 抛异常
                     timings[i].duration = CMTime(
-                        seconds: Double(numSamples)
+                        seconds: 1.0
                             / max(liveAudioSampleRate, 8000),
                         preferredTimescale: 600)
                     timings[i].decodeTimeStamp = .invalid
@@ -508,11 +526,13 @@ extension CameraManager {
                 if writer.status == .writing,
                    audioInput.isReadyForMoreMediaData,
                    audioInput.append(copy) {
-                    lastAudioPTS = basePTS
+                    lastAudioPTS = basePTS + Double(numSamples)
+                        / max(liveAudioSampleRate, 8000)
                 }
             }
             audioInput.markAsFinished()
         }
+        BootLog.write("live audio done, finishing writer")
         writer.finishWriting {
             if writer.status == .failed {
                 BootLog.write("live writer failed: \(String(describing: writer.error))")

@@ -652,6 +652,9 @@ struct AlbumView: View {
             .padding(.top, 10).padding(.bottom, 12)
             .offset(y: albumPullOffset * 0.4)
         }
+        // 顶栏/多选底栏按钮组同一玻璃容器（续批四十八）；
+        // 网格缩略图不套玻璃，不受影响
+        .liquidGlassContainer(spacing: 8)
         .contentShape(Rectangle())
         .simultaneousGesture(albumPullDownGesture)
         .appAppearance()
@@ -741,7 +744,7 @@ struct AlbumView: View {
                     dismiss()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 15, weight: .bold)).foregroundStyle(Color.appPrimaryText)
+                        .appIcon(size: AppIcon.small).foregroundStyle(Color.appPrimaryText)
                         .frame(width: 38, height: 38)
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
@@ -760,7 +763,7 @@ struct AlbumView: View {
                             ProgressView().tint(Color.appPrimaryText)
                         } else {
                             Image(systemName: "square.and.arrow.down")
-                                .font(.system(size: 15, weight: .bold))
+                                .appIcon(size: AppIcon.small)
                                 .foregroundStyle(Color.appPrimaryText)
                         }
                     }
@@ -914,7 +917,7 @@ struct AlbumView: View {
             Spacer()
             VStack(spacing: 14) {
                 Image(systemName: "photo.on.rectangle.angled")
-                    .font(.system(size: 44, weight: .light))
+                    .font(.system(size: AppIcon.large, weight: .medium))
                     .foregroundStyle(Color.appPrimaryText.opacity(0.8))
                 Text("APP 相册还没有照片，拍一张会先存到这里")
                     .font(.subheadline).foregroundStyle(Color.appPrimaryText.opacity(0.85))
@@ -1022,15 +1025,21 @@ struct AlbumView: View {
                     }
                     guard dragSelecting else { return }
                 }
-                if let index = indexAt(value.location) {
+                // 同格内移动直接跳过：旧版每帧重建选中集
+                // + 两次 indexAt 全表扫，拖选越久越卡
+                if let index = indexAt(value.location),
+                   index != cellFrameBox.lastDragIndex {
+                    cellFrameBox.lastDragIndex = index
                     applyDragSelection(to: index)
+                    autoScrollIfNeeded(location: value.location,
+                                       index: index, proxy: proxy)
                 }
-                autoScrollIfNeeded(location: value.location, proxy: proxy)
             }
             .onEnded { _ in
                 if dragSelecting {
                     suppressTapUntil = Date().addingTimeInterval(0.35)
                 }
+                cellFrameBox.lastDragIndex = nil
                 dragSelecting = false
                 dragAnchorIndex = nil
                 dragTouchStartTime = nil
@@ -1046,6 +1055,7 @@ struct AlbumView: View {
         }
         dragSelecting = true
         isSelecting = true
+        cellFrameBox.lastDragIndex = index
         dragAnchorIndex = index
         dragSelectMode = !selectedPaths.contains(items[index].path)
         dragBaseSelection = selectedPaths
@@ -1054,15 +1064,13 @@ struct AlbumView: View {
     }
 
     private func indexAt(_ point: CGPoint) -> Int? {
-        // frame 表在网格坐标系；找不到精确格子时取最近中心
-        if let hit = cellFrameBox.frames.first(where: { $0.value.contains(point) }),
-           let index = items.firstIndex(where: { $0.path == hit.key }) {
-            return index
-        }
+        // frame 表在网格坐标系；单趟扫：命中直接返，
+        // 否则取最近中心（下标走 pathIndex 映射不线性找）
         var best: (Int, CGFloat)?
         for (path, frame) in cellFrameBox.frames {
-            guard let index = items.firstIndex(where: { $0.path == path })
-            else { continue }
+            guard let index = cellFrameBox.pathIndex[path],
+                  items.indices.contains(index) else { continue }
+            if frame.contains(point) { return index }
             let dx = frame.midX - point.x, dy = frame.midY - point.y
             let dist = dx * dx + dy * dy
             if best == nil || dist < best!.1 { best = (index, dist) }
@@ -1084,14 +1092,17 @@ struct AlbumView: View {
         }
     }
 
-    private func autoScrollIfNeeded(location: CGPoint,
+    private func autoScrollIfNeeded(location: CGPoint, index: Int,
                                     proxy: ScrollViewProxy) {
         // 近上下边缘滚到当前拖选端点行，拖选可跨屏
-        guard let index = indexAt(location),
-              items.indices.contains(index) else { return }
-        let frames = cellFrameBox.frames.values
-        guard let minY = frames.map(\.minY).min(),
-              let maxY = frames.map(\.maxY).max() else { return }
+        guard items.indices.contains(index) else { return }
+        var minY = CGFloat.greatestFiniteMagnitude
+        var maxY = -CGFloat.greatestFiniteMagnitude
+        for frame in cellFrameBox.frames.values {
+            if frame.minY < minY { minY = frame.minY }
+            if frame.maxY > maxY { maxY = frame.maxY }
+        }
+        guard minY <= maxY else { return }
         if location.y < minY + 70 {
             withAnimation(.easeOut(duration: 0.25)) {
                 proxy.scrollTo(items[index].path, anchor: .top)
@@ -1194,6 +1205,9 @@ struct AlbumView: View {
         }.value
         // 列表没变不赋值：从看图/编辑返回时免整页重算
         if fetched != items { items = fetched }
+        cellFrameBox.pathIndex = Dictionary(
+            uniqueKeysWithValues: fetched.enumerated()
+                .map { ($0.element.path, $0.offset) })
         if isLoading { isLoading = false }
         // 刷新后清掉已不存在的选中项；相册空了自动退出多选
         let fetchedPaths = Set(fetched.map(\.path))
@@ -1212,6 +1226,11 @@ struct AlbumView: View {
         openingURL = url
         toast = nil
         Task.detached(priority: .userInitiated) {
+            // 读文件/解码/EXIF 解析/景深 sidecar 全在后台
+            // （续批五十二）：旧版在主线程解析元数据且
+            // DepthSidecar.load 连读五次同一 JSON（每次
+            // 读文件+解码+PNG 转 CIImage），点编辑卡一下；
+            // 现在只读一次，主线程只组装 CapturedPhoto
             let data = try? Data(contentsOf: url)
             let base = url.deletingPathExtension()
             let rawURL = base.appendingPathExtension("DNG")
@@ -1225,11 +1244,24 @@ struct AlbumView: View {
                     liveCopy = copy
                 }
             }
+            let ci = data.flatMap {
+                CIImage(data: $0,
+                        options: [.applyOrientationProperty: true])
+            }
+            let albumMetadata = data.flatMap {
+                PhotoSaver.imageProperties(from: $0)
+            } ?? [:]
+            let location = data.flatMap {
+                PhotoSaver.gpsLocation(from: $0)
+            }
+            let liveID = PhotoSaver.liveIdentifier(
+                fromMetadata: albumMetadata)
+            let sidecar = DepthSidecar.load(forAlbumURL: url)
+            let depthImage = sidecar?.depthImage
+            let matteImage = sidecar?.matteImage
             await MainActor.run {
                 openingURL = nil
-                guard let data,
-                      let ci = CIImage(data: data,
-                                       options: [.applyOrientationProperty: true]) else {
+                guard let data, let ci else {
                     // 读图失败：live-edit- 临时副本即刻清理，
                     // 不等 clearCache（P0 临时文件泄漏）
                     if let liveCopy {
@@ -1241,8 +1273,6 @@ struct AlbumView: View {
                 let isRaw = rawData != nil
                     || (data.count > 4 && (data[0] == 0x49 && data[1] == 0x49
                                            || data[0] == 0x4D && data[1] == 0x4D))
-                let albumMetadata =
-                    PhotoSaver.imageProperties(from: data) ?? [:]
                 editingCapture = CapturedPhoto(
                     orientedImage: ci,
                     rawData: rawData,
@@ -1250,25 +1280,19 @@ struct AlbumView: View {
                     size: ci.extent.size,
                     isRAW: isRaw,
                     // 原图 EXIF GPS 读回，编辑保存时写回新成片
-                    location: PhotoSaver.gpsLocation(from: data),
+                    location: location,
                     // 原图相机/镜头参数读回，编辑保存不丢
                     metadata: albumMetadata,
                     originalData: data,
                     originalDataIsDisplayReady: true,
                     // Live 配对标识从原图 MakerApple 17 读回，
                     // 编辑保存写回静图与配对视频保持一致
-                    focusPoint: DepthSidecar.load(forAlbumURL: url)?
-                        .focusPoint,
-                    liveContentIdentifier: PhotoSaver.liveIdentifier(
-                        fromMetadata: albumMetadata),
-                    depthImage: DepthSidecar.load(forAlbumURL: url)?
-                        .depthImage,
-                    matteImage: DepthSidecar.load(forAlbumURL: url)?
-                        .matteImage,
-                    apertureValue: DepthSidecar.load(forAlbumURL: url)?
-                        .aperture ?? 16,
-                    sidecarOriginalData: DepthSidecar.load(
-                        forAlbumURL: url)?.originalData)
+                    focusPoint: sidecar?.focusPoint,
+                    liveContentIdentifier: liveID,
+                    depthImage: depthImage,
+                    matteImage: matteImage,
+                    apertureValue: sidecar?.aperture ?? 16,
+                    sidecarOriginalData: sidecar?.originalData)
             }
         }
     }
@@ -1392,6 +1416,12 @@ private final class AlbumScrollBox {
 /// 格子 frame 表引用盒子（赋值不触发 SwiftUI 刷新，见 AlbumView）
 private final class AlbumCellFrameBox {
     var frames: [String: CGRect] = [:]
+    /// path -> items 下标（续批五十二）：indexAt 旧版对
+    /// 每个可见格子 firstIndex 线性找下标，拖选每帧
+    /// O(格子×总数)；映射随 load() 更新，查找 O(格子)
+    var pathIndex: [String: Int] = [:]
+    /// 拖选上次已应用的格子：同格内移动不重复建选中集
+    var lastDragIndex: Int?
 }
 
 /// 相册网格滚动偏移上报（下拉返回判断是否位于顶部）
@@ -1419,7 +1449,12 @@ private struct PhotoViewerView: View {
     var onEdit: (URL) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var currentIndex: Int
-    @State private var currentID: String?
+    /// 自定义分页拖动量/轴锁定（续批四十一）：ScrollView
+    /// 分页被页内手势+chrome 覆盖层抢走，真机左右滑不动，
+    /// 改父级 DragGesture 手工分页，横滑必达
+    @State private var pageDragX: CGFloat = 0
+    @State private var pageDragAxis: Int = 0 // 0未定 1横 2竖
+    @State private var pageSwipeUpFired = false
     /// 当前正放大（>1 倍）的页下标：非 nil 时锁定 TabView 分页，
     /// 放大平移绝不误切到下一张
     @State private var zoomedIndex: Int?
@@ -1438,8 +1473,6 @@ private struct PhotoViewerView: View {
         let start = urls.isEmpty ? 0
             : min(max(initialIndex, 0), urls.count - 1)
         _currentIndex = State(initialValue: start)
-        _currentID = State(initialValue: urls.indices.contains(start)
-                           ? urls[start].path : nil)
     }
 
     private var currentURL: URL? {
@@ -1450,51 +1483,50 @@ private struct PhotoViewerView: View {
         ZStack {
             Color.black.opacity(1 - min(dismissOffset / 420, 0.45))
                 .ignoresSafeArea()
-            // 原生横向分页 ScrollView：旧 TabView 分页被单页
-            // DragGesture/全屏 chrome 抢手势，真机左右滑不动。
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 0) {
-                    ForEach(Array(urls.enumerated()), id: \.element.path) { index, url in
-                        PhotoViewerPage(
-                            url: url,
-                            isCurrent: index == currentIndex,
-                            onZoomChanged: { zoomed in
-                                // 只在真变化时赋值，避免捏合每帧
-                                // 让整个看图页重算
-                                if zoomed, zoomedIndex != index {
-                                    zoomedIndex = index
-                                } else if !zoomed, zoomedIndex == index {
-                                    zoomedIndex = nil
-                                }
-                            },
-                            onDismissOffsetChanged: { offset in
-                                // 父级只驱动背景/控件淡出，2pt
-                                // 量化发布足够（图片跟随在页内）
-                                if index == currentIndex,
-                                   abs(offset - dismissOffset) >= 2
-                                    || offset == 0 {
-                                    dismissOffset = offset
-                                }
-                            },
-                            onDismiss: { dismiss() },
-                            onSwipeUp: {
-                                if index == currentIndex { openInfo() }
-                            })
-                            .equatable()
-                            .containerRelativeFrame(.horizontal)
-                            .id(url.path)
+            // 自定义横向分页（续批四十一）：旧 ScrollView
+            // 分页 + 页内 simultaneous DragGesture/长按/
+            // 双击 + 全屏 chrome 覆盖，横滑被抢真机滑不动。
+            // 改父级单一 DragGesture 手工分页：横滑切页、
+            // 竖下滑关闭、竖上滑信息卡，轴锁定互不串；
+            // 页内只留双击/捏合/Live 长按/放大平移。
+            GeometryReader { geo in
+                let pageWidth = geo.size.width
+                HStack(spacing: 0) {
+                    ForEach(Array(urls.enumerated()),
+                            id: \.element.path) { index, url in
+                        Group {
+                            if abs(index - currentIndex) <= 1 {
+                                PhotoViewerPage(
+                                    url: url,
+                                    isCurrent: index == currentIndex,
+                                    onZoomChanged: { zoomed in
+                                        if zoomed, zoomedIndex != index {
+                                            zoomedIndex = index
+                                        } else if !zoomed,
+                                                  zoomedIndex == index {
+                                            zoomedIndex = nil
+                                        }
+                                    })
+                                .equatable()
+                            } else {
+                                Color.clear
+                            }
+                        }
+                        .frame(width: pageWidth,
+                               height: geo.size.height)
                     }
                 }
-                .scrollTargetLayout()
+                .frame(width: pageWidth * CGFloat(max(urls.count, 1)),
+                       height: geo.size.height, alignment: .leading)
+                .offset(x: -CGFloat(currentIndex) * pageWidth + pageDragX,
+                        y: dismissOffset)
+                // 锚定左上：宽 HStack 不被 GeometryReader 居中，
+                // offset 分页数学恒准；手势区只占一屏宽
+                .frame(width: pageWidth, height: geo.size.height,
+                       alignment: .topLeading)
+                .gesture(pageDragGesture(pageWidth: pageWidth))
             }
-            .scrollTargetBehavior(.paging)
-            .scrollPosition(id: $currentID)
-            .scrollDisabled(zoomedIndex == currentIndex)
-            .onChange(of: currentID) { _, id in
-                if let id, let index = urls.firstIndex(where: { $0.path == id }) {
-                    currentIndex = index
-                }
-            }
+            .clipped()
             // 层级审计：分页图 0、chrome（顶/底钮）2、信息卡 3；
             // 删除确认挂下方根视图走系统呈现，恒在最上完整可见
             chrome.zIndex(2)
@@ -1502,6 +1534,8 @@ private struct PhotoViewerView: View {
                 infoOverlay.zIndex(3)
             }
         }
+        // chrome 与信息卡同一玻璃容器（续批四十八）；分页图不套玻璃
+        .liquidGlassContainer(spacing: 8)
         .confirmationDialog("删除这张照片？",
                             isPresented: $showDeleteConfirm,
                             titleVisibility: .visible) {
@@ -1536,6 +1570,132 @@ private struct PhotoViewerView: View {
         .animation(.tapSelect, value: showInfo)
         .appAppearance()
         .buttonStyle(TapPressButtonStyle())
+    }
+
+    /// 分页/下滑关闭/上滑信息卡单一手势（续批四十一，
+    /// 续批四十四手感微调）：放大时整手势短路让给页内
+    /// 平移（横滑分页与竖滑关图都不接）；位移满 16pt 才
+    /// 轴锁定，锁死本轮方向防中途抖动串向
+    private func pageDragGesture(pageWidth: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 12)
+            .onChanged { value in
+                // 放大态整手势短路：分页/关图/信息卡全不接，
+                // 捏合松手瞬间不误关、放大平移不误切页
+                guard zoomedIndex == nil, !urls.isEmpty else { return }
+                let w = value.translation.width
+                let h = value.translation.height
+                if pageDragAxis == 0 {
+                    // 新一轮手势清残留收尾标记；满 16pt 才锁轴
+                    pageSwipeUpFired = false
+                    guard max(abs(w), abs(h)) >= 16 else { return }
+                    pageDragAxis = abs(w) >= abs(h) ? 1 : 2
+                }
+                if pageDragAxis == 1 {
+                    dismissOffset = 0
+                    // 首尾渐近橡皮筋（越拉越沉、有上限），
+                    // 其余跟手；替代旧线性 0.35
+                    let atEdge = (currentIndex == 0 && w > 0)
+                        || (currentIndex == urls.count - 1 && w < 0)
+                    pageDragX = atEdge
+                        ? Self.rubberBand(w, dimension: pageWidth)
+                        : w
+                } else if h > 0 {
+                    pageDragX = 0
+                    // 本轮已上滑开信息卡：与下滑关闭互斥，
+                    // 同一手势后段下拖不再积 dismissOffset，
+                    // 免信息卡刚弹起又被回弹/关图拉扯
+                    dismissOffset = pageSwipeUpFired ? 0 : h
+                } else if h < -60, !pageSwipeUpFired {
+                    // 开卡前双偏移归零：先下拖后上滑的残留
+                    // dismissOffset 不带进信息卡状态
+                    pageDragX = 0
+                    dismissOffset = 0
+                    pageSwipeUpFired = true
+                    openInfo()
+                }
+            }
+            .onEnded { value in
+                // 顶部统一收口：先快照本轮轴向/上滑标记，
+                // 再清状态；各分支只清自己不用的那侧偏移，
+                // 斜向试探/手势打断不留残影（续批四十五）
+                let axis = pageDragAxis
+                let swipeUpFired = pageSwipeUpFired
+                pageDragAxis = 0
+                pageSwipeUpFired = false
+                guard zoomedIndex == nil, !urls.isEmpty else {
+                    // 放大/空相册兜底：双偏移全清，捏合松手
+                    // 残留的竖向偏移不串进下一轮
+                    pageDragX = 0
+                    dismissOffset = 0
+                    return
+                }
+                if swipeUpFired {
+                    // 本轮已开信息卡：与下滑关闭互斥，松手
+                    // 只归零偏移，绝不走关图/回弹分支
+                    pageDragX = 0
+                    dismissOffset = 0
+                    return
+                }
+                if axis == 1 {
+                    // 翻页判定带宽度兜底：慢拖过约三成屏宽
+                    // 或快扫预测量过约四成半才认账，轻微斜滑
+                    // /停顿调整不误翻
+                    let dragThreshold = max(60, pageWidth * 0.28)
+                    let predictedThreshold = max(140, pageWidth * 0.45)
+                    let w = value.translation.width
+                    let predicted = value.predictedEndTranslation.width
+                    var target = currentIndex
+                    if w < -dragThreshold
+                        || predicted < -predictedThreshold {
+                        target = min(currentIndex + 1, urls.count - 1)
+                    } else if w > dragThreshold
+                                || predicted > predictedThreshold {
+                        target = max(currentIndex - 1, 0)
+                    }
+                    // 首尾守卫：越界（或未过阈值）目标=当前页
+                    // 时只回弹偏移，不写 currentIndex 走切页
+                    // 分支，免同值赋值与偏移归零同帧跳一下
+                    withAnimation(.spring(response: 0.32,
+                                          dampingFraction: 0.95)) {
+                        if target != currentIndex {
+                            currentIndex = target
+                        }
+                        pageDragX = 0
+                        dismissOffset = 0
+                    }
+                } else if axis == 2 {
+                    if dismissOffset > 110
+                        || value.predictedEndTranslation.height > 220 {
+                        // 关图前清横向残留，离场不带斜向残影
+                        pageDragX = 0
+                        dismiss()
+                    } else {
+                        withAnimation(.spring(response: 0.32,
+                                              dampingFraction: 0.95)) {
+                            dismissOffset = 0
+                            pageDragX = 0
+                        }
+                    }
+                } else {
+                    // 未锁轴（轻触/小位移）：双偏移兜底归零
+                    withAnimation(.spring(response: 0.32,
+                                          dampingFraction: 0.95)) {
+                        pageDragX = 0
+                        dismissOffset = 0
+                    }
+                }
+            }
+    }
+
+    /// 渐近橡皮筋（仿系统 UIScrollView 边缘阻尼）：
+    /// 起步约 0.55 倍跟手，越往外越沉，上限为一屏宽，
+    /// 不再线性发飘
+    private static func rubberBand(_ x: CGFloat,
+                                   dimension: CGFloat) -> CGFloat {
+        let d = max(dimension, 1)
+        let c: CGFloat = 0.55
+        let magnitude = (abs(x) * d * c) / (d + c * abs(x))
+        return x < 0 ? -magnitude : magnitude
     }
 
     private func openInfo() {
@@ -1588,7 +1748,7 @@ private struct PhotoViewerView: View {
                         showInfo = false
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .bold))
+                            .appIcon(size: 13)
                             .foregroundStyle(Color.appPrimaryText)
                             .frame(width: 32, height: 32)
                             .liquidGlass(cornerRadius: 999, interactive: true)
@@ -1635,10 +1795,10 @@ private struct PhotoViewerView: View {
                 }
             }
             .padding(18)
-            .liquidGlass(cornerRadius: 28)
+            .liquidGlass(cornerRadius: GlassRadius.large)
             .padding(.horizontal, 14)
             .padding(.bottom, 14)
-            .contentShape(RoundedRectangle(cornerRadius: 28,
+            .contentShape(RoundedRectangle(cornerRadius: GlassRadius.large,
                                            style: .continuous))
             // simultaneous：卡片下滑关闭手势不抢 X 单点
             // （旧版 .gesture 挂整卡，X 点按被拖动手势吞）
@@ -1655,8 +1815,8 @@ private struct PhotoViewerView: View {
             .font(.caption2.bold())
             .foregroundStyle(Color.appPrimaryText)
             .padding(.horizontal, 9).padding(.vertical, 5)
-            // 信息卡本身已是玻璃，徽标用实色底免嵌套 backdrop 模糊
-            .liquidGlass(cornerRadius: 999)
+            // 信息卡本身已是玻璃，徽标用实色底免 glass-on-glass（续批四十八）
+            .background(Color.appFill.opacity(0.18), in: Capsule())
             .accessibilityLabel(title)
     }
 
@@ -1677,7 +1837,7 @@ private struct PhotoViewerView: View {
             HStack {
                 Button { dismiss() } label: {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 16, weight: .bold))
+                        .appIcon(size: 16)
                         .foregroundStyle(Color.appPrimaryText)
                         .frame(width: 40, height: 40)
                         .liquidGlass(cornerRadius: 999, interactive: true)
@@ -1687,7 +1847,7 @@ private struct PhotoViewerView: View {
                         .contentShape(Circle())
                 }
                 .accessibilityLabel("返回相册")
-                Spacer()
+                Spacer().allowsHitTesting(false)
                 Button {
                     if showInfo { showInfo = false } else { openInfo() }
                 } label: {
@@ -1729,7 +1889,7 @@ private struct PhotoViewerView: View {
                         .accessibilityLabel("第 \(currentIndex + 1) 张，共 \(urls.count) 张")
                 }
             }
-            Spacer()
+            Spacer().allowsHitTesting(false)
             if let toast {
                 Text(toast)
                     .font(.footnote).foregroundStyle(Color.appPrimaryText)
@@ -1758,7 +1918,7 @@ private struct PhotoViewerView: View {
                 }
                 .disabled(isExporting || currentURL == nil)
                 .accessibilityLabel("保存")
-                Spacer()
+                Spacer().allowsHitTesting(false)
                 Button {
                     if let currentURL { onEdit(currentURL) }
                 } label: {
@@ -1809,20 +1969,12 @@ private struct PhotoViewerPage: View, Equatable {
         lhs.url == rhs.url && lhs.isCurrent == rhs.isCurrent
     }
     var onZoomChanged: (Bool) -> Void
-    var onDismissOffsetChanged: (CGFloat) -> Void
-    var onDismiss: () -> Void
-    /// 未放大上滑 = 打开信息卡（仿系统相册）
-    var onSwipeUp: () -> Void = {}
     @State private var image: UIImage?
     @State private var scale: CGFloat = 1
     @State private var baseScale: CGFloat = 1
     @State private var offset: CGSize = .zero
     @State private var baseOffset: CGSize = .zero
-    /// 未放大下滑关闭的跟随位移
-    @State private var dismissOffset: CGFloat = 0
     @State private var loadFailed = false
-    /// 本次拖动已触发上滑信息卡，防重复触发
-    @State private var swipeUpTriggered = false
     /// Live 长按播放：配对 .MOV 播放器，按住播松开停回静图
     @State private var livePlayer: AVPlayer?
     @State private var livePlaying = false
@@ -1852,8 +2004,7 @@ private struct PhotoViewerPage: View, Equatable {
                         .allowedDynamicRange(.high)
                         .frame(width: geo.size.width, height: geo.size.height)
                         .scaleEffect(scale)
-                        .offset(x: offset.width,
-                                y: offset.height + dismissOffset)
+                        .offset(x: offset.width, y: offset.height)
                         // 整框（含黑边）都是手势区，上滑/下滑
                         // 从黑边起手也认；chrome 按钮在上层
                         // 且热区完整，单点优先于本页手势
@@ -1977,9 +2128,7 @@ private struct PhotoViewerPage: View, Equatable {
         baseScale = 1
         offset = .zero
         baseOffset = .zero
-        dismissOffset = 0
         reportZoom(false)
-        onDismissOffsetChanged(0)
     }
 
     // MARK: 手势（放大平移 / 下滑关闭 / 横滑切页互不冲突）
@@ -2011,52 +2160,25 @@ private struct PhotoViewerPage: View, Equatable {
     }
 
     private func dragGesture(container: CGSize, image: UIImage) -> some Gesture {
-        DragGesture(minimumDistance: 24)
+        // 只处理放大平移（续批四十一）：未放大横滑分页/
+        // 竖滑关闭信息卡全归父级单一手势，页内拖动
+        // 不再与分页抢识别（旧版 simultaneous DragGesture
+        // 是大图左右滑不动的真凶）
+        DragGesture(minimumDistance: 12)
             .onChanged { value in
-                // Live 播放中滑动（下滑关闭/横滑切页）先停播回
-                // 静图，手势不被播放层吞掉
                 if livePlaying,
                    abs(value.translation.width) > 40
                     || abs(value.translation.height) > 40 {
                     stopLive()
                 }
-                if scale > 1.01 {
-                    // 放大时拖动 = 平移看其他区域，夹在边界内；
-                    // 父级已锁分页，横拖到边缘也不切页
-                    offset = clamped(
-                        CGSize(width: baseOffset.width + value.translation.width,
-                               height: baseOffset.height + value.translation.height),
-                        scale: scale, container: container, image: image)
-                } else if value.translation.height > 0
-                            && abs(value.translation.height)
-                                > abs(value.translation.width) {
-                    // 未放大竖直下滑 = 跟随关闭；横滑不处理，交给分页
-                    dismissOffset = value.translation.height
-                    onDismissOffsetChanged(dismissOffset)
-                } else if value.translation.height < -60
-                            && abs(value.translation.height)
-                                > abs(value.translation.width)
-                            && !swipeUpTriggered {
-                    // 未放大上滑 = 信息卡（滤镜名/参数快速对比）
-                    swipeUpTriggered = true
-                    onSwipeUp()
-                }
+                guard scale > 1.01 else { return }
+                offset = clamped(
+                    CGSize(width: baseOffset.width + value.translation.width,
+                           height: baseOffset.height + value.translation.height),
+                    scale: scale, container: container, image: image)
             }
-            .onEnded { value in
-                swipeUpTriggered = false
-                if scale > 1.01 {
-                    baseOffset = offset
-                } else if dismissOffset > 110
-                            || (value.predictedEndTranslation.height > 220
-                                && abs(value.translation.height)
-                                    > abs(value.translation.width)) {
-                    onDismiss()
-                } else {
-                    withAnimation(.spring(response: 0.38, dampingFraction: 0.85)) {
-                        dismissOffset = 0
-                    }
-                    onDismissOffsetChanged(0)
-                }
+            .onEnded { _ in
+                if scale > 1.01 { baseOffset = offset }
             }
     }
 

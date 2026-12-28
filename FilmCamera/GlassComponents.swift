@@ -145,25 +145,73 @@ struct SharpeningToggle: View {
 // 防相邻玻璃大面积融合拉变形）；旧系统降级 ultraThinMaterial
 // 磨玻璃 + 高光描边 + 阴影，容器退化为普通分组无视觉差。
 
+/// 圆角两档（续批四十三收敛）：小控件/编辑面板一档，
+/// 大浮层/抽屉/菜单卡一档；胶囊按钮仍用 999 全圆。
+enum GlassRadius {
+    /// 小按钮/菜单项/二级选项
+    static let control: CGFloat = 16
+    /// 小控件/编辑面板
+    static let small: CGFloat = 22
+    /// 大浮层/抽屉/菜单卡/信息卡/Sheet
+    static let large: CGFloat = 32
+    /// 工具条/轨道/Toast 全胶囊
+    static let capsule: CGFloat = 999
+}
+
+/// 图标令牌（续批四十八）：工具栏图标统一 semibold 光学尺寸，
+/// 大号空状态/引导图标统一 medium，不再 bold/light 混排。
+enum AppIcon {
+    static let toolbar: CGFloat = 17
+    static let small: CGFloat = 15
+    static let large: CGFloat = 44
+}
+extension View {
+    /// SF Symbol 统一字重：默认工具栏 17 semibold
+    func appIcon(size: CGFloat = AppIcon.toolbar) -> some View {
+        font(.system(size: size, weight: .semibold))
+    }
+}
+
 struct LiquidGlassModifier: ViewModifier {
-    var cornerRadius: CGFloat = 24
+    var cornerRadius: CGFloat = GlassRadius.small
+    /// 减弱透明度（续批五十）：系统开启时全 App 玻璃统一
+    /// 回退近实色面板+细描边，不再折射透底看不清字；
+    /// 各页面不各写一套降级判断，源头一处收口
+    @Environment(\.accessibilityReduceTransparency)
+    private var reduceTransparency
     /// 可交互玻璃（按钮/胶囊）：触摸时液态形变，iOS 26 原生手感
     var interactive: Bool = false
     /// 染色玻璃（选中/主操作）：落日橙 tint 的真玻璃，
     /// 不再实色填充盖住折射（续批二十四大玻璃）
     var tint: Color? = nil
-    /// 透明玻璃（拖动放大气泡）：clear 折射最强、几乎不
-    /// 染色不雾化，底下内容被透镜放大（续批二十七）
+    /// 透明玻璃（仅纯图标/极短标签，当前无调用）：
+    /// clear 折射最强、几乎不染色不雾化，底下内容被透镜
+    /// 放大（续批二十七）。带文字按钮禁用 clear——取景/
+    /// 高反光照片上细字会糊进背景，一律走 regular。
     var clearGlass: Bool = false
     @available(iOS 26.0, *)
     private func makeGlass() -> Glass {
         var glass: Glass = clearGlass ? .clear : .regular
-        if let tint { glass = glass.tint(tint) }
+        if let tint { glass = glass.tint(tint.opacity(0.55)) } // 落日橙只轻染玻璃，激活态靠文字/图标本身（续批四十八）
         if interactive { glass = glass.interactive() }
         return glass
     }
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
+        if reduceTransparency {
+            content
+                .background(Color.appBackground.opacity(0.96),
+                            in: RoundedRectangle(cornerRadius: cornerRadius,
+                                                 style: .continuous))
+                .background((tint ?? Color.clear)
+                                .opacity(tint == nil ? 0 : 0.22),
+                            in: RoundedRectangle(cornerRadius: cornerRadius,
+                                                 style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius,
+                                     style: .continuous)
+                        .strokeBorder(Color.appFill.opacity(0.25),
+                                      lineWidth: 1))
+        } else if #available(iOS 26.0, *) {
             // regular 大玻璃：面板/菜单/按钮统一；tint 只染
             // 玻璃本体，interactive 触摸形变高光
             content.glassEffect(makeGlass(),
@@ -174,24 +222,24 @@ struct LiquidGlassModifier: ViewModifier {
                 .background(.ultraThinMaterial,
                             in: RoundedRectangle(cornerRadius: cornerRadius,
                                                  style: .continuous))
-                .background((tint ?? Color.clear).opacity(tint == nil ? 0 : 0.40),
+                .background((tint ?? Color.clear).opacity(tint == nil ? 0 : 0.22),
                             in: RoundedRectangle(cornerRadius: cornerRadius,
                                                  style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .strokeBorder(
-                            LinearGradient(colors: [Color.appFill.opacity(0.45), Color.appFill.opacity(0.08),
-                                                    Color.appFill.opacity(0.25)],
+                            LinearGradient(colors: [Color.appFill.opacity(0.28), Color.appFill.opacity(0.05),
+                                                    Color.appFill.opacity(0.14)],
                                            startPoint: .topLeading, endPoint: .bottomTrailing),
                             lineWidth: 1))
-                .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+                .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
         }
     }
 }
 
 /// 液态玻璃按钮组容器：iOS 26 GlassEffectContainer 让组内
-/// 玻璃共享采样/形变过渡；只用于顶栏、底栏、相册/编辑
-/// 顶底栏与浮层按钮组。spacing 取小值控制融合距离，
+/// 玻璃共享采样/形变过渡；用于变焦/模式胶囊+拖动气泡
+/// 同作用域融合（续批四十六）及按钮组。spacing 小控融合，
 /// 不包主界面、取景、快门（原生环不变形）与相册网格
 /// 角标（每格套玻璃性能红线）。旧系统原样透传。
 struct LiquidGlassContainer<Content: View>: View {
@@ -220,7 +268,7 @@ extension View {
 /// 玻璃下只垫极轻暗层（黑 0.10，续批三十三由 0.38 降）保亮景
 /// 白字可读，折射基本透取景画面，不再吃掉通透感成暗色磨砂卡。
 struct LiquidGlassSurface<Content: View>: View {
-    var cornerRadius: CGFloat = 32
+    var cornerRadius: CGFloat = GlassRadius.large
     var tint: Color? = nil
     var interactive: Bool = false
     /// 拍摄面恒深色（取景上白字）；编辑面板在浅色页上
@@ -229,11 +277,16 @@ struct LiquidGlassSurface<Content: View>: View {
     var forceDark: Bool = true
     @ViewBuilder var content: Content
     @Environment(\.colorScheme) private var colorScheme
+    /// 暗垫：拍摄面恒深色/深色外观保留极轻 0.10 保白字；
+    /// 编辑面板浅色外观取消黑垫（0），免白底面板发灰发脏。
+    private var padOpacity: Double {
+        (forceDark || colorScheme == .dark) ? 0.10 : 0
+    }
     var body: some View {
         content
             .environment(\.colorScheme,
                          forceDark ? .dark : colorScheme)
-            .background(Color.black.opacity(0.10),
+            .background(Color.black.opacity(padOpacity),
                         in: RoundedRectangle(cornerRadius: cornerRadius,
                                              style: .continuous))
             .liquidGlass(cornerRadius: cornerRadius,
@@ -243,7 +296,7 @@ struct LiquidGlassSurface<Content: View>: View {
 
 extension View {
     /// 大玻璃面修饰版（Dock/抽屉/面板/菜单卡）
-    func liquidGlassSurface(cornerRadius: CGFloat = 32,
+    func liquidGlassSurface(cornerRadius: CGFloat = GlassRadius.large,
                             tint: Color? = nil,
                             interactive: Bool = false,
                             forceDark: Bool = true) -> some View {
@@ -267,19 +320,8 @@ struct GlassMorphModifier: ViewModifier {
     }
 }
 
-/// 条件玻璃：enabled=选中走落日橙染色玻璃，未选中走普通玻璃，
-/// 两态都是真玻璃（旧版选中实色盖玻璃已废）
-struct GlassIfModifier: ViewModifier {
-    var enabled: Bool
-    var cornerRadius: CGFloat = 999
-    func body(content: Content) -> some View {
-        content.liquidGlass(cornerRadius: cornerRadius, interactive: true,
-                            tint: enabled ? Color.sunset : nil)
-    }
-}
-
 extension View {
-    func liquidGlass(cornerRadius: CGFloat = 24, interactive: Bool = false,
+    func liquidGlass(cornerRadius: CGFloat = GlassRadius.small, interactive: Bool = false,
                      tint: Color? = nil, clearGlass: Bool = false) -> some View {
         modifier(LiquidGlassModifier(cornerRadius: cornerRadius,
                                      interactive: interactive, tint: tint,
@@ -288,52 +330,7 @@ extension View {
     func glassMorphID(_ id: String?, in namespace: Namespace.ID) -> some View {
         modifier(GlassMorphModifier(id: id, namespace: namespace))
     }
-    func liquidGlassIf(_ enabled: Bool, cornerRadius: CGFloat = 999) -> some View {
-        modifier(GlassIfModifier(enabled: enabled, cornerRadius: cornerRadius))
-    }
 }
-
-/// 拖动放大液态气泡（续批二十七，Fu 截图式）：按下选择器
-/// thumb 展开成大号透明玻璃圆泡，clear 玻璃折射底下胶囊、
-/// 泡内当前档标签放大显示（透镜感），边缘一圈色散高光；
-/// 拖动跟手、松手收缩消失。旧系统降级磨玻璃+描边，
-/// 放大标签仍在。纯视觉层不吃手势。
-struct LiquidDragBubble: View {
-    var diameter: CGFloat
-    var label: String
-    var fontSize: CGFloat
-    var body: some View {
-        ZStack {
-            Color.clear
-                .frame(width: diameter, height: diameter)
-                .liquidGlass(cornerRadius: diameter / 2,
-                             interactive: true, clearGlass: true)
-            // 色散边缘：青/品红/黄低透明角向渐变描边，
-            // 模拟透镜边缘的彩色折射光（截图气泡特征）
-            Circle()
-                .strokeBorder(
-                    AngularGradient(
-                        colors: [Color.cyan.opacity(0.28),
-                                 Color(red:1,green:0,blue:1).opacity(0.18),
-                                 Color.yellow.opacity(0.24),
-                                 Color.cyan.opacity(0.28)],
-                        center: .center),
-                    lineWidth: 1.6)
-                .frame(width: diameter, height: diameter)
-            Circle()
-                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
-                .frame(width: diameter - 3, height: diameter - 3)
-            Text(label)
-                .font(.system(size: fontSize, weight: .bold))
-                .foregroundStyle(Color.sunset)
-                .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
-        }
-        .frame(width: diameter, height: diameter)
-        .shadow(color: .black.opacity(0.2), radius: 12, y: 5)
-        .allowsHitTesting(false)
-    }
-}
-
 
 // MARK: - 自 ContentView 迁入的通用 UI 组件（拆包，逻辑不变）
 
@@ -369,7 +366,6 @@ extension MarkPosition {
         case .topLeft: return .topLeading
         }
     }
-    var uiIsTop: Bool { self == .topRight || self == .topLeft }
     var uiIsLeft: Bool { self == .bottomLeft || self == .topLeft }
 }
 
@@ -596,7 +592,7 @@ struct HistogramOverlayHost: View {
         HistogramBarsView(bins: store.bins).equatable()
             .frame(width: 118, height: 44)
             .padding(8)
-            .liquidGlass(cornerRadius: 14)
+            .liquidGlass(cornerRadius: GlassRadius.control)
     }
 }
 
@@ -761,7 +757,7 @@ struct TextureControlsView: View, Equatable {
                     // 颗粒单滑杆：大小随强度联动，不再分开调
                     GuardedSlider(value: Binding(
                         get: { adj.grain },
-                        set: { adj.grain = $0; adj.grainSize = 0.3 + 0.5 * $0 }),
+                        set: { adj.grain = $0; adj.grainEnabled = $0 > 0.001; adj.grainSize = 0.3 + 0.5 * $0 }),
                                   range: 0...1, tint: Color.appPrimaryText)
                 } else {
                     GuardedSlider(value: $adj.textureIntensity, range: 0...0.65, tint: Color.appPrimaryText)
@@ -903,8 +899,11 @@ struct StyleThumbnailStrip: View, Equatable {
         // 预缓存也带 refreshToken：每次打开抽屉/面板 token 都 +1，
         // 任务必重跑补齐缩略图（旧版 key 不含 token，首次生成
         // 若落空就再不重试，第一次打开一片空白、交互后才有）
-        precache ? "precache-\(refreshToken)-" + cubeCache.values.map(\.id).sorted().joined(separator: ",")
-            : "\(refreshToken)-\(Int(adj.paletteTone))-\(Int(adj.paletteColor))"
+        // 带底图身份：底图后到/更换必重跑生成（旧版 key
+        // 不含底图，首开底图暂缺重试耗尽后永不补=灰格）
+        let baseKey = baseImage.map { String(ObjectIdentifier($0).hashValue) } ?? "nobase"
+        return precache ? "precache-\(refreshToken)-\(baseKey)-" + cubeCache.values.map(\.id).sorted().joined(separator: ",")
+            : "\(refreshToken)-\(baseKey)-\(Int(adj.paletteTone))-\(Int(adj.paletteColor))"
     }
 
     /// 大标题：编辑页写模拟机型名（类型名在方框下已有）；
@@ -986,26 +985,28 @@ struct StyleThumbnailStrip: View, Equatable {
                 }
             }
         }
-        .onAppear {
-            // 首帧先同步取预缓存，不等后台任务（编辑页不用缓存）
-            if precache, thumbnails.isEmpty {
-                thumbnails = StyleThumbnailCache.shared.cachedImages()
-            }
-            // 仍为空（首开预热未完/编辑页现算中）：先垫
-            // 无滤镜底图小图，打开就有图，风格渲染回来
-            // 逐款覆盖，不再一片灰格（续批四十）
-            if thumbnails.isEmpty,
-               let seedBase = precache
-                   ? (FixedSample.primary ?? baseImage) : baseImage,
-               let plain = StyleThumbnailCache.plainThumbnail(
-                   baseImage: seedBase) {
-                thumbnails = Dictionary(
-                    uniqueKeysWithValues: FilmStock.all.map {
-                        ($0.id, plain)
-                    })
-            }
-        }
+        .onAppear { seedPlainThumbnails() }
+        .onChange(of: refreshToken) { _, _ in seedPlainThumbnails() }
         .task(id: generationKey) { await generateThumbnails() }
+    }
+
+    /// 首帧垫图（续批四十一）：预缓存优先，缺失垫无滤镜
+    /// 底图，底图渲染也失败时垫固定样片原图——永不灰格；
+    /// 风格渲染回来逐款覆盖垫图
+    private func seedPlainThumbnails() {
+        if precache, thumbnails.isEmpty {
+            thumbnails = StyleThumbnailCache.shared.cachedImages()
+        }
+        guard thumbnails.count < FilmStock.all.count else { return }
+        let seedBase = precache
+            ? (FixedSample.primary ?? baseImage) : baseImage
+        let plain = seedBase.flatMap {
+            StyleThumbnailCache.plainThumbnail(baseImage: $0)
+        } ?? (precache ? FixedSample.primaryUIImage : nil)
+        guard let plain else { return }
+        for item in FilmStock.all where thumbnails[item.id] == nil {
+            thumbnails[item.id] = plain
+        }
     }
 
     private func thumbnail(for item: FilmStock, proxy: ScrollViewProxy) -> some View {
@@ -1027,7 +1028,8 @@ struct StyleThumbnailStrip: View, Equatable {
                 VStack(spacing: compact ? 4 : 5) {
                     ZStack(alignment: .topTrailing) {
                         Group {
-                            if let image = thumbnails[item.id] {
+                            if let image = thumbnails[item.id]
+                                ?? (precache ? FixedSample.primaryUIImage : nil) {
                                 Image(uiImage: image)
                                     .resizable().scaledToFill()
                             } else {
@@ -1092,7 +1094,7 @@ struct StyleThumbnailStrip: View, Equatable {
     /// 首次打开若预热还没跑完/底图暂缺，短暂等待后重试几轮，
     /// 不再一片空白等用户交互（任务被新 token 取代时即停）。
     private func generateThumbnails() async {
-        for attempt in 0..<4 {
+        for attempt in 0..<8 {
             if Task.isCancelled { return }
             if precache {
                 StyleThumbnailCache.shared.prepare(cubeCount: cubeCache.count)
@@ -1103,8 +1105,9 @@ struct StyleThumbnailStrip: View, Equatable {
             // 拍摄页固定样片（缺失时退回取景帧快照）；编辑页用当前照片
             guard let renderBase = precache
                     ? (FixedSample.primary ?? baseImage) : baseImage else {
-                if precache, attempt < 3 {
-                    try? await Task.sleep(nanoseconds: 300_000_000)
+                // 底图后到也重试（编辑页同理），不耗尽即弃
+                if attempt < 7 {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
                     continue
                 }
                 return
@@ -1134,8 +1137,8 @@ struct StyleThumbnailStrip: View, Equatable {
                 thumbnails.merge(StyleThumbnailCache.shared.cachedImages()) { _, new in new }
                 if StyleThumbnailCache.shared.isComplete { return }
                 // 仍有缺失（预热并发/LUT 后到清缓存等）：等一拍再补
-                if attempt < 3 {
-                    try? await Task.sleep(nanoseconds: 300_000_000)
+                if attempt < 7 {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
                     continue
                 }
                 return
@@ -1146,8 +1149,8 @@ struct StyleThumbnailStrip: View, Equatable {
                     thumbnails = rendered
                     return
                 }
-                if attempt < 3 {
-                    try? await Task.sleep(nanoseconds: 300_000_000)
+                if attempt < 7 {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
                     continue
                 }
                 return

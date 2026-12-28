@@ -74,12 +74,16 @@ struct EditView: View {
         if let rawData = capture.rawData,
            let rawFilter = CIRAWFilter(imageData: rawData),
            let output = rawFilter.outputImage {
-            // RAW 必须按 EXIF 方向旋转（之前写死 1，照片横着需左旋）
-            var orientation: Int32 = 6
+            // RAW 按 EXIF 方向旋转；EXIF 缺失/非法时默认不转
+            // （续批五十五：旧版默认 6，横拍 RAW 无 EXIF 时
+            // 先转竖、再被下方宽高比兜底转一次成倒置横图）。
+            // 缺失时靠下方与成片宽高比对齐补转，不猜方向
+            var orientation: Int32 = 1
             if let source = CGImageSourceCreateWithData(rawData as CFData, nil),
                let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
                     as? [CFString: Any],
-               let value = props[kCGImagePropertyOrientation] as? Int {
+               let value = props[kCGImagePropertyOrientation] as? Int,
+               (1...8).contains(value) {
                 orientation = Int32(value)
             }
             // CIRAWFilter 输出方向与 DNG EXIF 不总一致：竖拍
@@ -185,6 +189,8 @@ struct EditView: View {
                 .padding(.trailing, max(14, geo.safeAreaInsets.trailing))
                 .padding(.bottom, geo.safeAreaInsets.bottom + bottomGap)
             }
+            // 顶栏/面板/页签同一玻璃容器（续批四十八）
+            .liquidGlassContainer(spacing: 8)
         }
         .ignoresSafeArea()
         .appAppearance()
@@ -206,6 +212,9 @@ struct EditView: View {
         .onChange(of: stock) { _, _ in
             // 原片照片进编辑选滤镜即套用：关原片模式让模拟生效
             if adj.originalMode { adj.originalMode = false }
+            // 颗粒/暗角随所选机型默认（续批五十八），
+            // 之后质感颗粒滑杆/暗角滑杆可改，拉到 0 即关
+            adj.applyStockDefaults(stock)
             scheduleRender()
         }
         .onChange(of: adj) { _, _ in scheduleRender() }
@@ -290,7 +299,7 @@ struct EditView: View {
                             withAnimation(.tapSelect) { showsPalette = false }
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.system(size: 12, weight: .bold))
+                                .appIcon(size: 12)
                                 .foregroundStyle(Color.appPrimaryText)
                                 .frame(width: 32, height: 32)
                                 .liquidGlass(cornerRadius: 999, interactive: true)
@@ -326,8 +335,8 @@ struct EditView: View {
         }
         .frame(maxWidth: .infinity)
         .frame(height: height)
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .liquidGlassSurface(cornerRadius: 22, forceDark: false)
+        .clipShape(RoundedRectangle(cornerRadius: GlassRadius.small, style: .continuous))
+        .liquidGlassSurface(cornerRadius: GlassRadius.small, forceDark: false)
         .glassMorphID("editPanel", in: glassNamespace)
         // 面板导航切换平滑过渡（风格/质感/调整/调色盘）
         .animation(.tapSelect, value: panelTab)
@@ -368,7 +377,7 @@ struct EditView: View {
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 12).padding(.vertical, 9)
-                        .liquidGlass(cornerRadius: 18)
+                        .liquidGlass(cornerRadius: GlassRadius.small)
                 }
             }
         }
@@ -420,9 +429,9 @@ struct EditView: View {
                 .allowsHitTesting(false)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: GlassRadius.small, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
+            RoundedRectangle(cornerRadius: GlassRadius.small, style: .continuous)
                 .strokeBorder(Color.appPrimaryText.opacity(0.18), lineWidth: 1))
         .overlay(alignment: .bottomLeading) {
             Text(adj.originalMode
@@ -496,6 +505,8 @@ struct EditView: View {
                 let keepAperture = adj.aperture
                 adj = FilmAdjustments()
                 adj.aperture = keepAperture
+                // 重置回当前机型颗粒/暗角默认（非全关）
+                adj.applyStockDefaults(stock)
                 Haptics.impact(.medium)
             } label: {
                 Label("重置参数", systemImage: "arrow.counterclockwise")
@@ -908,7 +919,7 @@ private struct EditParamRow: View, Equatable {
                     Haptics.impact(.light)
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 12, weight: .bold))
+                        .appIcon(size: 12)
                         .foregroundStyle(abs(value - resetValue) < 0.01
                                          ? Color.appPrimaryText.opacity(0.35)
                                          : Color.sunset)

@@ -1,9 +1,29 @@
 import SwiftUI
 import UIKit
 
+/// 调试开关单一出口（续批五十四）：详细检查点只在 DEBUG
+/// 构建开启，Release（侧载包）只留崩溃定位必需的
+/// BootLog.write 检查点——那是给 Fu 定位闪退的产品
+/// 诊断，不是调试残留，不随发布关闭。全仓审计：
+/// 无 print、无调试叠加层/水印/帧率探针。
+enum DebugFlags {
+    static let verboseCheckpoints: Bool = {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }()
+}
+
 /// 启动打点日志：写到 Documents/crashlog.txt（「文件」App 里可查看/分享）。
 /// 闪退后看最后一行停在哪一步，即可定位。
 enum BootLog {
+    /// 高频/非关键检查点：仅 DEBUG 写，Release 零开销
+    static func verbose(_ message: @autoclosure () -> String) {
+        guard DebugFlags.verboseCheckpoints else { return }
+        write(message())
+    }
     private static let queue = DispatchQueue(label: "film.camera.bootlog")
     private static var started = false
 
@@ -18,22 +38,44 @@ enum BootLog {
         write("=== launch \(Date()) iOS \(UIDevice.current.systemVersion) \(UIDevice.current.model) ===")
     }
 
+    /// 常驻日志句柄（续批五十二，queue 独占）：旧版每行
+    /// 都查目录+开文件+seek+关文件，切模式一串检查点
+    /// 在会话队列同步做十余次文件系统往返。句柄常驻后
+    /// 每行只剩一次 write 系统调用，崩溃时已写数据在
+    /// 内核缓冲里不丢，检查点定位能力不变。
+    private static var handle: FileHandle?
+
+    private static func openHandle() -> FileHandle? {
+        guard let docs = FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first
+        else { return nil }
+        let url = docs.appendingPathComponent("crashlog.txt")
+        if !FileManager.default.fileExists(atPath: url.path) {
+            FileManager.default.createFile(atPath: url.path,
+                                           contents: nil)
+        }
+        guard let h = try? FileHandle(forWritingTo: url) else {
+            return nil
+        }
+        _ = try? h.seekToEnd()
+        return h
+    }
+
     static func write(_ message: String) {
         // 同步落盘：异步写在崩溃瞬间会丢最后几行检查点，定位不到崩溃点。
         // 只在关键节点调用，频率低，同步开销可接受。
         queue.sync {
-            guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-            else { return }
-            let url = docs.appendingPathComponent("crashlog.txt")
             let line = "[\(Date())] \(message)\n"
-            if let data = line.data(using: .utf8) {
-                if let handle = try? FileHandle(forWritingTo: url) {
-                    defer { try? handle.close() }
-                    _ = try? handle.seekToEnd()
-                    try? handle.write(contentsOf: data)
-                } else {
-                    try? data.write(to: url)
-                }
+            guard let data = line.data(using: .utf8) else { return }
+            if handle == nil { handle = openHandle() }
+            do {
+                try handle?.write(contentsOf: data)
+            } catch {
+                // 句柄失效（文件被删/移动）：重开一次再写，
+                // 不让后续检查点整段丢失
+                try? handle?.close()
+                handle = openHandle()
+                try? handle?.write(contentsOf: data)
             }
         }
     }

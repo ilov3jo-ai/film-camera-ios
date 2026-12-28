@@ -6,6 +6,45 @@ import UIKit
 
 // 相机档位类型/成片载体/定位（续批三十自 CameraManager 纯结构拆分，逻辑不变）
 
+/// 全 App 规则常量单一来源（续批五十四审计）：跨文件阈值只
+/// 在这里定，调用处引用不写散值，改一处全 App 生效。
+/// 玻璃圆角/图标令牌在 GlassComponents（GlassRadius/AppIcon），
+/// 落盘标记分隔符在 PhotoSaver.markerSeparator，各自单源。
+enum LumenConstants {
+    /// 油润暗光保底提示 ISO 阈值：48MP / 24MP
+    static let oilyDarkISO48: Float = 1600
+    static let oilyDarkISO24: Float = 3200
+    /// 预览降级（降采样保帧率）ISO 阈值
+    static let previewDegradeISO: Float = 1600
+    /// 保存失败恢复队列上限（条），超限删最旧防无限堆积
+    static let saveRecoveryMaxEntries = 20
+    /// 热降级连拍最小间隔（秒，续批五十五）：发热时放慢
+    /// 连拍节奏防系统杀后台保存/预览掉帧；单张拍摄不拦，
+    /// 只节流高频连按。低电量同理轻节流
+    static let thermalSeriousCaptureInterval: TimeInterval = 0.7
+    static let thermalCriticalCaptureInterval: TimeInterval = 1.5
+    static let lowPowerCaptureInterval: TimeInterval = 0.4
+    /// 预览管线入口降采样上限（续批五十七）：process(preview:)
+    /// 在进色彩映射前先收到屏幕匹配量级，取景层已降到
+    /// 640/854 时不重复缩；成片恒全分辨率不受此限
+    static let previewMaxWidth: CGFloat = 960
+    /// 预览克制档（续批六十一）：实时帧不吃成片满血
+    /// 强度——预览 strength 乘 0.8 只做风格定调，高
+    /// 侵略性预设（理光正片/诺基亚浓郁）乘 0.75，防
+    /// 取景发冲糊成一坨；成片仍满档，差异为合理收口
+    static let previewStrengthFactor: Double = 0.8
+    static let previewAggressiveStrengthFactor: Double = 0.75
+    /// 预览暗部去色度下限（续批六十一）：所有机型预览
+    /// 进 LUT 前至少此量，暗光彩噪/阴影脏色先掐掉；
+    /// 成片只认机型表值（诺基亚 0.5/0.3）不叠加
+    static let previewShadowChromaFloor: Double = 0.35
+    /// 成片渲染背压（续批五十七）：后台成片并发上限，
+    /// 发热/低电量收紧，宁可排队不冲破内存/热阈值
+    static let renderSlotsNormal = 3
+    static let renderSlotsSerious = 2
+    static let renderSlotsCritical = 1
+}
+
 /// 像素档位：默认 24MP（清晰与速度平衡），可切 12MP（快）/ 48MP（满血）
 enum PhotoResolution: Int, CaseIterable, Identifiable {
     case mp12 = 12, mp24 = 24, mp48 = 48
@@ -63,19 +102,6 @@ enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
         default: self = .off
         }
     }
-    /// 防抖模式物理强度排序（比较 active 是否达到所选档用；
-    /// .auto 是系统自选、不算任何一档，排 0 不冒充生效）
-    static func rank(of mode: AVCaptureVideoStabilizationMode) -> Int {
-        if #available(iOS 18.0, *), mode == .cinematicExtendedEnhanced {
-            return 4
-        }
-        switch mode {
-        case .standard: return 1
-        case .cinematic: return 2
-        case .cinematicExtended: return 3
-        default: return 0
-        }
-    }
     /// Live 实际档位反查（与 videoMode 对应）
     init(videoMode mode: AVCaptureVideoStabilizationMode) {
         if #available(iOS 18.0, *), mode == .cinematicExtendedEnhanced {
@@ -92,13 +118,14 @@ enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
 }
 
 /// 视频格式档位（仅视频模式顶栏显示/可调，拍照界面不出现）
+/// 4K120 已砍（续批四十一，Fu 确认）：最高 4K60 HDR。
 enum VideoFormatOption: String, CaseIterable, Identifiable {
-    case hd30 = "1080P 30", hd60 = "1080P 60", uhd30 = "4K 30", uhd60 = "4K 60", uhd120 = "4K 120"
+    case hd30 = "1080P 30", hd60 = "1080P 60", uhd30 = "4K 30", uhd60 = "4K 60"
     var id: String { rawValue }
     var label: String { rawValue }
     var width: Int32 { self == .hd30 || self == .hd60 ? 1920 : 3840 }
     var height: Int32 { self == .hd30 || self == .hd60 ? 1080 : 2160 }
-    var fps: Double { self == .uhd120 ? 120 : (self == .hd60 || self == .uhd60 ? 60 : 30) }
+    var fps: Double { self == .hd60 || self == .uhd60 ? 60 : 30 }
 }
 
 /// 一次拍摄的完整结果：方向校正后的原图 + 可选 RAW 原片 + Live 视频，
@@ -297,7 +324,11 @@ struct FilmStock: Identifiable, Hashable {
     var matrix: [Double]?
     /// 色调曲线 5 个控制点 (x,y)，模拟胶片特性曲线（趾部/肩部）
     var toneCurve: [(Double, Double)]
-    /// 默认颗粒强度 0...1
+    /// 机型默认颗粒量 0...1（续批五十八，按机身物理底子）：
+    /// 干净数码机（诺基亚 808/哈苏 X2D/华为 P9）=0 默认
+    /// 不启用，胶片/街拍机才给非零。切风格时写入
+    /// adj.grain（见 applyStockDefaults），之后只认用户
+    /// 滑杆：adj.grain=0 即关，不再叠机型权重。
     var grain: Double
     /// 默认 halation 强度 0...1（高光红晕）
     var halation: Double
@@ -319,6 +350,39 @@ struct FilmStock: Identifiable, Hashable {
     /// 不变，拉到顶点也不过艳。对比图按 App 真实管线（LUT->黑位
     /// 锚定->强度混合）出图，与预览/成片同 LUT 同强度。
     var defaultStrength: Double = 0.66
+    /// 机型默认暗角量 0...1（续批五十八）：切风格时写入
+    /// adj.vignette，成片只认 adj 值（不再加机型基准×
+    /// 0.30 叠双份）；adj.vignette=0 即关，关暗角不动
+    /// 外层锚点与 LUT。干净机诺基亚/哈苏默认 0。
+    var vignette: Double = 0
+    /// LUT 前软肩倍率（续批五十七）：哈苏高光裁切 17%/
+    /// iPhone 5s 硬切档加大，理光正片 LUT 自带强 S 线减小
+    var highlightShoulder: Double = 1
+    /// 暗部去色度量 0...1（诺基亚浓灰偏收口）：低亮度
+    /// 区色度衰减，防阴影灰雾/彩噪，不动中高亮色彩
+    var shadowChroma: Double = 0
+    /// 黑位锚定量 0...1（富士 NN 灰偏收口）：趾部轻压
+    /// 实去雾面抬高，不死黑、保留暖高光/冷阴影分色
+    var blackAnchor: Double = 0
+    /// LUT 前肤色保护量 0...1（续批六十）：肤色区进
+    /// LUT 前先收过量色度，防强性格预设把脸拍脏/死白；
+    /// 哈苏 HNCS 低侵略性给高值，其余机型中等兜底
+    var skinProtect: Double = 0.35
+    /// 暖偏只给中高亮量 0...1（iPhone 5s 暖旧/富士
+    /// NN 琥珀高光）：阴影不染黄，防整张尿黄感
+    var warmMidHigh: Double = 0
+    /// 红黄饱和上限量 0...1（富士 CN 近景人像收红黄
+    /// 溢出）：只压高饱和暖色，不动青绿阴影分色
+    var redYellowCap: Double = 0
+    /// 色彩分离量 0...1（华为 P9 德味/诺基亚墨绿深蔚）：
+    /// 中等色度区 vibrance 式分离，不靠全局饱和硬拉
+    var separation: Double = 0
+    /// 中间调反差量 0...1（理光正片拆反差）：陡 S 线
+    /// 一部分拆到受控中间调，保天空/灰阶连续防色带
+    var midContrast: Double = 0
+    /// 中灰清雾量 0...1（富士 NN 灰偏）：中灰区轻去雾
+    /// 再分色，黑位锚定（blackAnchor）仍在 LUT 后收尾
+    var fogClear: Double = 0
 
     static func == (lhs: FilmStock, rhs: FilmStock) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
@@ -347,103 +411,103 @@ extension FilmStock {
         // 诺基亚 808「浓」：加强版回调 15% 烘焙 LUT（refs/nokia808）
         FilmStock(
             id: "nokia808-vivid", name: "浓郁直出", note: "诺基亚 808 · 墨绿深蔚 · 浓郁",
-            temperatureShift: 0, tintShift: 0, saturation: 1, contrast: 1, brightness: 0,
-            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1, 1)],
-            grain: 0.05, halation: 0.04, cameraID: "nokia808", cameraName: "诺基亚 808",
+            temperatureShift: 0, tintShift: 0, saturation: 0.99, contrast: 1.04, brightness: 0,
+            matrix: nil, toneCurve: [(0, 0), (0.25, 0.248), (0.5, 0.5), (0.75, 0.74), (1, 0.97)],
+            grain: 0, halation: 0.04, cameraID: "nokia808", cameraName: "诺基亚 808",
             cameraIntro: "大底 PureView 的浓郁直出：墨绿深沉、天空深蔚、红正而深，灰的真灰彩的真彩。",
-            cameraTags: ["大底", "浓郁", "墨绿"], cubeName: "Nokia808Vivid", defaultStrength: 0.65),
+            cameraTags: ["大底", "浓郁", "墨绿"], cubeName: "Nokia808Vivid", defaultStrength: 0.62, vignette: 0, highlightShoulder: 1.2, shadowChroma: 0.5, skinProtect: 0.35, separation: 0.45),
         FilmStock(
             id: "nokia808-natural", name: "自然纯净", note: "诺基亚 808 · 自然纯净 · 低噪",
-            temperatureShift: 0, tintShift: 0, saturation: 1, contrast: 1, brightness: 0,
-            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1, 1)],
-            grain: 0.03, halation: 0.025, cameraID: "nokia808", cameraName: "诺基亚 808",
+            temperatureShift: 0, tintShift: 0, saturation: 0.98, contrast: 1.03, brightness: 0,
+            matrix: nil, toneCurve: [(0, 0), (0.25, 0.249), (0.5, 0.5), (0.75, 0.745), (1, 0.975)],
+            grain: 0, halation: 0.025, cameraID: "nokia808", cameraName: "诺基亚 808",
             cameraIntro: "大底 PureView 的浓郁直出：墨绿深沉、天空深蔚、红正而深，灰的真灰彩的真彩。",
-            cameraTags: ["大底", "浓郁", "墨绿"], cubeName: "Nokia808Natural", defaultStrength: 0.67),
+            cameraTags: ["大底", "浓郁", "墨绿"], cubeName: "Nokia808Natural", defaultStrength: 0.58, vignette: 0, highlightShoulder: 1.1, shadowChroma: 0.3, skinProtect: 0.4, separation: 0.25),
         // 哈苏 X2D「净」：HNCS 中性干净、肤色克制（refs/hasselblad-x2d）
         FilmStock(
             id: "x2d-hncs", name: "HNCS 自然", note: "哈苏 X2D · 中性干净 · 肤色准",
-            temperatureShift: 0, tintShift: 0, saturation: 1, contrast: 1, brightness: 0,
-            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1, 1)],
-            grain: 0.025, halation: 0.02, cameraID: "hasselbladx2d", cameraName: "哈苏 X2D",
+            temperatureShift: 0, tintShift: 0, saturation: 1.0, contrast: 0.99, brightness: 0,
+            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.498), (0.75, 0.73), (1, 0.95)],
+            grain: 0, halation: 0.02, cameraID: "hasselbladx2d", cameraName: "哈苏 X2D",
             cameraIntro: "中画幅自然色彩：中性极干净、肤色不黄不红、高光滚降柔和、暗部有层次。",
-            cameraTags: ["中画幅", "自然", "人像"], cubeName: "HasselbladX2DHNCS", defaultStrength: 0.68),
+            cameraTags: ["中画幅", "自然", "人像"], cubeName: "HasselbladX2DHNCS", defaultStrength: 0.46, vignette: 0, highlightShoulder: 1.7, skinProtect: 0.85),
         FilmStock(
             id: "x2d-portrait", name: "人像柔和", note: "哈苏 X2D · 人像柔和 · 肤色优先",
-            temperatureShift: 0, tintShift: 0, saturation: 1, contrast: 1, brightness: 0,
-            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1, 1)],
-            grain: 0.03, halation: 0.04, cameraID: "hasselbladx2d", cameraName: "哈苏 X2D",
+            temperatureShift: 0, tintShift: 0, saturation: 0.99, contrast: 0.98, brightness: 0,
+            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.498), (0.75, 0.725), (1, 0.945)],
+            grain: 0, halation: 0.04, cameraID: "hasselbladx2d", cameraName: "哈苏 X2D",
             cameraIntro: "中画幅自然色彩：中性极干净、肤色不黄不红、高光滚降柔和、暗部有层次。",
             cameraTags: ["中画幅", "自然", "人像"], softness: 0.12,
-            cubeName: "HasselbladX2DPortrait", defaultStrength: 0.67),
+            cubeName: "HasselbladX2DPortrait", defaultStrength: 0.48, vignette: 0, highlightShoulder: 1.6, skinProtect: 0.95),
         // iPhone 5s「暖旧」：暖黄绿、橙红、青蓝、黑位抬起（refs/iphone5s）
         FilmStock(
             id: "iphone5s-vintage", name: "古早微暖", note: "iPhone 5s · 微暖泛旧 · 光晕噪点",
-            temperatureShift: 0, tintShift: 0, saturation: 1, contrast: 1, brightness: 0,
-            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1, 1)],
-            grain: 0.35, halation: 0.55, cameraID: "iphone5s", cameraName: "iPhone 5s",
+            temperatureShift: 0, tintShift: 0, saturation: 0.96, contrast: 1.03, brightness: 0,
+            matrix: nil, toneCurve: [(0, 0), (0.25, 0.255), (0.5, 0.5), (0.75, 0.73), (1, 0.95)],
+            grain: 0.06, halation: 0.55, cameraID: "iphone5s", cameraName: "iPhone 5s",
             cameraIntro: "早期手机的暖、旧、柔：黄绿发灰、红偏橙、天空青蓝，高光带暖晕、暗部发灰带噪。",
             cameraTags: ["古早", "暖黄", "快照"], softness: 0.3,
-            cubeName: "IPhone5sVintage", defaultStrength: 0.65),
+            cubeName: "IPhone5sVintage", defaultStrength: 0.60, vignette: 0.12, highlightShoulder: 1.5, skinProtect: 0.45, warmMidHigh: 0.7, redYellowCap: 0.3),
         FilmStock(
             id: "iphone5s-clear", name: "清透日常", note: "iPhone 5s · 清透日常 · 微暖",
-            temperatureShift: 0, tintShift: 0, saturation: 1, contrast: 1, brightness: 0,
-            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1, 1)],
-            grain: 0.2, halation: 0.3, cameraID: "iphone5s", cameraName: "iPhone 5s",
+            temperatureShift: 0, tintShift: 0, saturation: 0.97, contrast: 1.02, brightness: 0,
+            matrix: nil, toneCurve: [(0, 0), (0.25, 0.252), (0.5, 0.5), (0.75, 0.735), (1, 0.955)],
+            grain: 0.12, halation: 0.3, cameraID: "iphone5s", cameraName: "iPhone 5s",
             cameraIntro: "早期手机的暖、旧、柔：黄绿发灰、红偏橙、天空青蓝，高光带暖晕、暗部发灰带噪。",
             cameraTags: ["古早", "暖黄", "快照"], softness: 0.15,
-            cubeName: "IPhone5sClear", defaultStrength: 0.68),
+            cubeName: "IPhone5sClear", defaultStrength: 0.56, vignette: 0, highlightShoulder: 1.4, skinProtect: 0.4, warmMidHigh: 0.3),
         // 理光 GR：同一相机，正片浓 / 负片淡（真 .cube LUT）
         FilmStock(
             id: "ricoh-positive", name: "正片", note: "理光 GR · 正片浓郁",
-            temperatureShift: 0, tintShift: 0, saturation: 1, contrast: 1, brightness: 0,
-            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1, 1)],
-            grain: 0.08, halation: 0.04, cameraID: "ricohgr", cameraName: "理光 GR",
+            temperatureShift: 0, tintShift: 0, saturation: 1.03, contrast: 1.03, brightness: 0,
+            matrix: nil, toneCurve: [(0, 0), (0.25, 0.245), (0.5, 0.5), (0.75, 0.745), (1, 0.975)],
+            grain: 0.16, halation: 0.04, cameraID: "ricohgr", cameraName: "理光 GR",
             cameraIntro: "街头正片浓、负片淡：正片沉稳浓郁，负片褪色安静。",
-            cameraTags: ["街头", "正片", "负片"], cubeName: "RicohGRPositive", defaultStrength: 0.68),
+            cameraTags: ["街头", "正片", "负片"], cubeName: "RicohGRPositive", defaultStrength: 0.64, vignette: 0.14, highlightShoulder: 0.9, skinProtect: 0.35, separation: 0.25, midContrast: 0.55),
         FilmStock(
             id: "ricoh-negative", name: "负片", note: "理光 GR · 负片褪色 · 安静日常",
-            temperatureShift: 0, tintShift: 0, saturation: 1, contrast: 1, brightness: 0,
-            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1, 1)],
-            grain: 0.12, halation: 0.05, cameraID: "ricohgr", cameraName: "理光 GR",
+            temperatureShift: 0, tintShift: 0, saturation: 1.01, contrast: 1.04, brightness: 0,
+            matrix: nil, toneCurve: [(0, 0.01), (0.25, 0.27), (0.5, 0.505), (0.75, 0.745), (1, 0.97)],
+            grain: 0.24, halation: 0.05, cameraID: "ricohgr", cameraName: "理光 GR",
             cameraIntro: "街头正片浓、负片淡：正片沉稳浓郁，负片褪色安静。",
-            cameraTags: ["街头", "正片", "负片"], cubeName: "RicohGRNegative", defaultStrength: 0.67),
+            cameraTags: ["街头", "正片", "负片"], cubeName: "RicohGRNegative", defaultStrength: 0.58, vignette: 0.12, highlightShoulder: 1.0, blackAnchor: 0.2, skinProtect: 0.5, midContrast: 0.25),
         // 富士三经典：CC / CN / NN，照原厂四宫格借鉴（refs/fujifilm）
         FilmStock(
             id: "fuji-cc", name: "CC 经典正片", note: "富士 · CC 沉稳 · 选择性去饱和",
-            temperatureShift: 0, tintShift: 0, saturation: 1, contrast: 1, brightness: 0,
-            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1, 1)],
-            grain: 0.05, halation: 0.03, cameraID: "fujifilm", cameraName: "富士",
+            temperatureShift: 0, tintShift: 0, saturation: 0.94, contrast: 1.04, brightness: 0,
+            matrix: nil, toneCurve: [(0, 0), (0.25, 0.245), (0.5, 0.5), (0.75, 0.74), (1, 0.965)],
+            grain: 0.14, halation: 0.03, cameraID: "fujifilm", cameraName: "富士",
             cameraIntro: "富士经典三款：CC 沉稳去饱和、CN 青绿负片、NN 暖旧柔。",
-            cameraTags: ["胶片模拟", "经典", "三款"], cubeName: "FujifilmCC", defaultStrength: 0.67),
+            cameraTags: ["胶片模拟", "经典", "三款"], cubeName: "FujifilmCC", defaultStrength: 0.60, vignette: 0, highlightShoulder: 1.1, skinProtect: 0.45, fogClear: 0.2),
         FilmStock(
             id: "fuji-cn", name: "CN 经典负片", note: "富士 · CN 青绿 · 暖高光",
-            temperatureShift: 0, tintShift: 0, saturation: 1, contrast: 1, brightness: 0,
-            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1, 1)],
-            grain: 0.06, halation: 0.04, cameraID: "fujifilm", cameraName: "富士",
+            temperatureShift: 0, tintShift: 0, saturation: 1.0, contrast: 1.04, brightness: 0,
+            matrix: nil, toneCurve: [(0, 0.008), (0.25, 0.265), (0.5, 0.505), (0.75, 0.745), (1, 0.97)],
+            grain: 0.18, halation: 0.04, cameraID: "fujifilm", cameraName: "富士",
             cameraIntro: "富士经典三款：CC 沉稳去饱和、CN 青绿负片、NN 暖旧柔。",
-            cameraTags: ["胶片模拟", "经典", "三款"], cubeName: "FujifilmCN", defaultStrength: 0.64),
+            cameraTags: ["胶片模拟", "经典", "三款"], cubeName: "FujifilmCN", defaultStrength: 0.58, vignette: 0, highlightShoulder: 1.0, skinProtect: 0.6, warmMidHigh: 0.25, redYellowCap: 0.7, midContrast: 0.2),
         FilmStock(
             id: "fuji-nn", name: "NN 怀旧负片", note: "富士 · NN 暖旧柔 · 橄榄绿",
-            temperatureShift: 0, tintShift: 0, saturation: 1, contrast: 1, brightness: 0,
-            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1, 1)],
-            grain: 0.06, halation: 0.05, cameraID: "fujifilm", cameraName: "富士",
+            temperatureShift: 0, tintShift: 0, saturation: 1.01, contrast: 0.99, brightness: 0,
+            matrix: nil, toneCurve: [(0, 0), (0.25, 0.24), (0.5, 0.498), (0.75, 0.735), (1, 0.96)],
+            grain: 0.1, halation: 0.05, cameraID: "fujifilm", cameraName: "富士",
             cameraIntro: "富士经典三款：CC 沉稳去饱和、CN 青绿负片、NN 暖旧柔。",
-            cameraTags: ["胶片模拟", "经典", "三款"], cubeName: "FujifilmNN", defaultStrength: 0.68),
+            cameraTags: ["胶片模拟", "经典", "三款"], cubeName: "FujifilmNN", defaultStrength: 0.50, vignette: 0, highlightShoulder: 1.1, shadowChroma: 0.2, blackAnchor: 0.6, skinProtect: 0.6, warmMidHigh: 0.35, redYellowCap: 0.35, fogClear: 0.6),
         // 华为 P9 徕卡：中性微冷、红扎实、绿深沉、蓝青冷（refs/huawei-p9）
         FilmStock(
             id: "p9-leica-standard", name: "徕卡标准", note: "华为 P9 · 徕卡标准 · 中性德味",
-            temperatureShift: 0, tintShift: 0, saturation: 1, contrast: 1, brightness: 0,
-            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1, 1)],
-            grain: 0.03, halation: 0.02, cameraID: "huaweip9", cameraName: "华为 P9",
+            temperatureShift: 0, tintShift: 0, saturation: 1.0, contrast: 1.04, brightness: 0,
+            matrix: nil, toneCurve: [(0, 0), (0.25, 0.245), (0.5, 0.5), (0.75, 0.74), (1, 0.965)],
+            grain: 0, halation: 0.02, cameraID: "huaweip9", cameraName: "华为 P9",
             cameraIntro: "徕卡双摄的德味：中性偏冷、红扎实深沉、绿沉下去、蓝青冷静，暗部深、高光有滚降。",
-            cameraTags: ["徕卡", "德味", "街头"], cubeName: "HuaweiP9LeicaStandard", defaultStrength: 0.67),
+            cameraTags: ["徕卡", "德味", "街头"], cubeName: "HuaweiP9LeicaStandard", defaultStrength: 0.54, vignette: 0, highlightShoulder: 1.1, skinProtect: 0.55, separation: 0.45),
         FilmStock(
             id: "p9-leica-vivid", name: "徕卡鲜艳", note: "华为 P9 · 徕卡鲜艳 · 浓郁对比",
-            temperatureShift: 0, tintShift: 0, saturation: 1, contrast: 1, brightness: 0,
-            matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1, 1)],
-            grain: 0.04, halation: 0.03, cameraID: "huaweip9", cameraName: "华为 P9",
+            temperatureShift: 0, tintShift: 0, saturation: 1.01, contrast: 1.04, brightness: 0,
+            matrix: nil, toneCurve: [(0, 0), (0.25, 0.245), (0.5, 0.5), (0.75, 0.745), (1, 0.97)],
+            grain: 0, halation: 0.03, cameraID: "huaweip9", cameraName: "华为 P9",
             cameraIntro: "徕卡双摄的德味：中性偏冷、红扎实深沉、绿沉下去、蓝青冷静，暗部深、高光有滚降。",
-            cameraTags: ["徕卡", "德味", "街头"], cubeName: "HuaweiP9LeicaVivid", defaultStrength: 0.65),
+            cameraTags: ["徕卡", "德味", "街头"], cubeName: "HuaweiP9LeicaVivid", defaultStrength: 0.58, vignette: 0, highlightShoulder: 1.0, skinProtect: 0.5, separation: 0.7, midContrast: 0.2),
     ]
 
     /// 用户导入的 .cube LUT 包装成一个风格（存 Documents/LUTs）
@@ -452,7 +516,7 @@ extension FilmStock {
             id: "imported-\(name)", name: name, note: "导入 LUT · \(name)",
             temperatureShift: 0, tintShift: 0, saturation: 1, contrast: 1, brightness: 0,
             matrix: nil, toneCurve: [(0, 0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1, 1)],
-            grain: 0.04, halation: 0.03, cameraID: "custom", cameraName: "导入 LUT",
+            grain: 0, halation: 0.03, cameraID: "custom", cameraName: "导入 LUT",
             cameraIntro: "你导入的 .cube LUT，强度可调。",
             cameraTags: ["导入", "LUT"], cubeName: name, defaultStrength: 0.66)
     }
@@ -527,10 +591,10 @@ enum MarkPosition: String, CaseIterable, Identifiable, Equatable {
 
 /// 用户可调的后期参数。拍摄预览与拍后编辑共用同一套，数值在 UI 上实时显示。
 struct FilmAdjustments: Equatable {
-    var grain: Double = 0.35       // 颗粒强度 0...1（默认回收，防白噪发雾）
+    var grain: Double = 0          // 颗粒量 0...1：0=关；切风格写入机型默认，滑杆可改可关
     var grainSize: Double = 0.5    // 颗粒大小 0...1（与强度分开调）
     var halation: Double = 0.12     // 高光红晕 0...1
-    var vignette: Double = 0.04    // 暗角 0...1
+    var vignette: Double = 0       // 暗角 0...1：0=关；切风格写入机型默认，滑杆可改可关
     var lightLeak: Double = 0.0    // 漏光 0...1
     // 水印 / 时间戳：默认关闭，只在设置里开启
     var markStyle: MarkStyle = .off
@@ -580,4 +644,72 @@ struct FilmAdjustments: Equatable {
     var paletteTone: Double = 0            // 色调 -100...100（纵轴：冷暖/曲线偏移）
     var paletteColor: Double = 0           // 颜色 -100...100（横轴：饱和/色偏）
     var paletteIntensity: Double = 100     // 调色板强度 0...100（底部刻度）
+}
+
+extension FilmAdjustments {
+    /// 硬旁路归一（续批五十七）：原片/油润进管线前清掉
+    /// 胶片残留（强度/颗粒/质感/调色板/对比饱和/暗角/
+    /// 漏光/halation），只留锐化开关、光圈、水印与曝光
+    /// 字段本身（油润 -0.3EV 在采集侧叠加，不在此动）。
+    /// 旁路靠分流不靠参数归零假装，本归一是第二道保险。
+    func normalizedForOriginal() -> FilmAdjustments {
+        var a = self
+        a.originalMode = true
+        a.strength = 0; a.grain = 0; a.grainEnabled = false
+        a.texture = .standard; a.textureIntensity = 0
+        a.contrast = 1; a.saturation = 1
+        a.paletteTone = 0; a.paletteColor = 0
+        a.vignette = 0; a.lightLeak = 0; a.halation = 0
+        a.clarity = 0
+        return a
+    }
+    /// 切回原生/油润时清 UI 侧胶片残留（续批五十七）：
+    /// 与 normalizedForOriginal 同口径但保留 originalMode
+    /// 由调用方随后写入，避免切档把旧 adj 带进新模式。
+    mutating func clearFilmResidue() {
+        strength = 0; grain = 0; grainEnabled = false
+        texture = .standard; textureIntensity = 0.35
+        contrast = 1; saturation = 1; exposure = 0
+        paletteTone = 0; paletteColor = 0; paletteIntensity = 100
+        vignette = 0; lightLeak = 0; halation = 0.12
+        clarity = 0
+    }
+    /// 切风格写入机型颗粒/暗角默认（续批五十八）：字段
+    /// 语义是「默认是否启用+量」，干净数码机 grain=0
+    /// 不启用、胶片/街拍机按表开亮度门控颗粒；暗角
+    /// 独立写入 adj.vignette。写入后只认用户滑杆，
+    /// adj.grain/adj.vignette 拉到 0 即关（引擎不再叠
+    /// 机型权重/基准），手动开则滑杆拉起或选颗粒档。
+    mutating func applyStockDefaults(_ stock: FilmStock) {
+        grain = stock.grain
+        grainEnabled = stock.grain > 0.001
+        grainSize = 0.3 + 0.5 * stock.grain
+        vignette = stock.vignette
+    }
+    /// 入口数值收敛（续批五十七 A/B 放大器排查）：非有限
+    /// 值/越界滑杆在进管线前钳回合法域，防 NaN 污染整图
+    /// 或强度混合公式被极端值放大出断层。
+    func sanitized() -> FilmAdjustments {
+        var a = self
+        func clamp(_ v: Double, _ lo: Double, _ hi: Double,
+                   _ fallback: Double) -> Double {
+            v.isFinite ? min(max(v, lo), hi) : fallback
+        }
+        a.strength = clamp(a.strength, 0, 1, 0.66)
+        a.grain = clamp(a.grain, 0, 1, 0)
+        a.grainSize = clamp(a.grainSize, 0, 1, 0.5)
+        a.halation = clamp(a.halation, 0, 1, 0.12)
+        a.vignette = clamp(a.vignette, 0, 1, 0)
+        a.lightLeak = clamp(a.lightLeak, 0, 1, 0)
+        a.exposure = clamp(a.exposure, -2, 2, 0)
+        a.contrast = clamp(a.contrast, 0.7, 1.3, 1)
+        a.saturation = clamp(a.saturation, 0, 2, 1)
+        a.textureIntensity = clamp(a.textureIntensity, 0, 0.65, 0.35)
+        a.clarity = clamp(a.clarity, -1, 1, 0)
+        a.aperture = clamp(a.aperture, 1.4, 16, 16)
+        a.paletteTone = clamp(a.paletteTone, -100, 100, 0)
+        a.paletteColor = clamp(a.paletteColor, -100, 100, 0)
+        a.paletteIntensity = clamp(a.paletteIntensity, 0, 100, 100)
+        return a
+    }
 }

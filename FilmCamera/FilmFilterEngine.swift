@@ -33,12 +33,19 @@ final class FilmProcessor {
     init() {
         let srgb = Self.sRGBSpace
         if let device = Self.metalDevice {
+            // 中间缓冲半浮点（续批五十七）：LUT 前后不反复
+            // 转 8-bit，理光正片灰阶跳/天空肤色断层收口；
+            // 最终编码仍显式 RGBA8 收敛（heif/jpeg 路径）
             context = CIContext(mtlDevice: device, options: [
                 .cacheIntermediates: false,
+                .workingFormat: NSNumber(
+                    value: CIFormat.RGBAh.rawValue),
                 .workingColorSpace: srgb, .outputColorSpace: srgb])
         } else {
             context = CIContext(options: [
                 .useSoftwareRenderer: false,
+                .workingFormat: NSNumber(
+                    value: CIFormat.RGBAh.rawValue),
                 .workingColorSpace: srgb, .outputColorSpace: srgb])
         }
     }
@@ -94,8 +101,88 @@ final class FilmProcessor {
     /// renderHEIF 靠身份确认原基底逐像素补偿 gain map
     /// （见 compensatedGainMap），并发成片互不覆盖。
     var processPairs = SmallLRU<
-        ObjectIdentifier, (input: CIImage, output: CIImage)>(
-            capacity: 4)
+        ObjectIdentifier,
+        (input: CIImage, output: CIImage,
+         stockID: String, uiStrength: Double,
+         originalMode: Bool)>(capacity: 4)
+    /// 重风格 LUT（续批五十七 gain map 冲突拦截）：影调
+    /// 改写强的款在高强度下显式降级纯 SDR，不硬挂旧
+    /// gain map 防 EDR 提亮光晕/高光回弹断层
+    static let heavyGainDowngradeStocks: Set<String> = [
+        "ricoh-positive", "p9-leica-vivid",
+        "nokia808-vivid", "fuji-cc"]
+    /// LUT 告警预设（续批五十九）：哈苏高光裁切 17%、
+    /// 理光正片灰阶跳、诺基亚浓灰偏、富士 NN 灰偏四款；
+    /// 强度 >0.58 时 gain map 先降级 SDR（见守门函数），
+    /// 默认强度下哈苏 0.46/NN 0.50 保留 HDR，诺基亚浓
+    /// 0.62/理光正片 0.64 默认即降级防 EDR 放大告警
+    static let warningGainDowngradeStocks: Set<String> = [
+        "x2d-hncs", "ricoh-positive",
+        "nokia808-vivid", "fuji-nn"]
+    /// 预览高侵略性预设（续批六十一）：理光正片冲感/
+    /// 诺基亚浓郁墨绿深蔚，预览强度系数更收（0.75），
+    /// 其余机型 0.8；成片强度不受影响
+    static let previewAggressiveStocks: Set<String> = [
+        "ricoh-positive", "nokia808-vivid"]
+    /// 成片渲染背压门（续批五十七）：连拍后台成片并发
+    /// 上限随热状态/低电量收紧（3/2/1），排队等待不
+    /// 丢快门（快门在采集侧已释放），防内存/热冲顶被
+    /// 系统杀后台保存。只在成片外层入口 acquire，
+    /// 管线内部渲染不重复占槽防死锁。
+    final class RenderGate {
+        private let cond = NSCondition()
+        private var active = 0
+        private var waiting = 0
+        func acquire() {
+            cond.lock()
+            waiting += 1
+            while active >= Self.limit {
+                cond.wait()
+            }
+            waiting -= 1
+            active += 1
+            let depth = waiting
+            cond.unlock()
+            if depth > 0 {
+                BootLog.verbose(
+                    "renderGate queue depth=\(depth)")
+            }
+        }
+        func release() {
+            cond.lock()
+            active = max(0, active - 1)
+            cond.broadcast()
+            cond.unlock()
+        }
+        private static var limit: Int {
+            switch ProcessInfo.processInfo.thermalState {
+            case .critical:
+                return LumenConstants.renderSlotsCritical
+            case .serious:
+                return LumenConstants.renderSlotsSerious
+            default:
+                return ProcessInfo.processInfo
+                    .isLowPowerModeEnabled
+                    ? LumenConstants.renderSlotsSerious
+                    : LumenConstants.renderSlotsNormal
+            }
+        }
+    }
+    let renderGate = RenderGate()
+    /// 背压包裹成片处理+编码+落盘（调用方在后台队列）；
+    /// 登记/纹理归还在 process 内即时完成，写库在槽内
+    /// 串行收口、与快门解耦（续批五十七）
+    func withRenderSlot<T>(_ body: () -> T) -> T {
+        renderGate.acquire()
+        defer { renderGate.release() }
+        return body()
+    }
+    func withRenderSlotAsync<T>(
+        _ body: () async -> T) async -> T {
+        renderGate.acquire()
+        defer { renderGate.release() }
+        return await body()
+    }
     static func hdrKey(_ extent: CGRect) -> String {
         "\(Int(extent.width.rounded()))x\(Int(extent.height.rounded()))"
     }
@@ -302,7 +389,7 @@ final class FilmProcessor {
     /// 预览掩膜缓存：Vision 前景实例分割（人物/静物/宠物
     /// 主体都覆盖）约 8fps 在后台队列跑 512 宽小图，预览
     /// 管线只读缓存掩膜做低分辨率虚化，不碰采集管线、
-    /// 不加 DepthDataOutput（避免与 4K120/Live/RAW 抢
+    /// 不加 DepthDataOutput（避免与视频/Live/RAW 抢
     /// format）；成片仍用系统真实深度/抠图，预览是近似。
     let previewMaskLock = NSLock()
     var previewMask: CIImage?
@@ -396,6 +483,15 @@ final class FilmProcessor {
             self.previewMaskAt = Date().timeIntervalSince1970
             self.previewMaskLock.unlock()
         }
+    }
+
+    /// 切模式清预览景深掩膜（续批四十九），旧主体掩膜
+    /// 不残留到新模式首帧虚化
+    func clearPreviewMask() {
+        previewMaskLock.lock()
+        previewMask = nil
+        previewMaskAt = 0
+        previewMaskLock.unlock()
     }
 
     func cachedPreviewMask() -> CIImage? {
@@ -862,6 +958,28 @@ final class FilmProcessor {
         return pair.input
     }
 
+    /// gain map 冲突决策（续批五十七、五十九收紧）：
+    /// 告警预设强度 >0.58、重风格 >=0.75 或任意胶片
+    /// >=0.85 时，旧 gain map 在 EDR 提亮易放大裁切/
+    /// 灰阶跳/光晕，显式降级纯 SDR（调用方回退
+    /// JPEG/HEIF 静图不丢图）；其余走逐像素补偿保留
+    /// HDR；原片/无配对（纯转码）不拦截。true=降级。
+    func shouldDowngradeGainMap(forProcessed image: CIImage,
+                                adj: FilmAdjustments?) -> Bool {
+        guard let adj, !adj.originalMode else { return false }
+        hdrLock.lock(); defer { hdrLock.unlock() }
+        guard let pair = processPairs.get(ObjectIdentifier(image)),
+              pair.output === image, !pair.originalMode
+        else { return false }
+        let heavy = Self.heavyGainDowngradeStocks
+            .contains(pair.stockID)
+        let warning = Self.warningGainDowngradeStocks
+            .contains(pair.stockID)
+        return pair.uiStrength >= 0.85
+            || (heavy && pair.uiStrength >= 0.75)
+            || (warning && pair.uiStrength > 0.58)
+    }
+
     // MARK: - 主管线
 
     /// 主管线入口：成片渲染（非预览、大图）时登记输入/输出
@@ -875,7 +993,52 @@ final class FilmProcessor {
                  matteImage: CIImage? = nil,
                  focalLengthMM: Double = 24,
                  visionDepthFallback: Bool = false) -> CIImage {
-        let output = processImpl(input, stock: stock, adj: adj,
+        // 入口收敛（续批五十七）：数值钳制防 NaN/极端值
+        // 放大；输入色彩空间不覆盖内嵌 ICC（sRGB 工作
+        // 空间由 CIContext 声明，P3 正确转换进 sRGB，
+        // A/B 放大器排查结论，见类头注释）
+        let adj = adj.sanitized()
+        // 硬旁路分流（续批五十七）：原片/油润在入口直接
+        // 分流 processOriginal，永不进胶片 processImpl，
+        // 不靠参数归零假旁路锐化/LUT/颗粒；归一清残留
+        // 是第二道保险。gain map 配对仍登记（油润基底
+        // 轻改、补偿路径需要原基底；原生直通不经此）
+        if adj.originalMode {
+            let clean = adj.normalizedForOriginal()
+            let output = processOriginal(
+                input, adj: clean, preview: preview,
+                zebra: zebra, focusPoint: focusPoint,
+                depthImage: depthImage, matteImage: matteImage,
+                focalLengthMM: focalLengthMM,
+                visionDepthFallback: visionDepthFallback)
+            if !preview, input.extent.width >= 1000,
+               input.extent.width.isFinite {
+                hdrLock.lock()
+                processPairs.set(
+                    (input: input, output: output,
+                     stockID: stock.id, uiStrength: 0,
+                     originalMode: true),
+                    for: ObjectIdentifier(output))
+                hdrLock.unlock()
+            }
+            return output
+        }
+        // 预览降采样前置（续批五十七）：进色彩映射前先
+        // 收至屏幕匹配量级，省算力防切档微抖；取景层
+        // 已降 640/854 时此处不重复缩。成片全分辨率。
+        // 焦点为归一化坐标、深度/抠图在管线内按 extent
+        // 对齐，降采样不串位。强度混合在半浮点中间
+        // 缓冲完成（workingFormat RGBAh），非低位深插值
+        var pipeInput = input
+        if preview, input.extent.width
+            > LumenConstants.previewMaxWidth,
+           input.extent.width.isFinite {
+            let scale = LumenConstants.previewMaxWidth
+                / input.extent.width
+            pipeInput = input.transformed(
+                by: CGAffineTransform(scaleX: scale, y: scale))
+        }
+        let output = processImpl(pipeInput, stock: stock, adj: adj,
                                  cubeLUT: cubeLUT, seed: seed,
                                  zebra: zebra, preview: preview,
                                  focusPoint: focusPoint,
@@ -885,16 +1048,62 @@ final class FilmProcessor {
                                  visionDepthFallback: visionDepthFallback)
         if !preview, input.extent.width >= 1000,
            input.extent.width.isFinite {
+            // 成片登记即时完成（续批五十七）：配对+机型+
+            // 强度在此落登记表，写库/EXIF 在后台槽内，
+            // 连拍不卡快门、gain map 决策有据可查
             hdrLock.lock()
-            processPairs.set((input: input, output: output),
-                             for: ObjectIdentifier(output))
+            processPairs.set(
+                (input: input, output: output,
+                 stockID: stock.id, uiStrength: adj.strength,
+                 originalMode: false),
+                for: ObjectIdentifier(output))
             hdrLock.unlock()
         }
         return output
     }
 
-    /// preview=true（取景）：只做曝光 + LUT/矩阵/曲线/饱和等色彩步 +
-    /// 强度混合 + 斑马纹；跳过颗粒/halation/暗角/漏光/
+    /// 原片/油润硬旁路（续批五十七自 processImpl 抽出）：
+    /// 只走油润干净向（无锐化时）+ 光圈景深 + 斑马纹，
+    /// 胶片 LUT/颗粒/暗角/质感/锐化精修一概不进。
+    /// 原生（锐化开）基底不改、系统锐化保留不叠加。
+    func processOriginal(_ input: CIImage, adj: FilmAdjustments,
+                         preview: Bool, zebra: Bool,
+                         focusPoint: CGPoint?,
+                         depthImage: CIImage?,
+                         matteImage: CIImage?,
+                         focalLengthMM: Double,
+                         visionDepthFallback: Bool) -> CIImage {
+        let extent = input.extent
+        guard extent.width > 0, extent.height > 0,
+              extent.width.isFinite, extent.height.isFinite
+        else { return input }
+        let visionMatte = (!preview && visionDepthFallback
+            && adj.aperture < 15.9
+            && depthImage == nil && matteImage == nil)
+            ? finalSubjectMask(for: input) : nil
+        let effectiveMatte = matteImage ?? visionMatte
+            ?? (preview ? cachedPreviewMask() : nil)
+        var out = input
+        if !adj.sharpeningEnabled {
+            out = applyOilyClean(out, extent: extent,
+                                 preview: preview)
+        }
+        out = applyApertureBlur(
+            out, adj: adj, extent: extent,
+            depthImage: depthImage,
+            matteImage: effectiveMatte,
+            focusPoint: focusPoint,
+            focalLengthMM: focalLengthMM,
+            matteIsEstimated: visionMatte != nil)
+        if zebra { out = applyZebra(out, extent: extent) }
+        return checkedSize(out, extent: extent, stage: "original")
+    }
+
+    /// preview=true（取景克制档，续批六十一）：只做曝光 +
+    /// LUT 前软肩（×1.15）/暗部去色度下限/LUT/矩阵/曲线/
+    /// 饱和/影调分区/色彩守护等色彩步（与成片同源，强度
+    /// ×0.8、高侵略性 ×0.75 定调不吃满血）+ 强度混合 +
+    /// 斑马纹；跳过颗粒/halation/暗角/漏光/
     /// 质感光晕柔肤/机身柔化/锐化等重活与发雾项，取景更透、更省电。
     /// preview=false（成片/Live/编辑保存）：全套不变（各发雾项已收敛）。
     /// 光圈景深（Fu 恢复）：adj.aperture<16 且有深度/抠图时
@@ -922,31 +1131,12 @@ final class FilmProcessor {
         guard extent.width > 0, extent.height > 0,
               extent.width.isFinite, extent.height.isFinite else { return input }
 
-        // 原片：一键关闭全部模拟/质感/颗粒/暗角直拍；
-        // 默认无锐化，只有用户在原片页主动开锐化才轻微锐化。
+        // 原片已在 process 入口硬分流（续批五十七）；
+        // 直调 processImpl 带 originalMode 属误用，记
+        // 单行降级日志并退原图，不假装走胶片管线
         if adj.originalMode {
-            var out = input
-            // 采集恒 .quality 后系统已做 Deep Fusion 锐化：
-            // 原生不再叠 unsharp（叠了出光晕假锐、画质更差）；
-            // 油润走「数毛不锐化」干净向（续批三十五）：不靠
-            // 糊出油感——无光晕、无抬黑、饱和微收、黑位扎实、
-            // 高光肩部平缓滚降，再以大半径低量微反差立住
-            // 纹理（局部中高频对比，非边缘锐化、无白边），
-            // 最后极轻去锐化混合只压系统锐化峰。预览同步
-            // 影调/色彩步（所见接近成片），重活只在成片。
-            if !adj.sharpeningEnabled {
-                out = applyOilyClean(out, extent: extent,
-                                     preview: preview)
-            }
-            out = applyApertureBlur(
-                out, adj: adj, extent: extent,
-                depthImage: depthImage,
-                matteImage: effectiveMatte,
-                focusPoint: focusPoint,
-                focalLengthMM: focalLengthMM,
-                matteIsEstimated: visionMatte != nil)
-            if zebra { out = applyZebra(out, extent: extent) }
-            return checkedSize(out, extent: extent, stage: "original")
+            BootLog.write("fallback: processImpl originalMode direct call")
+            return input
         }
 
         // 0) 后期曝光（EV），预览/编辑实时生效
@@ -956,8 +1146,55 @@ final class FilmProcessor {
         }
 
         if let cubeLUT {
+            // 先软肩再 LUT（续批五十六）：亮部冲顶直喂查表
+            // 易发灰偏紫，先极克制压肩保次高光过渡
+            // 预览防糊闸一（续批六十一）：取景帧软肩再
+            // 加一档（×1.15，函数内封顶 2.0），逆光灯牌
+            // 进 LUT 前先收口不炸死白/发紫；成片原量
+            img = applyPreLUTShoulder(
+                img, amount: stock.highlightShoulder
+                    * (preview ? 1.15 : 1))
+            // 肤色保护+机型色彩逻辑同在 LUT 前（续批六十）：
+            // 肤色/暗部杂色/中灰雾/红黄溢出先进安全区再
+            // 查表，辨识度靠色相分裂方向不靠谁更灰更糊；
+            // 预览/成片同参，强度混合仍在 LUT 后统一缩放
+            // 预览防糊闸二（续批六十一）：暗部去色度给
+            // 全机型下限，阴影不糊成脏色团；成片传 0
+            // 只认机型表值，与成片观感差仅暗部更干净
+            img = applyPreLUTColor(
+                img, stock: stock, extent: extent,
+                previewShadowChroma: preview
+                    ? LumenConstants.previewShadowChromaFloor : 0)
             // 有真实 .cube LUT 时优先用 LUT 定色（RawTherapee / t3mujinpack 等开源库）
+            // LUT 失效退原图并记单行降级日志（续批五十七，
+            // 不静默、不黑图；apply 内已限频防逐帧刷日志）
             img = cubeLUT.apply(to: img) ?? img
+            // 外层锚点（续批五十七，九机型表阻尼映射）：
+            // .cube 已烘焙性格，外层只补微量对比/饱和+
+            // 机型软肩曲线+暗部去色/黑位锚定，防叠双份
+            // 死黑/肤色脏。量随强度混合缩放（本步在混合
+            // 前），预览/成片同参。非 LUT 路径已在下方
+            // else 分支用同一组字段，不重复叠加。
+            if abs(stock.contrast - 1) > 0.001
+                || abs(stock.saturation - 1) > 0.001 {
+                img = img.applyingFilter("CIColorControls",
+                    parameters: [
+                        kCIInputSaturationKey:
+                            stock.isMonochrome ? 0 : stock.saturation,
+                        kCIInputContrastKey: stock.contrast,
+                        kCIInputBrightnessKey: stock.brightness])
+            }
+            let anchorPts = stock.toneCurve
+            if anchorPts.count == 5 {
+                img = img.applyingFilter("CIToneCurve", parameters: [
+                    "inputPoint0": CIVector(x: anchorPts[0].0, y: anchorPts[0].1),
+                    "inputPoint1": CIVector(x: anchorPts[1].0, y: anchorPts[1].1),
+                    "inputPoint2": CIVector(x: anchorPts[2].0, y: anchorPts[2].1),
+                    "inputPoint3": CIVector(x: anchorPts[3].0, y: anchorPts[3].1),
+                    "inputPoint4": CIVector(x: anchorPts[4].0, y: anchorPts[4].1)])
+            }
+            img = applyStockAnchors(img, stock: stock,
+                                    extent: extent)
         } else {
             // 1) 白平衡倾向
             if stock.temperatureShift != 0 || stock.tintShift != 0 {
@@ -992,11 +1229,18 @@ final class FilmProcessor {
                 kCIInputBrightnessKey: stock.brightness])
         }
 
-        // 4.5) 用户对比 / 饱和微调（倍率，1 = 不变）
-        if abs(adj.contrast - 1) > 0.001 || abs(adj.saturation - 1) > 0.001 {
+        // 4.5) 用户对比 / 饱和微调（倍率，1 = 不变）；
+        // 预览克制档（续批六十一）：偏离量同乘预览系数，
+        // 实时帧不叠满血微调发冲，成片原量
+        let microScale = preview
+            ? LumenConstants.previewStrengthFactor : 1
+        let adjContrast = 1 + (adj.contrast - 1) * microScale
+        let adjSaturation = 1 + (adj.saturation - 1) * microScale
+        if abs(adjContrast - 1) > 0.001
+            || abs(adjSaturation - 1) > 0.001 {
             img = img.applyingFilter("CIColorControls", parameters: [
-                kCIInputSaturationKey: adj.saturation,
-                kCIInputContrastKey: adj.contrast,
+                kCIInputSaturationKey: adjSaturation,
+                kCIInputContrastKey: adjContrast,
                 kCIInputBrightnessKey: 0])
         }
 
@@ -1061,11 +1305,22 @@ final class FilmProcessor {
 
         // 8) 暗角（CIVignette 无 inputCenter，真机 setValue 抛 NSUnknownKeyException 闪退；
         // CIVignetteEffect 才有 inputCenter/inputRadius/inputIntensity/inputFalloff）
-        if !preview, adj.vignette > 0.01 {
+        // 暗角与裁切锚点同源（续批五十七）：extent 即
+        // 裁切后成片范围（方向已转正、保存 orientation=1），
+        // 中心取裁切框中心，竖/横/独立裁切不偏心。
+        // 量只认 adj.vignette（续批五十八）：机型默认已在
+        // 切风格时写入 adj，不再叠机型基准防双份；
+        // adj.vignette=0 为用户/缩略图/样片明确关
+        let effectiveVignette = adj.vignette > 0.001
+            ? adj.vignette : 0
+        if !preview, effectiveVignette > 0.01 {
             img = img.applyingFilter("CIVignetteEffect", parameters: [
                 kCIInputCenterKey: CIVector(x: extent.midX, y: extent.midY),
-                kCIInputIntensityKey: adj.vignette * 0.7,
-                kCIInputRadiusKey: max(extent.width, extent.height) * 0.75,
+                // 续批五十六克制暗角：强度系数 0.7→0.55、
+                // 半径放宽 0.75→0.85 长边，宽半径低强度
+                // 只收视线不露滤镜感（机型默认见 CameraTypes 表）
+                kCIInputIntensityKey: effectiveVignette * 0.55,
+                kCIInputRadiusKey: max(extent.width, extent.height) * 0.85,
                 "inputFalloff": 0.5])
         }
 
@@ -1073,9 +1328,20 @@ final class FilmProcessor {
         // 约 2/3 处（66%）就有旧版 90 多的效果，右侧留加力。
         // 分段线性：UI 0.66 -> 实际 0.6045（=旧 0.93×0.65，
         // 默认效果不抬），UI 1.0 -> 实际 0.75 封顶（比旧满格
-        // 0.65 更强但仍不过艳）。各风格默认 0.64-0.68 实际
-        // 0.586-0.617，与旧默认 0.585-0.624 基本一致。
+        // 0.65 更强但仍不过艳）。各风格默认强度续批
+        // 五十九按机格分档 0.46-0.64，不再全守 0.64-0.68。
+        // 预览克制档（续批六十一）：预览强度乘系数只
+        // 定调（高侵略性理光正片/诺基亚浓郁更收），
+        // 守护/分区量随 effectiveStrength 同步收；颗粒/
+        // 暗角/halation/漏光/质感预览本就全关（见各步
+        // !preview 门控，暗光取景不叠噪糊阴影）；中间
+        // 缓冲 RGBAh 半浮点不变，混合不走 8-bit 硬混
+        let previewFactor = !preview ? 1.0
+            : (Self.previewAggressiveStocks.contains(stock.id)
+                ? LumenConstants.previewAggressiveStrengthFactor
+                : LumenConstants.previewStrengthFactor)
         let uiStrength = min(max(adj.strength, 0), 1.0)
+            * previewFactor
         let effectiveStrength = uiStrength <= 0.66
             ? uiStrength * 0.916
             : 0.6045 + (uiStrength - 0.66) * 0.428
@@ -1098,12 +1364,22 @@ final class FilmProcessor {
         // 预览与成片共用此步，所见与成片一致，不改性格。
         img = applyFilterGuard(img, amount: effectiveStrength,
                                extent: extent)
+        // 9.25) 影调分区（续批五十六）：暗部轻冷底/中灰
+        // 保肤色/亮部中性微暖收口，量随实际强度缩放；
+        // 黑白风格跳过不染色。预览与成片同参。
+        if !stock.isMonochrome {
+            img = applyTonalZones(img, amount: effectiveStrength,
+                                  extent: extent)
+        }
 
         // 9.3) 中间调微反差：大半径（长边 0.6%）低量局部
         // 对比，纹理立得住、无边缘白边（非锐化）；半径按
         // extent 比例，预览降采样与成片观感对齐。量随强度
         // 缩放，默认约 0.05，克制不抢性格。
-        if effectiveStrength > 0.01 {
+        // 续批四十九预览轻量：大半径微反差是逐帧重活，
+        // 只在成片档跑；预览色彩步（LUT/曲线/守护）不变，
+        // 所见色调一致、纹理成片更立体
+        if !preview, effectiveStrength > 0.01 {
             let maxSide = max(extent.width, extent.height)
             img = img.clampedToExtent()
                 .applyingFilter("CIUnsharpMask", parameters: [
@@ -1133,14 +1409,24 @@ final class FilmProcessor {
             matteIsEstimated: visionMatte != nil)
 
         // 10) 颗粒（独立开关，可叠加任意质感；强度沿用参数面板数值）：随机噪声 → 单色 → 按亮度加权（中间调最明显，模拟卤化银统计）
-        let grainAmount = (!preview && adj.grainEnabled && adj.texture == .grain)
-            ? (adj.texture == .grain ? adj.grain * 0.9 : stock.grain * adj.grain * 1.4) : 0
+        // 颗粒只认 adj（续批五十八）：机型默认量已在切
+        // 风格时写入 adj.grain 并置 grainEnabled（干净机
+        // 0 不启用），引擎不再乘机型权重；与质感档解耦，
+        // 默认颗粒可与标准/柔肤/光晕共存。用户滑杆拉到
+        // 0 即关（adj.grain=0 或 grainEnabled=false 均关），
+        // 拉起或选颗粒档即开。亮度门控在核内不变。
+        let grainAmount = (!preview && adj.grainEnabled)
+            ? adj.grain * 0.9 : 0
         if grainAmount > 0.01 {
             guard var noise = CIFilter(name: "CIRandomGenerator")?.outputImage else {
                 return checkedSize(img, extent: extent, stage: "grain")
             }
-            // 颗粒大小独立可调：grainSize 0=细腻 1=粗颗粒
-            let baseScale = max(1.0, extent.width / 1400.0)
+            // 颗粒大小独立可调：grainSize 0=细腻 1=粗颗粒。
+            // 续批五十六：缩放按长边/1800 换算（旧宽/1400，
+            // 横竖幅颗粒相对尺寸不一致），48MP 与 12MP
+            // 颗粒占画面比例一致、不糊块；公式预览/成片
+            // 同源（颗粒本身仅成片叠，取景保帧率不闪烁）
+            let baseScale = max(1.0, max(extent.width, extent.height) / 1800.0)
             let scale = baseScale * CGFloat(0.35 + adj.grainSize * 1.9)
             noise = noise.transformed(by: CGAffineTransform(scaleX: scale, y: scale)
                 .translatedBy(x: seed.truncatingRemainder(dividingBy: 997) * 137.0,
@@ -1157,6 +1443,7 @@ final class FilmProcessor {
                                NSNumber(value: grainAmount * 0.22)]) {
                 img = grained.cropped(to: extent)
             } else {
+                BootLog.write("fallback: grain kernel nil, overlay grain")
                 noise = noise.applyingFilter("CIColorMatrix", parameters: [
                     "inputRVector": CIVector(x: 0.33, y: 0.33, z: 0.33, w: 0),
                     "inputGVector": CIVector(x: 0.33, y: 0.33, z: 0.33, w: 0),
@@ -1356,6 +1643,14 @@ final class FilmProcessor {
               extent.width.isFinite, extent.height.isFinite,
               gainMap.extent.width > 0, gainMap.extent.height > 0
         else { return nil }
+        // 冲突拦截（续批五十七）：重风格高强度降级纯
+        // SDR，记单行日志可观测，调用方回退不丢照片
+        if shouldDowngradeGainMap(forProcessed: image, adj: adj) {
+            BootLog.write(
+                "fallback: gainMap downgraded to SDR strength=\(adj?.strength ?? -1)")
+            _ = processInput(matching: image, clear: true)
+            return nil
+        }
         // gain map 几何对齐：宽高比与基底不一致（裁切/旋转
         // 后 gain 未同步裁）时居中裁 gain 到基底宽高比，
         // 不非等比拉伸（拉伸会让高光增益横向错位）；宽高比
@@ -1673,17 +1968,6 @@ final class FilmProcessor {
         return result
     }
 
-    /// 旧入口兼容（左下水印），内部转 drawMarks。
-    static func drawWatermark(on image: UIImage) -> UIImage {
-        drawMarks(on: image, style: .watermark, position: .bottomLeft,
-                  customDateText: "")
-    }
-
-    /// 旧入口兼容（右下日期戳），内部转 drawMarks。
-    static func drawDateStamp(on image: UIImage) -> UIImage {
-        drawMarks(on: image, style: .date, position: .bottomRight,
-                  customDateText: "")
-    }
 }
 
 // MARK: - .cube LUT 加载器
@@ -1724,7 +2008,35 @@ struct CubeLUT {
         FilmProcessor.SmallLRU<String, CIFilter>(capacity: 16)
     static let filterCacheLock = NSLock()
 
+    /// apply 失效日志限频（续批五十七）：同 LUT 只记
+    /// 一次，防预览逐帧刷日志；集合有界整清
+    static var applyFailureLogged: Set<String> = []
+    static let applyFailureLock = NSLock()
+    static func logApplyFailureOnce(_ id: String) {
+        applyFailureLock.lock()
+        let first = !applyFailureLogged.contains(id)
+        if first {
+            if applyFailureLogged.count >= 32 {
+                applyFailureLogged.removeAll()
+            }
+            applyFailureLogged.insert(id)
+        }
+        applyFailureLock.unlock()
+        if first {
+            BootLog.write(
+                "fallback: LUT apply failed, original kept: \(id)")
+        }
+    }
+
     func apply(to image: CIImage) -> CIImage? {
+        // 硬校验（续批五十七）：维度/数据长度不符直接
+        // 回退原图，不让坏表进 CIColorCube 静默出错
+        guard dimension >= 2, dimension <= 64,
+              data.count == dimension * dimension * dimension * 16
+        else {
+            Self.logApplyFailureOnce(id)
+            return nil
+        }
         let key = "\(id)|\(dimension)|\(data.count)|\(fingerprint)"
         Self.filterCacheLock.lock()
         var template = Self.filterCache.get(key)
@@ -1736,22 +2048,78 @@ struct CubeLUT {
             if let template { Self.filterCache.set(template, for: key) }
         }
         Self.filterCacheLock.unlock()
-        guard let filter = template?.copy() as? CIFilter else { return nil }
+        guard let filter = template?.copy() as? CIFilter else {
+            Self.logApplyFailureOnce(id)
+            return nil
+        }
         filter.setValue(image, forKey: kCIInputImageKey)
+        if filter.outputImage == nil {
+            Self.logApplyFailureOnce(id)
+        }
         return filter.outputImage
     }
 
+    /// LUT 句柄常驻复用（续批五十）：解析结果按
+    /// 路径+文件大小+修改时间缓存，切模式/切风格只换
+    /// 绑定不重读重解析 .cube（33^3 文本解析是内存峰值
+    /// 来源）；同名文件被替换时大小/时间必变、键随之变，
+    /// 不串旧色彩。容量 32 封顶，超限整清重建。
+    static var residentCache: [String: CubeLUT] = [:]
+    static let residentLock = NSLock()
+    /// 解析串行锁（续批五十七）：前台预览与后台成片
+    /// 同时首载同一 .cube 时只解析一次，解析后双检
+    /// 缓存；读缓存仍走 residentLock 短临界不阻塞帧
+    static let parseLock = NSLock()
+
+    private static func residentKey(url: URL) -> String {
+        let attrs = try? FileManager.default
+            .attributesOfItem(atPath: url.path)
+        let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        let mtime = (attrs?[.modificationDate] as? Date)?
+            .timeIntervalSince1970 ?? 0
+        return "\(url.path)|\(size)|\(mtime)"
+    }
+
     static func load(named name: String) -> CubeLUT? {
-        // 1) App 包内 LUTs/
-        if let url = Bundle.main.url(forResource: name, withExtension: "cube", subdirectory: "LUTs")
-            ?? Bundle.main.url(forResource: name, withExtension: "cube"),
-           let lut = parse(url: url) { return lut }
-        // 2) Documents/LUTs/（用户经「文件」App 放入）
-        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-            let url = docs.appendingPathComponent("LUTs/\(name).cube")
-            if let lut = parse(url: url) { return lut }
+        // 1) App 包内 LUTs/；2) Documents/LUTs/（用户导入）
+        var url = Bundle.main.url(forResource: name,
+                                  withExtension: "cube",
+                                  subdirectory: "LUTs")
+            ?? Bundle.main.url(forResource: name,
+                               withExtension: "cube")
+        if url == nil,
+           let docs = FileManager.default.urls(
+               for: .documentDirectory, in: .userDomainMask).first {
+            let candidate = docs.appendingPathComponent(
+                "LUTs/\(name).cube")
+            if FileManager.default.fileExists(
+                atPath: candidate.path) { url = candidate }
         }
-        return nil
+        guard let url else {
+            BootLog.write("LUT missing, fallback original: \(name)")
+            return nil
+        }
+        let key = residentKey(url: url)
+        residentLock.lock()
+        let cached = residentCache[key]
+        residentLock.unlock()
+        if let cached { return cached }
+        parseLock.lock()
+        defer { parseLock.unlock() }
+        // 双检：等锁期间另一线程可能已解析入缓存
+        residentLock.lock()
+        let rechecked = residentCache[key]
+        residentLock.unlock()
+        if let rechecked { return rechecked }
+        guard let lut = parse(url: url) else {
+            BootLog.write("LUT invalid, fallback original: \(name)")
+            return nil
+        }
+        residentLock.lock()
+        if residentCache.count >= 32 { residentCache.removeAll() }
+        residentCache[key] = lut
+        residentLock.unlock()
+        return lut
     }
 
     static func parse(url: URL) -> CubeLUT? {
@@ -1760,18 +2128,51 @@ struct CubeLUT {
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         var size = 0
         var values: [Float] = []
+        // 校验收口（续批五十五）：CIColorCube 只认 0..1 域
+        // 纯 3D 表。带 1D 表或非标准 DOMAIN 的 .cube 若
+        // 硬套会错色/发黑，宁可判无效退原图并明示，
+        // 不吐黑图、不崩。内置 13 款均为标准域（已核）
+        var domainOK = true
         for rawLine in text.split(separator: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.isEmpty || line.hasPrefix("#") { continue }
             if line.hasPrefix("LUT_3D_SIZE") {
-                size = Int(line.split(whereSeparator: { $0 == " " || $0 == "\t" }).last ?? "") ?? 0
+                // 重复/非法尺寸声明判无效（续批五十七）
+                guard size == 0,
+                      let declared = Int(line.split(
+                          whereSeparator: { $0 == " " || $0 == "\t" }
+                      ).last ?? ""),
+                      declared >= 2, declared <= 64
+                else { return nil }
+                size = declared
                 continue
             }
-            if line.hasPrefix("TITLE") || line.hasPrefix("DOMAIN") || line.hasPrefix("LUT_1D") { continue }
-            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).compactMap { Float($0) }
-            if parts.count == 3, parts.allSatisfy({ $0.isFinite }) { values.append(contentsOf: parts) }
+            if line.hasPrefix("LUT_1D") { return nil }
+            if line.hasPrefix("DOMAIN_MIN") || line.hasPrefix("DOMAIN_MAX") {
+                let nums = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                    .dropFirst().compactMap { Float($0) }
+                let expected: [Float] = line.hasPrefix("DOMAIN_MIN")
+                    ? [0, 0, 0] : [1, 1, 1]
+                if nums != expected { domainOK = false }
+                continue
+            }
+            if line.hasPrefix("TITLE") { continue }
+            let tokens = line.split(
+                whereSeparator: { $0 == " " || $0 == "\t" })
+            let parts = tokens.compactMap { Float($0) }
+            // 数值行必须恰 3 个有限数（续批五十七）：
+            // NaN/Inf/残行整表判无效退原图，不静默吞行
+            // 造成格点错位串色；非数值关键字行跳过
+            if !parts.isEmpty {
+                guard tokens.count == 3, parts.count == 3,
+                      parts.allSatisfy({ $0.isFinite })
+                else { return nil }
+                values.append(contentsOf: parts)
+            }
         }
-        guard size > 1, size <= 64, values.count == size * size * size * 3 else { return nil }
+        guard domainOK, size > 1, size <= 64,
+              values.count == size * size * size * 3,
+              values.allSatisfy({ abs($0) <= 2 }) else { return nil }
         var rgba: [Float] = []
         rgba.reserveCapacity(size * size * size * 4)
         for i in stride(from: 0, to: values.count, by: 3) {

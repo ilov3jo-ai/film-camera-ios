@@ -10,6 +10,18 @@ import VideoToolbox
 /// 相机核心：AVCaptureSession + 实时帧回调（胶片预览）+ 像素可切换/HDR/Live/RAW 拍照。
 final class CameraManager: NSObject, ObservableObject {
     @Published var isRunning = false
+    /// 会话被系统打断（来电/Siri/控制中心/切后台，续批五十五）：
+    /// 打断期间预览冻结，UI 叠提示且快门明确拒绝，不装作能拍；
+    /// 中断结束或回前台校验恢复后清除
+    @Published var isInterrupted = false
+    /// 机身热状态（续批五十五）：serious/critical 时预览降级
+    /// + 连拍节流，防发热掉帧与系统杀后台保存任务
+    @Published var thermalState: ProcessInfo.ThermalState =
+        ProcessInfo.processInfo.thermalState
+    /// 连拍节流记账（主线程独占）：上次拍照/Live 起始与
+    /// 热提示上次弹出时刻（提示 5 秒内不重复弹）
+    var lastCaptureStartAt: TimeInterval = 0
+    var lastThermalToastAt: TimeInterval = 0
     @Published var position: AVCaptureDevice.Position = .back
     @Published var flashMode: AVCaptureDevice.FlashMode = .off
     /// 显示变焦倍率（.5 = 超广角，1/2/5 = 主摄变焦），UI 胶囊选中态据此
@@ -26,14 +38,27 @@ final class CameraManager: NSObject, ObservableObject {
     var apertureValue: Double {
         get { stateLock.lock(); defer { stateLock.unlock() }
               return apertureValueStorage }
-        set { stateLock.lock(); apertureValueStorage = newValue
-              stateLock.unlock() }
+        set { stateLock.lock()
+              let crossed = (apertureValueStorage < 15.9)
+                  != (newValue < 15.9)
+              apertureValueStorage = newValue
+              stateLock.unlock()
+              if crossed {
+                  sessionQueue.async {
+                      self.captureConfigVerified = false
+                  }
+              } }
     }
     @Published var manualShutterSeconds: Double? = nil
     @Published var isoRange: ClosedRange<Float> = 50...3200
     @Published var shutterRange: ClosedRange<Double> = (1.0/8000)...1.0
     /// 当前自动 ISO/快门（滑杆初始位置与手动定格基准）
     @Published var currentISO: Float = 100
+    /// 油润暗光保底提示（续批五十）：油润 48MP 且 ISO>=1600
+    /// （24MP 且 >=3200）时为真，UI 弹一次建议切低像素档；
+    /// 只建议不自动切档（像素是用户选择，不擅自改），
+    /// ISO 回落到阈值 0.8 倍以下自动解除（迟滞防闪烁）
+    @Published var oilyDarkHint = false
     @Published var currentShutterSeconds: Double = 1.0/250
     /// 照片模式不再拍 Live（Fu 定版：Live 只在 Live 档），
     /// 恒 false，保留字段供旧调用点兼容
@@ -96,6 +121,9 @@ final class CameraManager: NSObject, ObservableObject {
     /// 快门声音（设置页）
     var shutterSound = true
     @Published var isCapturing = false
+    /// AE/AF 长按锁定（续批四十九）：锁定后场景变化不自动
+    /// 恢复连续对焦/测光，点按取景或切模式解锁
+    @Published var aeAfLocked = false
     @Published var maxPhotoSizeText = "—"
     @Published var lastCaptureInfo = ""
     @Published var errorMessage: String?
@@ -148,35 +176,15 @@ final class CameraManager: NSObject, ObservableObject {
     let photoOutput = AVCapturePhotoOutput()
     let movieOutput = AVCaptureMovieFileOutput()
     let audioOutput = AVCaptureAudioDataOutput()
-    /// 4K120 实时录制专用数据输出：MovieFileOutput 会把
-    /// >60fps 高帧率按慢动作重定时（真机 120 拍成 30fps
-    /// 慢动作），故仅 120 档改 Video/AudioDataOutput +
-    /// AVAssetWriter 按样本原始 PTS 写实时 120；其余档位
-    /// 仍走原生 MovieFileOutput，不动已验管线。
-    let writerVideoOutput = AVCaptureVideoDataOutput()
-    let writerAudioOutput = AVCaptureAudioDataOutput()
-    let writerQueue = DispatchQueue(label: "film.camera.writer120")
-    /// 以下 writer 状态只在 writerQueue 访问（采集回调同队列）
-    var writer120: AVAssetWriter?
-    var writer120VideoInput: AVAssetWriterInput?
-    var writer120AudioInput: AVAssetWriterInput?
-    var writer120URL: URL?
-    var writer120Pending: (url: URL, metadata: [AVMetadataItem], hdrMode: VideoHDRMode, withAudio: Bool, audioSampleRate: Double, audioChannels: Int, colorSpace: AVCaptureColorSpace)?
-    var writer120Started = false
-    var writer120Finishing = false
-    var writer120StartPTS = CMTime.invalid
-    var writer120LastPTS = CMTime.invalid
-    var writer120Frames = 0
-    var writer120Dropped = 0
-    /// 首帧定版尺寸/音频末 PTS（writerQueue 独占）：后续样本
-    /// 尺寸变化（录制中换镜头/旋转）或 PTS 非单调时 append
-    /// 会抛 ObjC 异常闪退，逐帧比对拦截、优雅收尾保已录部分
-    var writer120Dims = CMVideoDimensions(width: 0, height: 0)
-    var writer120LastAudioPTS = CMTime.invalid
-    var writer120AudioFrames = 0
     let liveQueue = DispatchQueue(label: "film.camera.live")
     var audioInput: AVCaptureDeviceInput?
     var recordTimer: Timer?
+    /// 变焦发布合并（续批五十二，主线程独占）：捏合高频
+    /// 回调每步发布 zoom 会让整个拍摄页每步重算；发布
+    /// 封顶约 30Hz，间隔内的最新值尾随补发，松手后
+    /// 最终倍率精确到位（设备变焦本身不节流、立即生效）
+    var lastZoomPublishAt: TimeInterval = 0
+    var pendingZoomPublish: DispatchWorkItem?
     var device: AVCaptureDevice?
     var pendingStill: (data: Data, size: CGSize, image: CIImage, metadata: [String: Any])?
     var pendingDepthImage: CIImage?
@@ -251,6 +259,12 @@ final class CameraManager: NSObject, ObservableObject {
     /// 最近点按对焦点（成片归一化坐标）与恢复连续对焦的计时令牌
     var lastFocusPoint: CGPoint?
     var focusRestoreToken = 0
+    /// AE/AF 锁定会话队列副本（subjectAreaDidChange 守卫用）
+    var queueAeAfLocked = false
+    /// 照片配置已定版（续批四十九）：reconcile 成功后置真，
+    /// 连拍/高频点按不再每张 begin/commit 重配会话；
+    /// 像素/RAW/光圈深度开关/切模式/换镜头时失效重探
+    var captureConfigVerified = false
     var lastZoomApplied: CGFloat = 0
     /// 显示倍率会话队列副本
     var queueDisplayZoom: CGFloat = 1.0
@@ -283,6 +297,8 @@ final class CameraManager: NSObject, ObservableObject {
         var videoMode = false
         var liveMode = false
         var videoFormat: VideoFormatOption = .hd30
+        var oilyPreset = false
+        var photoTierRaw = 24
     }
     var frameStateStorage = FrameState()
     var frameStateSnapshot: FrameState {
@@ -300,7 +316,9 @@ final class CameraManager: NSObject, ObservableObject {
             frontLandscapeSim: queueFrontLandscapeSim,
             videoMode: queueVideoMode,
             liveMode: queueLiveMode,
-            videoFormat: queueVideoFormat)
+            videoFormat: queueVideoFormat,
+            oilyPreset: queueOilyPreset,
+            photoTierRaw: actualPhotoTier.rawValue)
         stateLock.lock(); frameStateStorage = snap; stateLock.unlock()
     }
 
@@ -317,9 +335,15 @@ final class CameraManager: NSObject, ObservableObject {
     var lastPreviewAspect: CGFloat = 0
     var loggedFirstFrameAttachments = false
     /// 上次 onFrame 回调的帧时间戳（帧队列独占）：预览处理
-    /// 封顶 60fps，4K120 取景不再让 UI 管线跑 120 次/秒；
+    /// 封顶 60fps，不让 UI 管线高频跑；
     /// lastFrame/Live 环形缓冲不受节流影响，静图恒最新帧
     var lastPreviewCallbackTime: Double = 0
+    /// ISO 采样节流（帧队列独占，续批五十）：每秒读一次
+    /// device.iso 发布 currentISO + 油润暗光提示判定，
+    /// 不逐帧跨线程读、不逐帧触发 UI 重算
+    var lastISOSampleTime: Double = 0
+    var lastPublishedISO: Float = 0
+    var lastOilyDarkHint = false
     /// Live 环形编码门控锁：帧队列派发前先抢门，编码忙/
     /// 未到 30fps 间隔直接丢帧，不让 liveQueue 堆积待编码
     /// 闭包（旧版每帧派发、忙时在队列里排队等检查）
@@ -384,6 +408,10 @@ final class CameraManager: NSObject, ObservableObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(sessionInterruptionEnded(_:)),
             name: AVCaptureSession.interruptionEndedNotification, object: session)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(thermalStateChanged),
+            name: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil)
         // 设备物理方向感知：UI 竖屏锁定也要知道横拍，成片方向才对
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         NotificationCenter.default.addObserver(
@@ -414,9 +442,9 @@ final class CameraManager: NSObject, ObservableObject {
         sessionQueue.async {
             guard angle != self.queueCaptureRotationAngle else { return }
             self.queueCaptureRotationAngle = angle
-            BootLog.write("device orientation -> capture rotationAngle \(angle)")
+            BootLog.verbose("device orientation -> capture rotationAngle \(angle)")
             // 录制中不改方向（会毁掉正在录的视频），下次录制/拍照时生效
-            guard self.isConfigured, !self.movieOutput.isRecording, !self.isWriter120Active else { return }
+            guard self.isConfigured, !self.movieOutput.isRecording else { return }
             self.session.beginConfiguration()
             self.applyConnectionSettings()
             self.session.commitConfiguration()
@@ -469,7 +497,6 @@ final class CameraManager: NSObject, ObservableObject {
             self.photoMirroredByConnection = $0
         }
         apply(movieOutput, angle: queueCaptureRotationAngle)
-        apply(writerVideoOutput, angle: queueCaptureRotationAngle)
         publishFrameState()
     }
 
@@ -540,6 +567,7 @@ final class CameraManager: NSObject, ObservableObject {
                 if self.session.isRunning {
                     self.state = .running
                     self.isRunning = true
+                    self.isInterrupted = false
                 } else {
                     self.state = .failed("相机运行时错误")
                     self.errorMessage = "相机运行时错误，请重开 App 再试"
@@ -549,21 +577,112 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     @objc func sessionInterrupted(_ note: Notification) {
-        BootLog.write("session interrupted: \(note.userInfo ?? [:])")
-        // 120 writer 录制中被中断：立即收尾保住已录部分
-        writerQueue.async { self.finishWriter120(salvage: true) }
+        let reason = (note.userInfo?[
+            AVCaptureSessionInterruptionReasonKey] as? NSNumber)?.intValue
+        BootLog.write("session interrupted reason=\(String(describing: reason))")
+        DispatchQueue.main.async {
+            self.isInterrupted = true
+            self.isRunning = false
+        }
     }
 
-    /// 来电/切后台等中断结束后自动恢复预览，不让用户手动重开
+    /// 来电/切后台等中断结束后自动恢复预览，不让用户手动重开。
+    /// 中断在后台结束时 startRunning 可能仍被系统拒绝，此时
+    /// 保留 isInterrupted，回前台 recoverSessionIfNeeded 再试，
+    /// 不假装已恢复（旧版无条件清状态会黑屏但按钮还能点）
     @objc func sessionInterruptionEnded(_ note: Notification) {
         BootLog.write("session interruption ended, restarting")
         sessionQueue.async {
             if !self.session.isRunning { self.session.startRunning() }
+            let running = self.session.isRunning
             DispatchQueue.main.async {
-                self.isRunning = self.session.isRunning
-                if self.session.isRunning { self.state = .running }
+                self.isRunning = running
+                if running {
+                    self.isInterrupted = false
+                    self.state = .running
+                }
             }
         }
+    }
+
+    /// 热状态变化（续批五十五）：发布给 UI 做预览降级/提示，
+    /// 连拍节流在 thermalCaptureGate 按当前状态现算
+    @objc func thermalStateChanged() {
+        let state = ProcessInfo.processInfo.thermalState
+        BootLog.write("thermal state -> \(state.rawValue)")
+        DispatchQueue.main.async { self.thermalState = state }
+    }
+
+    /// 回前台会话校验（续批五十五，UI scenePhase=.active 调用，
+    /// 主线程）：中断结束通知可能在后台错过/当时启动被拒，
+    /// 回前台必须复核 session 真在跑，不留黑屏假活状态。
+    /// 顺带补设备方向（后台横竖转过、通知错过时连接角度
+    /// 不 stale，视频/Live 方向与 EXIF 口径一致）与权限
+    /// 在系统设置里刚打开的恢复。录制中不改方向配置
+    func recoverSessionIfNeeded(reason: String) {
+        BootLog.write("recoverSessionIfNeeded \(reason) state=\(state) interrupted=\(isInterrupted)")
+        if state == .denied {
+            if AVCaptureDevice.authorizationStatus(for: .video)
+                == .authorized { start() }
+            return
+        }
+        guard isConfigured else {
+            if state == .idle { start() }
+            return
+        }
+        let angle = Self.rotationAngle(
+            for: UIDevice.current.orientation)
+        sessionQueue.async {
+            if let angle, angle != self.queueCaptureRotationAngle {
+                self.queueCaptureRotationAngle = angle
+                if !self.movieOutput.isRecording {
+                    self.session.beginConfiguration()
+                    self.applyConnectionSettings()
+                    self.session.commitConfiguration()
+                }
+            }
+            if !self.session.isRunning { self.session.startRunning() }
+            let running = self.session.isRunning
+            BootLog.write("recoverSession running=\(running)")
+            DispatchQueue.main.async {
+                self.isRunning = running
+                if running {
+                    self.isInterrupted = false
+                    self.state = .running
+                } else {
+                    // 仍被系统占用（另一 App 用相机等）：保留
+                    // 打断态提示，中断结束通知到时自动恢复
+                    self.isInterrupted = true
+                }
+            }
+        }
+    }
+
+    /// 热/低电量连拍节流（续批五十五，主线程调用）：
+    /// 返回 true 放行并记账。单张/间隔够久恒放行；发热时
+    /// 高频连按直接拒绝并节流提示，不排队积压成片处理
+    /// 与后台保存（系统发热杀任务的根源），快门不吞按装死
+    func thermalCaptureGate() -> Bool {
+        let now = Date().timeIntervalSince1970
+        let interval: TimeInterval
+        switch thermalState {
+        case .critical:
+            interval = LumenConstants.thermalCriticalCaptureInterval
+        case .serious:
+            interval = LumenConstants.thermalSeriousCaptureInterval
+        default:
+            interval = ProcessInfo.processInfo.isLowPowerModeEnabled
+                ? LumenConstants.lowPowerCaptureInterval : 0
+        }
+        if interval > 0, now - lastCaptureStartAt < interval {
+            if now - lastThermalToastAt > 5 {
+                lastThermalToastAt = now
+                onVideoMessage?("机身发热，已放慢连拍节奏")
+            }
+            return false
+        }
+        lastCaptureStartAt = now
+        return true
     }
 
     /// 由 UI 在首帧渲染后（onAppear 延迟）调用，幂等
@@ -645,106 +764,32 @@ final class CameraManager: NSObject, ObservableObject {
         livePhotoEnabled = false
     }
 
-    // MARK: 4K120 Writer 管线
+    // MARK: 录制输出
 
-    var queueUsesWriter120: Bool {
-        queueVideoMode && !queueLiveMode && queueVideoFormat == .uhd120
-    }
-    /// writer 是否已武装/录制（writerQueue 状态的跨队列只读探针）
-    var isWriter120Active: Bool {
-        writerQueue.sync { writer120Pending != nil || writer120 != nil }
-    }
-    /// 当前录制输出就绪判定（会话队列）：120 认 writer 数据
-    /// 输出，其余认 movieOutput，守卫口径与实际录制一致。
+    /// 当前录制输出就绪判定（会话队列）：纯视频只认
+    /// movieOutput，守卫口径与实际录制一致。
     var recordOutputReady: Bool {
-        if queueUsesWriter120 {
-            return session.outputs.contains(writerVideoOutput)
-                && (writerVideoOutput.connection(with: .video)?.isEnabled ?? false)
-        }
-        return session.outputs.contains(movieOutput)
+        session.outputs.contains(movieOutput)
             && (movieOutput.connection(with: .video)?.isEnabled ?? false)
     }
     /// 收敛录制输出集合（调用方已 beginConfiguration）：
-    /// 纯视频 120 只挂 writerVideoOutput（不与 movieOutput
-    /// 双挂抢 4K120 带宽），其余纯视频只挂 movieOutput，
-    /// Live/照片两者都卸。writerAudioOutput 与麦克风输入
+    /// 纯视频只挂 movieOutput，Live/照片卸下。麦克风输入
     /// 在进视频/切档事务里由 ensureRecordingAudioInput
-    /// 一并挂（续批三十七：录制瞬间分两次 commit、中间态
-    /// 音频输入无音频输出，_validateAudioConfiguration
-    /// 抛 NSException 闪退，崩溃日志坐实）。
+    /// 一并挂（录制瞬间分两次 commit、中间态音频输入无
+    /// 音频输出会触发音频配置校验异常，见续批三十七）。
     func reconcileRecordOutputs(video: Bool, live: Bool,
                                         format: VideoFormatOption) {
-        let wantWriter = video && !live && format == .uhd120
-        let wantMovie = video && !live && format != .uhd120
-        if wantWriter {
-            if session.outputs.contains(movieOutput) {
-                session.removeOutput(movieOutput)
-            }
-            if !session.outputs.contains(writerVideoOutput) {
-                if session.canAddOutput(writerVideoOutput) {
-                    session.addOutput(writerVideoOutput)
-                } else {
-                    BootLog.write("writer120 videoOutput canAdd=false outputs=\(session.outputs.map { String(describing: type(of: $0)) })")
-                }
-            }
-        } else {
-            if session.outputs.contains(writerVideoOutput) {
-                session.removeOutput(writerVideoOutput)
-            }
-            if session.outputs.contains(writerAudioOutput) {
-                session.removeOutput(writerAudioOutput)
-            }
-            if wantMovie, !session.outputs.contains(movieOutput) {
-                if session.canAddOutput(movieOutput) {
-                    session.addOutput(movieOutput)
-                } else {
-                    BootLog.write("setPipelineMode movieOutput canAdd=false outputs=\(session.outputs.map { String(describing: type(of: $0)) })")
-                }
-            }
-            if !wantMovie, session.outputs.contains(movieOutput) {
-                session.removeOutput(movieOutput)
-            }
-        }
-    }
-    /// 120 数据输出定版（applyVideoFormat 后、事务内）：
-    /// 全尺寸帧（deliversPreviewSized 关）、HDR 用 x420
-    /// 10-bit 并保留动态 HDR 元数据附件（Apple 文档：
-    /// DataOutput+AssetWriter 录 HDR 须开此开关，writer
-    /// 压缩设置同步 PreserveDynamicHDRMetadata），SDR 用
-    /// 420 8-bit 原生像素不经 BGRA 转换。目标格式不在
-    /// available 内不硬设（抛异常面），记日志走系统默认。
-    func configureWriter120Output() {
-        guard queueUsesWriter120,
-              session.outputs.contains(writerVideoOutput) else { return }
-        writerVideoOutput.alwaysDiscardsLateVideoFrames = true
-        writerVideoOutput.automaticallyConfiguresOutputBufferDimensions = false
-        writerVideoOutput.deliversPreviewSizedOutputBuffers = false
-        // preservesDynamicHDRMetadata iOS 26 起（部署目标
-        // 17.0 须守卫）；旧系统无此开关，HDR 元数据附件
-        // 不保留，writer 侧压缩设置仍照常下发。
-        var preservesHDR = false
-        if #available(iOS 26.0, *) {
-            writerVideoOutput.preservesDynamicHDRMetadata =
-                queueVideoHDRMode != .sdr
-            preservesHDR = writerVideoOutput.preservesDynamicHDRMetadata
-        }
-        let target: OSType = queueVideoHDRMode != .sdr
-            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        let current = (writerVideoOutput.videoSettings[
-            kCVPixelBufferPixelFormatTypeKey as String] as? NSNumber)?
-            .uint32Value
-        if current != target {
-            if writerVideoOutput.availableVideoPixelFormatTypes.contains(target) {
-                writerVideoOutput.videoSettings = [
-                    kCVPixelBufferPixelFormatTypeKey as String: target]
+        let wantMovie = video && !live
+        if wantMovie, !session.outputs.contains(movieOutput) {
+            if session.canAddOutput(movieOutput) {
+                session.addOutput(movieOutput)
             } else {
-                BootLog.write("writer120 pixelFormat unavailable target=\(target) available=\(writerVideoOutput.availableVideoPixelFormatTypes)")
+                BootLog.write("setPipelineMode movieOutput canAdd=false outputs=\(session.outputs.map { String(describing: type(of: $0)) })")
             }
         }
-        writerVideoOutput.setSampleBufferDelegate(self, queue: writerQueue)
-        writerAudioOutput.setSampleBufferDelegate(self, queue: writerQueue)
-        BootLog.write("writer120 configured hdrMode=\(queueVideoHDRMode) pixelFormat=\(target) preservesHDR=\(preservesHDR)")
+        if !wantMovie, session.outputs.contains(movieOutput) {
+            session.removeOutput(movieOutput)
+        }
     }
 
     // MARK: 配置
@@ -817,7 +862,6 @@ final class CameraManager: NSObject, ObservableObject {
                                    format: queueVideoFormat)
             let result = applyVideoFormat(queueVideoFormat,
                                           hdrAllowed: !queueLiveMode)
-            configureWriter120Output()
             if !queueLiveMode {
                 ensureRecordingAudioInput(reason: "configure")
             }
@@ -1054,6 +1098,7 @@ final class CameraManager: NSObject, ObservableObject {
                 to: device, photoOutput: photoOutput,
                 resolution: tier) {
                 actualPhotoTier = tier
+                publishFrameState()
                 BootLog.write("photoTier reason=\(reason) device=\(device.deviceType.rawValue) pos=\(device.position.rawValue) pref=\(queueResolution.label) cap=\(cap.label) actual=\(tier.label) dim=\(dim.width)x\(dim.height)")
                 return tier
             }
@@ -1165,6 +1210,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
         publishPhotoFeatureState()
         applyExposureBiasToDevice()
+        captureConfigVerified = true
         BootLog.write("reconcile end reason=\(reason) tier=\(actualPhotoTier.label) depth=\(photoOutput.isDepthDataDeliveryEnabled) matte=\(photoOutput.isPortraitEffectsMatteDeliveryEnabled) semantic=\(photoOutput.enabledSemanticSegmentationMatteTypes.count)")
         return false
     }
@@ -1230,6 +1276,7 @@ final class CameraManager: NSObject, ObservableObject {
             // 该档不支持时自动降档搜索并以 actualPhotoTier 明示，
             // 不再出现「切了 24/48MP 但 Live 假支持」。
             self.queueResolution = target
+            self.captureConfigVerified = false
             let liveOK = self.reconcilePhotoFeatures(
                 reason: "setResolution", notify: false, forceSearch: true)
             let dim = self.photoOutput.maxPhotoDimensions
@@ -1268,6 +1315,7 @@ final class CameraManager: NSObject, ObservableObject {
         BootLog.write("setRawEnabled \(enabled)")
         sessionQueue.async {
             self.queueRawEnabled = enabled
+            self.captureConfigVerified = false
             guard self.isConfigured, !self.queueVideoMode else {
                 if self.photoOutput.isAppleProRAWSupported {
                     self.session.beginConfiguration()
@@ -1339,8 +1387,6 @@ final class CameraManager: NSObject, ObservableObject {
                 ? photoOutput.connection(with: .video) : nil),
             ("movie", session.outputs.contains(movieOutput)
                 ? movieOutput.connection(with: .video) : nil),
-            ("writer120", session.outputs.contains(writerVideoOutput)
-                ? writerVideoOutput.connection(with: .video) : nil),
         ]
         let existing = named.compactMap { item in
             item.conn.map { (name: item.name, conn: $0) }
@@ -1444,6 +1490,12 @@ final class CameraManager: NSObject, ObservableObject {
     func replaceInput(with newDevice: AVCaptureDevice,
                               position newPosition: AVCaptureDevice.Position) -> Bool {
         guard let newInput = try? AVCaptureDeviceInput(device: newDevice) else { return false }
+        // 换镜头：旧 AE/AF 锁定与照片配置定版失效，新镜头重探
+        captureConfigVerified = false
+        if queueAeAfLocked {
+            queueAeAfLocked = false
+            DispatchQueue.main.async { self.aeAfLocked = false }
+        }
         // 只换视频输入，保留音频输入（Live 声音/视频录音不中断）
         let oldInputs = session.inputs.filter {
             $0.ports.contains { $0.mediaType == .video }
@@ -1487,7 +1539,6 @@ final class CameraManager: NSObject, ObservableObject {
             reconcileRecordOutputs(video: true, live: queueLiveMode,
                                    format: queueVideoFormat)
             let result = applyVideoFormat(queueVideoFormat, hdrAllowed: !queueLiveMode)
-            configureWriter120Output()
             if queueLiveMode {
                 ensureLiveAudioInput()
             } else {
@@ -1579,7 +1630,34 @@ final class CameraManager: NSObject, ObservableObject {
             } catch {}
             let display = self.currentUltraWide ? target * 0.5 : target
             self.queueDisplayZoom = display
-            DispatchQueue.main.async { self.zoom = display }
+            self.publishZoom(display)
+        }
+    }
+
+    /// 合并发布显示倍率（见 lastZoomPublishAt）：距上次
+    /// 发布满 1/30 秒立即发，否则只留最新值尾随补发；
+    /// 同值不重复发布。任意线程可调，状态只在主线程动。
+    func publishZoom(_ display: CGFloat) {
+        DispatchQueue.main.async {
+            let now = Date().timeIntervalSince1970
+            let wait = 1.0 / 30 - (now - self.lastZoomPublishAt)
+            if wait <= 0 {
+                self.pendingZoomPublish?.cancel()
+                self.pendingZoomPublish = nil
+                self.lastZoomPublishAt = now
+                if self.zoom != display { self.zoom = display }
+            } else {
+                self.pendingZoomPublish?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.pendingZoomPublish = nil
+                    self.lastZoomPublishAt = Date().timeIntervalSince1970
+                    if self.zoom != display { self.zoom = display }
+                }
+                self.pendingZoomPublish = work
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + wait, execute: work)
+            }
         }
     }
 
@@ -1623,7 +1701,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
         guard !isSwitchingLens else { return }
         isSwitchingLens = true
-        BootLog.write("setDisplayZoom \(clampedTarget) ultraWide=\(wantUltraWide)")
+        BootLog.verbose("setDisplayZoom \(clampedTarget) ultraWide=\(wantUltraWide)")
         sessionQueue.async {
             defer { self.isSwitchingLens = false }
             let newDevice = wantUltraWide
@@ -1650,7 +1728,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.lastZoomApplied = clamped
             let display = wantUltraWide ? clamped * 0.5 : clamped
             self.queueDisplayZoom = display
-            DispatchQueue.main.async { self.zoom = display }
+            self.publishZoom(display)
         }
     }
 
@@ -1717,7 +1795,7 @@ final class CameraManager: NSObject, ObservableObject {
             try device.lockForConfiguration()
             device.setExposureTargetBias(deviceBias) { _ in }
             device.unlockForConfiguration()
-            BootLog.write("exposureBias user=\(clamped) device=\(deviceBias) oily=\(queueOilyPreset) video=\(queueVideoMode)")
+            BootLog.verbose("exposureBias user=\(clamped) device=\(deviceBias) oily=\(queueOilyPreset) video=\(queueVideoMode)")
         } catch {
             lastExposureApplied = .nan
             BootLog.write("applyExposureBias lock failed: \(error)")
@@ -1848,6 +1926,7 @@ final class CameraManager: NSObject, ObservableObject {
     @objc func subjectAreaDidChange(_ note: Notification) {
         sessionQueue.async {
             guard let device = self.device,
+                  !self.queueAeAfLocked,
                   (note.object as? AVCaptureDevice) == nil
                     || (note.object as? AVCaptureDevice) === device
             else { return }
@@ -1894,6 +1973,11 @@ final class CameraManager: NSObject, ObservableObject {
         let devicePoint = CGPoint(x: clamped.y, y: 1 - px)
         sessionQueue.async {
             guard let device = self.device else { return }
+            if self.queueAeAfLocked {
+                self.queueAeAfLocked = false
+                DispatchQueue.main.async { self.aeAfLocked = false }
+                BootLog.write("aeAf unlock by tap")
+            }
             self.lastFocusPoint = clamped
             self.focusRestoreToken += 1
             let token = self.focusRestoreToken
@@ -1939,10 +2023,94 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    /// AE/AF 长按锁定（续批四十九）：对焦/曝光定格在长按点，
+    /// 取消 4 秒恢复连续与场景变化自动恢复；点按/切模式解锁。
+    /// 模式不支持 .locked 时退单次 autoFocus/autoExpose 定格，
+    /// 不硬设抛异常。手动 ISO/快门时只锁对焦不动曝光。
+    func lockAEAF(at point: CGPoint) {
+        let clamped = CGPoint(x: min(max(point.x, 0), 1),
+                              y: min(max(point.y, 0), 1))
+        var px = clamped.x
+        if position == .front && mirrorFront { px = 1 - px }
+        let devicePoint = CGPoint(x: clamped.y, y: 1 - px)
+        sessionQueue.async {
+            guard let device = self.device else { return }
+            self.lastFocusPoint = clamped
+            self.focusRestoreToken += 1   // 取消待恢复连续
+            self.queueAeAfLocked = true
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = devicePoint
+                }
+                if device.isFocusModeSupported(.locked) {
+                    device.focusMode = .locked
+                } else if device.isFocusModeSupported(.autoFocus) {
+                    device.focusMode = .autoFocus
+                }
+                if self.queueManualISO == nil,
+                   self.queueManualShutterSeconds == nil {
+                    if device.isExposurePointOfInterestSupported {
+                        device.exposurePointOfInterest = devicePoint
+                    }
+                    if device.isExposureModeSupported(.locked) {
+                        device.exposureMode = .locked
+                    } else if device.isExposureModeSupported(.autoExpose) {
+                        device.exposureMode = .autoExpose
+                    }
+                }
+                device.unlockForConfiguration()
+            } catch {}
+            DispatchQueue.main.async { self.aeAfLocked = true }
+            BootLog.write("aeAf locked at \(clamped)")
+        }
+    }
+
+    /// 解锁 AE/AF 并恢复连续对焦/测光（切模式/点按新点前）。
+    func unlockAEAF() {
+        sessionQueue.async {
+            guard self.queueAeAfLocked else { return }
+            self.queueAeAfLocked = false
+            self.focusRestoreToken += 1
+            if let device = self.device {
+                do {
+                    try device.lockForConfiguration()
+                    if device.isFocusModeSupported(.continuousAutoFocus) {
+                        device.focusMode = .continuousAutoFocus
+                    }
+                    if self.queueManualISO == nil,
+                       self.queueManualShutterSeconds == nil,
+                       device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
+                    device.unlockForConfiguration()
+                } catch {}
+            }
+            DispatchQueue.main.async { self.aeAfLocked = false }
+            BootLog.write("aeAf unlocked")
+        }
+    }
+
+    /// 切模式清预览缓冲（续批四十九）：旧模式最后一帧/快照/
+    /// 景深掩膜不残留到新模式首帧，防切回拍照黑屏/旧画面闪现。
+    /// frameLock 保护，可任意线程调用。
+    func clearPreviewBuffer() {
+        frameLock.lock()
+        lastFrame = nil
+        cachedSnapshot = nil
+        frameLock.unlock()
+        FilmProcessor.shared.clearPreviewMask()
+    }
+
     // MARK: 拍照
 
     func capturePhoto() {
         guard !isCapturing, !isSwitchingResolution, !isVideoMode else { return }
+        if isInterrupted {
+            errorMessage = "相机被系统打断，恢复后即可拍摄"
+            return
+        }
+        guard thermalCaptureGate() else { return }
         isCapturing = true
         let wantRaw = rawEnabled && rawSupported
         let wantLive = false   // 照片档不拍 Live（Fu 定版）
@@ -1977,8 +2145,14 @@ final class CameraManager: NSObject, ObservableObject {
             // 拍照前兜底重配一次：最终配置探针 Live，已满足
             // 走快速路径不加延迟；被其他路径（换镜头/视频模式/
             // 防抖）冲掉时在此搜回真支持配置，不假装支持。
-            let liveReady = self.reconcilePhotoFeatures(
-                reason: "capturePhoto", notify: false, forceSearch: false)
+            // 续批四十九：配置已定版时连拍不重配会话
+            // （旧版每张 begin/commit+探针，高频点按卡顿面）；
+            // 未定版（切档/换镜头/切模式后首张）才 reconcile
+            let liveReady = self.captureConfigVerified
+                ? false
+                : self.reconcilePhotoFeatures(
+                    reason: "capturePhoto", notify: false,
+                    forceSearch: false)
             self.applyConnectionSettings()   // 照片/Live 连接方向=拍摄瞬间设备方向
             // 拍摄前只发布 active 实际档，不再改 preferred：
             // reconcile 已在开 Live 前定版，临拍改 preferred
@@ -2164,16 +2338,6 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
     func captureOutput(_ output: AVCaptureOutput,
                        didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
-        // 4K120 writer 样本直通（writerQueue）：不建 CIImage、
-        // 不改 PTS，实时 120 的关键就是原样 append
-        if output === writerVideoOutput {
-            appendWriter120Video(sampleBuffer)
-            return
-        }
-        if output === writerAudioOutput {
-            appendWriter120Audio(sampleBuffer)
-            return
-        }
         if output === audioOutput {
             guard frameStateSnapshot.liveMode else { return }
             let t = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
@@ -2189,13 +2353,47 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
         // 管线状态整包快照（P0）：帧队列只读快照，不逐
         // 字段跨线程读会话队列写的 queue* 副本
         let snap = frameStateSnapshot
+        // ISO 每秒采样（续批五十）：currentISO 供预览降级
+        // 与油润暗光提示；变化 <5% 不发布防 UI 抖动
+        let sampleTime = CMSampleBufferGetPresentationTimeStamp(
+            sampleBuffer).seconds
+        if sampleTime - lastISOSampleTime >= 1
+            || sampleTime < lastISOSampleTime {
+            lastISOSampleTime = sampleTime
+            let iso = device?.iso ?? 0
+            if iso > 0 {
+                let threshold: Float = snap.photoTierRaw >= 48
+                    ? LumenConstants.oilyDarkISO48
+                    : LumenConstants.oilyDarkISO24
+                let hint = snap.oilyPreset && !snap.videoMode
+                    && snap.photoTierRaw >= 24
+                    && iso >= (lastOilyDarkHint
+                               ? threshold * 0.8 : threshold)
+                let isoChanged = lastPublishedISO == 0
+                    || abs(iso - lastPublishedISO)
+                        / lastPublishedISO > 0.05
+                if isoChanged || hint != lastOilyDarkHint {
+                    lastPublishedISO = iso
+                    lastOilyDarkHint = hint
+                    DispatchQueue.main.async {
+                        if isoChanged { self.currentISO = iso }
+                        if self.oilyDarkHint != hint {
+                            self.oilyDarkHint = hint
+                            if hint {
+                                BootLog.write("oily dark hint iso=\(Int(iso)) tier=\(snap.photoTierRaw)MP")
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // 视频模式原生管线：预览走 AVCaptureVideoPreviewLayer
         // 直连会话，帧回调不做任何处理（不建 CIImage），
         // 帧率由 device 帧时长决定与录制档位天然一致。
         if snap.videoMode, !snap.liveMode { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         // 输入色彩空间按管线状态判定，不逐帧拷贝附件字典
-        // （120fps 下 CVBufferCopyAttachments 是纯浪费）：
+        // （逐帧 CVBufferCopyAttachments 是纯浪费）：
         // applyVideoFormat 定版 HLG 时 queueVideoHDRActive
         // 同步置位，帧必为 HLG 10-bit；其余路径恒 sRGB。
         // 首帧仍读一次附件记日志核对状态与帧一致。
@@ -2230,8 +2428,8 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
                 DispatchQueue.main.async { self.previewAspect = aspect }
             }
         }
-        // 预览回调节流跟随档位：视频按所选 fps（30/60/120
-        // 分别约 33/16/8ms，阈值留 10% 抖动余量不误杀源
+        // 预览回调节流跟随档位：视频按所选 fps（30/60
+        // 分别约 33/16ms，阈值留 10% 抖动余量不误杀源
         // 帧），照片/Live 60fps。device 帧时长已在
         // applyVideoFormat 按档位钳制下发，源帧率与档位
         // 一致，预览不再与录制帧率不匹配。参数变化下一帧

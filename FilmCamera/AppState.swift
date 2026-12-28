@@ -100,25 +100,6 @@ enum Haptics {
         UIImpactFeedbackGenerator(style: .medium)
     static let heavyGenerator =
         UIImpactFeedbackGenerator(style: .heavy)
-    /// 按下瞬间预热，触发时刻震感立即到位
-    static func prepareLight() {
-        guard enabled else { return }
-        if Thread.isMainThread {
-            lightGenerator.prepare()
-        } else {
-            DispatchQueue.main.async { lightGenerator.prepare() }
-        }
-    }
-    /// Live 快门按下前预热中震（续批四十：冷启动首震
-    /// 经常被 Taptic Engine 吞掉，按下即震要先 prepare）
-    static func prepareMedium() {
-        guard enabled else { return }
-        if Thread.isMainThread {
-            mediumGenerator.prepare()
-        } else {
-            DispatchQueue.main.async { mediumGenerator.prepare() }
-        }
-    }
     static func impact(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
         guard enabled else { return }
         guard Thread.isMainThread else {
@@ -135,18 +116,42 @@ enum Haptics {
         generator.prepare()
         generator.impactOccurred(intensity: 1.0)
     }
-    /// 系统级轻震双弹跳（Live 长按结束反馈）
+    /// Live 快门按下震（续批四十一）：重震+通知双路，
+    /// 中震在真机被吞的反馈后改重震，确保手感明确；
+    /// 进入 Live 模式时已 prime 预热（见 CameraView）
+    static func livePress() {
+        guard enabled else { return }
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { livePress() }
+            return
+        }
+        heavyGenerator.prepare()
+        heavyGenerator.impactOccurred(intensity: 1.0)
+    }
+    static func primeLive() {
+        guard enabled else { return }
+        if Thread.isMainThread {
+            heavyGenerator.prepare()
+            mediumGenerator.prepare()
+        } else {
+            DispatchQueue.main.async { primeLive() }
+        }
+    }
+    /// Live 合成完成双震（续批四十一）：重震+成功通知，
+    /// 间隔拉开到 0.18 秒，两下分得清
     static func doubleLight() {
         guard enabled else { return }
         guard Thread.isMainThread else {
             DispatchQueue.main.async { doubleLight() }
             return
         }
-        mediumGenerator.prepare()
-        mediumGenerator.impactOccurred(intensity: 1.0)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+        heavyGenerator.prepare()
+        heavyGenerator.impactOccurred(intensity: 1.0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
             mediumGenerator.prepare()
             mediumGenerator.impactOccurred(intensity: 1.0)
+            UINotificationFeedbackGenerator()
+                .notificationOccurred(.success)
         }
     }
     static func success() {
@@ -259,9 +264,13 @@ final class StyleThumbnailCache {
     }
 
     /// 用底图逐个风格渲染缩略图（中心裁方、降采样 192px、去颗粒/暗角，干净可辨）
+    /// 缩略图渲染串行锁（续批四十一）：预热与缩略图条
+    /// 并发渲染同一 CIContext 偶发出空图=灰格，串行化
+    static let renderLock = NSLock()
     static func render(baseImage: CIImage, stocks: [FilmStock],
                        adj: FilmAdjustments,
                        cubeCache: [String: CubeLUT]) -> [String: UIImage] {
+        renderLock.lock(); defer { renderLock.unlock() }
         var image = baseImage
         let extent = image.extent
         guard extent.width > 0, extent.height > 0,
@@ -529,7 +538,7 @@ struct SettingsView: View {
     }
 
     var versionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.2"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.3"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return "版本 \(version)（\(build)）"
     }
@@ -575,6 +584,7 @@ struct SettingsView: View {
                 }
             }
         .presentationDetents([.large])
+        .presentationCornerRadius(GlassRadius.large)
         .presentationBackground(colorScheme == .dark ? .black : .white)
         .appAppearance()
         .buttonStyle(TapPressButtonStyle())
@@ -809,7 +819,7 @@ struct SettingsView: View {
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .liquidGlass(cornerRadius: 28)
+        .liquidGlass(cornerRadius: GlassRadius.large)
     }
 
     func toggleRow(_ title: String, _ icon: String,
@@ -833,7 +843,7 @@ struct SettingsView: View {
                     .font(.caption.bold()).foregroundStyle(primaryText.opacity(0.45))
             }
             .padding(.horizontal, 12).padding(.vertical, 10)
-            .liquidGlass(cornerRadius: 16, interactive: true)
+            .liquidGlass(cornerRadius: GlassRadius.control, interactive: true)
             .contentShape(Rectangle())
         }
     }
@@ -844,11 +854,34 @@ struct VersionNotesView: View {
     @Environment(\.dismiss) var dismiss
     @Environment(\.colorScheme) var colorScheme
     var primaryText: Color { colorScheme == .dark ? .white : .black }
-    @State var expanded102 = true
+    @State var expanded103 = true
+    @State var expanded102 = false
     @State var expanded101 = false
     @State var expanded100 = false
 
     /// 用户向更新说明：只写亮点，详细账见仓库 CHANGELOG-detail.md
+    let sections103: [(String, [String])] = [
+        ("液态玻璃", [
+            "变焦与模式改成轨道内单一胶囊滑块，拖动不穿模、不叠字，文字一直看得清",
+            "全 App 圆角、图标和面板更统一，浅色编辑页不发灰",
+        ]),
+        ("相册与风格", [
+            "大图左右滑更跟手，首尾回弹自然，下滑关闭、上滑看信息",
+            "风格缩略图打开就有，不再出现灰格子",
+        ]),
+        ("视频与 Live", [
+            "视频最高 4K60 HDR 杜比视界，更稳",
+            "Live 按下震动、合成完成双震",
+        ]),
+        ("拍照优化", [
+            "长按可锁定对焦和曝光，快门按下即有反馈，连拍更稳",
+            "油润高光过渡更柔和，逆光不死白，暗光会提醒合适的像素档",
+        ]),
+        ("流畅", [
+            "变焦、切模式、相册拖选和打开编辑更顺滑，少卡顿、少等待",
+        ]),
+    ]
+
     let sections102: [(String, [String])] = [
         ("光圈景深", [
             "ƒ/1.4–ƒ/8 实时预览虚化，点哪清哪，前后景自然渐虚",
@@ -859,7 +892,7 @@ struct VersionNotesView: View {
             "原生与油润分得更清：原生带锐化、油润干净自然，照片信息里也写得明明白白",
         ]),
         ("视频与 Live", [
-            "4K120 实时录制不再慢动作（原生无 HDR，恒 SDR 更稳），4K60 及以下 HDR 杜比视界",
+            "视频最高 4K60 HDR 杜比视界（4K120 已移除，更稳）；Live 按下震动、合成完成双震",
             "Live 按下轻震、结束双震，静图信息与格式对齐原生相册",
         ]),
         ("液态玻璃与操作", [
@@ -942,6 +975,8 @@ struct VersionNotesView: View {
 
                 ScrollView {
                     VStack(spacing: 16) {
+                        versionGroup(title: "1.0.3 · 玻璃滑块 · 流畅直出",
+                                     sections: sections103, expanded: $expanded103)
                         versionGroup(title: "1.0.2 · 光圈景深 · 油润直出",
                                      sections: sections102, expanded: $expanded102)
                         versionGroup(title: "1.0.1 · 三模式 · 画质色彩",
@@ -996,6 +1031,6 @@ struct VersionNotesView: View {
         .tint(Color.sunset)
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .liquidGlass(cornerRadius: 28)
+        .liquidGlass(cornerRadius: GlassRadius.large)
     }
 }

@@ -21,39 +21,6 @@ enum PhotoSaver {
         return String(format: "IMG_%04d", next)
     }
 
-    /// Live 配对标识：成片重编码/视频转码后原 content identifier 丢失，
-    /// 系统相册认不出 Live。导出时生成同一 UUID 写进静态图
-    /// MakerApple 17 与配对视频 quicktime content.identifier，
-    /// 并给视频写 still-image-time，系统才认 Live Photo。
-    static func embeddingLiveIdentifier(_ id: String, into data: Data) -> Data {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let type = CGImageSourceGetType(source) else { return data }
-        let count = CGImageSourceGetCount(source)
-        guard count > 0 else { return data }
-        let out = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(
-                out as CFMutableData, type, count, nil) else { return data }
-        for index in 0..<count {
-            var props = (CGImageSourceCopyPropertiesAtIndex(source, index, nil)
-                            as? [CFString: Any]) ?? [:]
-            // 方向原样保留：直通原文件像素未转正，强制=1 会转错
-            var maker = (props[kCGImagePropertyMakerAppleDictionary]
-                            as? [String: Any]) ?? [:]
-            maker["17"] = id
-            props[kCGImagePropertyMakerAppleDictionary] = maker
-            // 带 gain map 时提高重编码质量：基底+gain map 每
-            // 重编码一代都损耗一分 HDR 峰值，0.98 减小代际损耗
-            props[kCGImageDestinationLossyCompressionQuality] =
-                0.98
-            // 重编码默认丢 gain map（HDR 高亮随之消失），显式保留
-            props[kCGImageDestinationPreserveGainMap] = true
-            CGImageDestinationAddImageFromSource(dest, source, index,
-                                                 props as CFDictionary)
-        }
-        guard CGImageDestinationFinalize(dest), out.length > 0 else { return data }
-        return out as Data
-    }
-
     /// 给配对视频写 content identifier（透传导出不重编码画面）；
     /// 原有 metadata（创建时间/机型/位置/软件）全部保留，只
     /// 覆盖 content.identifier 一项（still-image-time 定时轨道透传保留）——旧版
@@ -215,6 +182,9 @@ enum PhotoSaver {
         var pixelWidth: Int?
         var pixelHeight: Int?
         var filterName: String?
+        /// 落盘标记（续批五十）：模式/像素/裁切/降级，
+        /// 排查色偏糊片定位哪一环；信息卡不显示原文
+        var captureMarker: String?
         var latitude: Double?
         var longitude: Double?
 
@@ -259,6 +229,26 @@ enum PhotoSaver {
                 .compactMap { $0 }
                 .joined(separator: " · ")
         }
+    }
+
+    /// 落盘标记分隔符与拼装（续批五十）：UserComment =
+    /// 人读滤镜名 + 分隔符 + 机器标记，信息卡显示前者、
+    /// 排查读后者；旧照片无标记原样兼容
+    static let markerSeparator = " || Lumen:"
+    static func captureMarker(mode: String, pixel: String,
+                              crop: String,
+                              degraded: String,
+                              backlight: String = "none",
+                              aspect: String = "full") -> String {
+        // backlight：逆光高光软肩口径——油润/胶片固定曲线
+        // 恒开记 fixedCurve（自动门限待四类样张卡阈值后
+        // 再细化 applied/none），原生直通记 none。
+        // aspect：独立画幅裁切（与倍率 crop 分开记）。
+        "mode=\(mode);pixel=\(pixel);crop=\(crop);aspect=\(aspect);degraded=\(degraded);backlight=\(backlight)"
+    }
+    static func commentWithMarker(filterName: String,
+                                  marker: String) -> String {
+        filterName + markerSeparator + marker
     }
 
     /// 从拍摄元数据字典（AVCapturePhoto.metadata 或
@@ -308,8 +298,16 @@ enum PhotoSaver {
                                        as String] as? NSNumber)?.intValue
             ?? number(exif, kCGImagePropertyExifPixelYDimension)
                 .map(Int.init)
-        info.filterName = text(exif, kCGImagePropertyExifUserComment)
+        let rawComment = text(exif, kCGImagePropertyExifUserComment)
             ?? text(tiff, kCGImagePropertyTIFFImageDescription)
+        // 落盘标记剥离：filterName 只留人读名，标记单存
+        if let rawComment,
+           let range = rawComment.range(of: markerSeparator) {
+            info.filterName = String(rawComment[..<range.lowerBound])
+            info.captureMarker = String(rawComment[range.upperBound...])
+        } else {
+            info.filterName = rawComment
+        }
         if let lat = number(gps, kCGImagePropertyGPSLatitude) {
             info.latitude = text(gps, kCGImagePropertyGPSLatitudeRef)
                 == "S" ? -abs(lat) : abs(lat)
@@ -457,13 +455,6 @@ enum PhotoSaver {
     }
 
     // MARK: EXIF GPS 嵌入 / 读取（APP 内相册文件自带地点，导出不丢）
-
-    /// 把 GPS 写进图片数据（JPEG/HEIC）的 EXIF GPS IFD，保留其余元数据
-    /// 与方向；无位置/坐标无效/编码失败时原样返回，绝不因写 GPS 丢照片。
-    /// 质量 0.98 与成片 renderJPEG 一致，避免二次编码明显掉画质。
-    static func embeddingGPS(_ location: CLLocation?, into data: Data) -> Data {
-        embeddingMetadata(location: location, userComment: nil, into: data)
-    }
 
     /// 一次重编码同时写 GPS + 滤镜名（EXIF UserComment +
     /// TIFF ImageDescription）：相册上滑信息卡靠它显示
@@ -1035,27 +1026,6 @@ enum PhotoSaver {
         }
     }
 
-    static func saveStill(jpeg: Data, location: CLLocation? = nil,
-                          metadata: [String: Any]? = nil) async throws {
-        let base = nextBaseFilename()
-        let still = normalizedStill(jpeg)
-        let saveLocation = effectiveLocation(location)
-        let stillData = await Task.detached(priority: .userInitiated) {
-            embeddingMetadata(location: saveLocation,
-                              userComment: nil,
-                              captureMetadata: metadata,
-                              into: still.data)
-        }.value
-        let captureDate = creationDate(fromMetadata: metadata) ?? Date()
-        try await PHPhotoLibrary.shared().performChanges {
-            let request = PHAssetCreationRequest.forAsset()
-            request.creationDate = captureDate
-            request.location = saveLocation
-            request.addResource(with: .photo, data: stillData,
-                                options: options(filename: "\(base).\(still.fileExtension)"))
-        }
-    }
-
     /// 清除缓存：临时 Live/导出文件（设置页「清除缓存」），
     /// 含编辑页 live-edit- 临时配对视频，返回清理字节数
     @discardableResult
@@ -1261,6 +1231,145 @@ struct DepthSidecar: Codable {
     var focusPoint: CGPoint? {
         guard let focusX, let focusY else { return nil }
         return CGPoint(x: focusX, y: focusY)
+    }
+}
+
+/// 保存失败恢复队列（续批五十四）：成片落 APP 相册失败
+/// （存储满/IO 异常/编码失败回退原文件）时，先把成片+
+/// RAW+Live 副本与标记清单暂存 Documents/PendingSaves，
+/// 下次启动或下一次保存成功后自动重试入册，成功即删。
+/// 快门本身不被保存阻塞（保存全程后台），失败不吞状态、
+/// 不静默丢图；暂存也失败（真没空间）才只弹失败提示。
+/// 注：景深 sidecar 不进恢复包（重试后光圈重调不可用，
+/// 成片/RAW/Live 本体不丢）。
+enum SaveRecovery {
+    private struct Manifest: Codable {
+        var filterName: String?
+        var liveContentIdentifier: String?
+        var latitude: Double?
+        var longitude: Double?
+        var createdAt: Date
+    }
+    private static let lock = NSLock()
+    private static let retryLock = NSLock()
+
+    static var directory: URL {
+        let docs = FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = docs.appendingPathComponent(
+            "PendingSaves", isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static func entryDirs() -> [URL] {
+        let items = (try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil)) ?? []
+        return items.filter {
+            FileManager.default.fileExists(
+                atPath: $0.appendingPathComponent(
+                    "manifest.json").path)
+        }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    /// 暂存一份待恢复成片；成功返回 true。
+    @discardableResult
+    static func enqueue(jpeg: Data, rawData: Data?,
+                        liveMovieURL: URL?,
+                        filterName: String?,
+                        location: CLLocation?,
+                        liveContentIdentifier: String?) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let fm = FileManager.default
+        // 超上限删最旧，防失败连拍无限堆积吃空间
+        var existing = entryDirs()
+        while existing.count
+                >= LumenConstants.saveRecoveryMaxEntries,
+              let oldest = existing.first {
+            try? fm.removeItem(at: oldest)
+            existing.removeFirst()
+        }
+        let dir = directory.appendingPathComponent(
+            UUID().uuidString, isDirectory: true)
+        do {
+            try fm.createDirectory(at: dir,
+                                   withIntermediateDirectories: true)
+            try jpeg.write(to: dir.appendingPathComponent("still.bin"),
+                           options: .atomic)
+            if let rawData {
+                try rawData.write(
+                    to: dir.appendingPathComponent("raw.dng"),
+                    options: .atomic)
+            }
+            if let liveMovieURL,
+               fm.fileExists(atPath: liveMovieURL.path) {
+                try fm.copyItem(
+                    at: liveMovieURL,
+                    to: dir.appendingPathComponent("live.mov"))
+            }
+            let manifest = Manifest(
+                filterName: filterName,
+                liveContentIdentifier: liveContentIdentifier,
+                latitude: location?.coordinate.latitude,
+                longitude: location?.coordinate.longitude,
+                createdAt: Date())
+            try JSONEncoder().encode(manifest).write(
+                to: dir.appendingPathComponent("manifest.json"),
+                options: .atomic)
+            BootLog.write("save recovery enqueued pending=\(entryDirs().count)")
+            return true
+        } catch {
+            try? fm.removeItem(at: dir)
+            BootLog.write("save recovery enqueue FAILED: \(error)")
+            return false
+        }
+    }
+
+    /// 逐条重试入册（同步文件 IO，调用方放后台队列）；
+    /// 成功删暂存，失败保留等下轮。返回 (恢复数, 剩余数)。
+    static func retryAll() -> (recovered: Int, remaining: Int) {
+        retryLock.lock(); defer { retryLock.unlock() }
+        let fm = FileManager.default
+        var recovered = 0
+        for dir in entryDirs() {
+            guard let manifestData = try? Data(
+                    contentsOf: dir.appendingPathComponent(
+                        "manifest.json")),
+                  let manifest = try? JSONDecoder().decode(
+                    Manifest.self, from: manifestData),
+                  let still = try? Data(
+                    contentsOf: dir.appendingPathComponent("still.bin"))
+            else { continue }
+            let rawURL = dir.appendingPathComponent("raw.dng")
+            let liveURL = dir.appendingPathComponent("live.mov")
+            let location = manifest.latitude.flatMap { lat in
+                manifest.longitude.map {
+                    CLLocation(latitude: lat, longitude: $0)
+                }
+            }
+            do {
+                _ = try AppAlbumCore.save(
+                    jpeg: still,
+                    rawData: try? Data(contentsOf: rawURL),
+                    liveMovieURL: fm.fileExists(
+                        atPath: liveURL.path) ? liveURL : nil,
+                    location: location,
+                    filterName: manifest.filterName,
+                    metadata: nil,
+                    liveContentIdentifier:
+                        manifest.liveContentIdentifier)
+                try? fm.removeItem(at: dir)
+                recovered += 1
+            } catch {
+                BootLog.write("save recovery retry FAILED: \(error)")
+            }
+        }
+        if recovered > 0 {
+            BootLog.write("save recovery recovered=\(recovered)")
+        }
+        return (recovered, entryDirs().count)
     }
 }
 
