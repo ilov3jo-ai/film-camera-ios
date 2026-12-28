@@ -484,3 +484,21 @@
 ## 续批六十四 · 版本说明精简
 
 - App 内版本说明每版只留 3 条亮点，VERSION.md 同步精简；详细账仍在本文件。
+
+
+## 续批六十五（2026-12-28 深夜真机三条）
+1. 相册大图左右滑：父级分页改 simultaneousGesture+contentShape；页内拖动 including 掩码 scale>1.01 才参与（旧版回调 return 仍消费触摸）；放大清父级偏移；玻璃容器只包 chrome+信息卡；信息卡 Spacer 关命中；翻页阈值 0.22/0.35 屏宽。
+2. 光圈等图标透面板：玻璃材质不吃 opacity，面板开时底部控件整棵移出层级（占位保布局），光圈/快门/六点/相册/模式气泡/翻转全不再透出。
+3. 气泡拖动动效：显式 modeDragging/zoomDragging 状态；气泡内部 stretched 由 onChange 独立弹簧（0.35/0.62）驱动，不被跟手 disablesAnimations 事务掐断；拉伸加大（模式1.22/变焦1.32，纵1.18），气泡宽封顶同步防越缘。
+
+## 续批六十六（2026-12-29 Live 播放两帧+照片说明精简，未构建未上传）
+1. Live 两帧/卡顿三处修：环形 JPEG 编码从与音频/合成共用的 liveQueue 串行改专用并发队列双路编码（单帧慢不再整段被 busy 门控丢弃），完成按时间戳插入环形缓冲保序，质量 0.82→0.78；合成改均匀 30fps 时间轴（环形帧稀疏也按 1/30 网格取最近帧、重复帧复用已处理 pixelBuffer 不重算），writer 明示压缩参数（预期 30fps/关键帧 30/码率封顶）且未就绪等上限 1 秒→5 秒宁等不丢帧，颗粒/暗角/halation/漏光/水印只留静图不逐帧算（色彩/强度同参）；相册播放当前页预载 AVPlayer 停 0 秒（缓冲拉满、不等缓冲），长按即播，播放层改 AVPlayerLayer 直出无 VideoPlayer 控制条，停播回 0 秒保留预载、页面销毁才释放。
+2. 照片说明只体现机型和滤镜：EXIF UserComment/TIFF ImageDescription 只写「机型 · 滤镜」（原生/油润只写名称），停写模式/像素/裁切/降级机器标记与「强度 N%」尾巴（CameraView/LiveCapture/EditView 三处写入源）；PhotoSaver.cleanPhotoDescription 单源清洗在 embeddingMetadata 与 Live 元数据入口兜底，继承的旧说明也清洗不透传；旧照片读回兼容剥标记/强度尾巴，信息卡标题只显机型·滤镜，captureMarker 仅内部兼容解析不再写入。
+
+## 续批六十七（2026-12-29 滤镜强度抬回设计区，未构建未上传）
+- 根因（审计量化）：管线/LUT 加载/旁路均正常，cube 本身非恒等；续批五十九默认 UI 0.46-0.64 经分段映射实际混合仅 0.42-0.59，预览再乘 0.8/0.75 只剩 0.34-0.44，暗光中性场景十三款两两差异均值 6.3/255、最近 0.9，必然「拍什么一个味」。外层锚点近恒等救不回。
+- 默认强度分档抬回（CameraTypes 十三款 UI 0.78-0.92，实际约 0.66-0.72）：哈苏 HNCS 0.78/人像 0.80、富士 NN 0.80（低档保肤色高光）；华为标准 0.84、iPhone 5s 清透 0.84、理光负片 0.86、富士 CN 0.86、诺基亚自然 0.88、5s 古早 0.88、富士 CC 0.88、华为鲜艳 0.90、诺基亚浓郁 0.92、理光正片 0.92（高档）。导入 LUT/字段默认/adj 初始/sanitized 回退同步 0.85。强度映射公式与满格封顶 0.75 不动（一变量纪律，封顶 0.85 另议）。
+- 预览系数（LumenConstants 单源）：previewStrengthFactor 0.8→0.95、previewAggressiveStrengthFactor 0.75→0.9（理光正片/诺基亚浓郁），用户对比/饱和微调预览同乘新系数；暗部去色度下限 0.35 与软肩 ×1.15 防糊闸保留。预览与成片只差一线，取景框可分辨。
+- 近亲对开外层色相微调（只动 cube 路径生效字段 saturation/separation/warmMidHigh，不动 .cube；temperatureShift 在 cube 路径不生效故不用）：华为标准饱和 1.0→0.99（更中性德味）vs 鲜艳饱和 1.01→1.03+separation 0.7→0.78；哈苏 HNCS 饱和 1.0→0.99（更净）vs iPhone 5s 清透 warmMidHigh 0.3→0.45（中高亮更暖）；诺基亚自然（全表最弱）饱和 0.98→1.0+separation 0.25→0.38 青绿深蓝分离补量。
+- 注释修正：defaultStrength 过期注释（旧写 ×0.65/默认 0.85-0.92 实际 0.55-0.60 与表不符）改与分段映射/新分档一致；FilmFilterEngine 预览系数、步骤 9 分档、gain map 告警注释同步——默认抬高后四告警款（哈苏 HNCS/理光正片/诺基亚浓/富士 NN）与重风格默认即降级 SDR 防 EDR 放大裁切/灰偏，用户拉低强度 <=0.58 自动恢复 HDR 补偿，强性格换稳定为既定取舍、真机盯哈苏高光与诺基亚灰偏是否显形。
+- 自检：十三款默认脚本核对全在 0.78-0.92；13 个 Swift 文件花括号全配平；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传。上传清单（与续批六十五、六十六合并去重）：FilmCamera/CameraTypes.swift、FilmFilterEngine.swift（另六十五/六十六的 AlbumManager/CameraView/GlassComponents/CameraControl/LiveCapture/PhotoSaver/EditView/VideoRecorder）+ 根目录 CHANGELOG-detail.md。真机验：同多彩场景十三款连拍盲测可辨、暗光中性复拍差异可见、预览≈成片、哈苏逆光高光不死白、诺基亚暗部不脏灰、强款默认 SDR 无光晕。
