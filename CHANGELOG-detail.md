@@ -474,3 +474,13 @@
 - 修复（CameraView.swift AnyView 类型擦除拆层，功能/动画/手势不变）：presentedView 擦除 mainScene、lifecycleView 擦除 presentedView；mainScene 内 topBar/preview/bottomControls 擦除；panelOverlays 内 topMenuPanel/filmDrawer/controlPanel/guideOverlay 擦除；controlPanel 两分支擦除 controlPanelContent；controlPanelContent 内 presetRow/controlPanelHeader/originalPanel/cameraStripSection/cameraDetailPanel/controlPanelBody 擦除；controlPanelBody 内 strengthRow/importedLUTSection、cameraDetailPanel 内四区+importedLUTSection、filmDrawer 内 header/content 擦除。每层泛型嵌套深度封顶，元数据解码不再递归爆栈。
 - 未动：GlassComponents/AppState 缩略图逻辑（审计无递归，崩溃栈亦未指向）、面板内容与交互、玻璃 morph id（擦除在 morph 修饰符内侧，形变照常）。
 - 自检：13 个 Swift 文件花括号全配平；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传，等 Fu 说发再云端冒烟。上传清单：FilmCamera/CameraView.swift + 根目录 CHANGELOG-detail.md。真机验：点六点菜单不闪退、原生/油润/胶片三预设切换、相机条/风格条滑动、上拉三级详情、下拉关闭、抽屉与顶栏菜单不闪退。
+
+## 续批六十三（2026-12-28 官方拖动气泡恢复，未构建未上传）
+- Fu 对照官方相机截图要求模式/变焦拖动气泡一致（续批四十七单一平滑块无气泡）。GlassComponents 新增 LiquidDragBubble：iOS 26 clear interactive 液态玻璃盖在文字上方，靠原生折射放大气泡下文字（不复制放大字层防重影/残影），无实色填充、无描边、无阴影；拖动横向椭圆拉伸+纵向微胀 1.07，弹簧 response 0.30/damping 0.82，松手回正。减弱透明度退半透明白填充（文字在气泡下仍可见），旧系统退 ultraThinMaterial。
+- 模式胶囊（CameraView modeCapsule）：轨道改半透明实色（黑 0.22+白 0.08 细边）不套玻璃，气泡为唯一玻璃层防双高光/融合糊边；文字移气泡下（选中落日橙、未选白 0.9，轻阴影保可读），气泡宽 item/高 40、拖动横拉 1.08，拉伸后半宽 37.8<首档中心 39、纵胀 42.8<轨道 48，不越缘。变焦胶囊同构：气泡宽 item+4/高 40、横拉 1.16，半宽 26.7<首档中心 27。大字号 capsuleScale 时气泡宽公式封顶，拉伸后仍不越轨道缘。
+- 手势/吸附/跨档震动/锁定拦截不变（气泡 allowsHitTesting false，高优先级拖动手势照常）；容器 liquidGlassContainer(spacing: 2) 同作用域。
+- 自检：13 个 Swift 文件花括号全配平；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传（续批六十二构建中，勿叠跑）。上传清单：FilmCamera/CameraView.swift、GlassComponents.swift + 根目录 CHANGELOG-detail.md。真机验：模式/变焦拖动气泡放大折射、椭圆拉伸跟手、文字清晰无重影、气泡不越轨道无双高光、松手吸附回正、减弱透明度下文字可见。
+
+## 续批六十四 · 版本说明精简
+
+- App 内版本说明每版只留 3 条亮点，VERSION.md 同步精简；详细账仍在本文件。
