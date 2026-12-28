@@ -56,10 +56,10 @@ extension AnyTransition {
     /// 留间隙不连体、不从天上掉；收起反向缩回顶边。
     static var menuDrop: AnyTransition {
         .asymmetric(
-            insertion: .scale(scale: 0.82, anchor: .top).combined(with: .opacity)
-                .combined(with: .offset(y: -4)),
-            removal: .scale(scale: 0.92, anchor: .top).combined(with: .opacity)
-                .combined(with: .offset(y: -2)))
+            // 不带负向偏移（续批七十三）：旧版入场上移 4pt
+            // 吃掉与按钮的 10-12pt 空隙，体感黏按钮
+            insertion: .scale(scale: 0.88, anchor: .top).combined(with: .opacity),
+            removal: .scale(scale: 0.94, anchor: .top).combined(with: .opacity))
     }
     /// 居中浮层（引导/倒计时）：淡入 + 轻缩放
     static var fadeScale: AnyTransition {
@@ -286,7 +286,14 @@ struct LiquidDragBubble: View {
     /// 动画掐掉，真机拖动看不到动效
     @State private var stretched = false
     var body: some View {
-        Group {
+        ZStack {
+            // 极淡垫底压上下透字（续批七十三）：玻璃弧面
+            // 压文字上下缘折射出鬼影，垫黑 0.10 + 细描边
+            // 只压鬼影不盖字，折射放大仍在
+            Capsule().fill(Color.black.opacity(dragging ? 0.06 : 0.10))
+                .overlay(Capsule().strokeBorder(
+                    Color.white.opacity(0.08), lineWidth: 1))
+            Group {
             if reduceTransparency {
                 Capsule().fill(Color.white.opacity(dragging ? 0.26 : 0.16))
                     .overlay(Capsule().strokeBorder(
@@ -308,10 +315,11 @@ struct LiquidDragBubble: View {
                             endPoint: .bottomTrailing),
                         lineWidth: 1))
             }
+            }
         }
         .frame(width: width, height: height)
         .scaleEffect(x: stretched ? stretchX : 1,
-                     y: stretched ? 1.18 : 1)
+                     y: stretched ? 1.10 : 1)
         .onChange(of: dragging) { _, now in
             withAnimation(.spring(response: 0.35,
                                   dampingFraction: 0.62)) {
@@ -746,40 +754,73 @@ struct TextureControlsView: View, Equatable {
     /// Equatable 只比 adj 字段，回调不参与比较
     var onEditingChanged: ((Bool) -> Void)? = nil
 
-    /// 只比本视图用到的字段：强度/曝光等其它滑杆拖动时整棵跳过，
-    /// 自身滑杆（颗粒/质感强度）变化仍同帧更新
     static func == (lhs: TextureControlsView, rhs: TextureControlsView) -> Bool {
         lhs.adj.texture == rhs.adj.texture
             && lhs.adj.grain == rhs.adj.grain
+            && lhs.adj.grainEnabled == rhs.adj.grainEnabled
             && lhs.adj.textureIntensity == rhs.adj.textureIntensity
+            && lhs.adj.softSkinIntensity == rhs.adj.softSkinIntensity
+            && lhs.adj.glowIntensity == rhs.adj.glowIntensity
     }
 
     var body: some View {
         VStack(spacing: 16) {
             textureStyleRow
-
             textureIntensityRow
         }
+    }
+
+    /// 某档是否正在生效（续批七十三）：标准=三项全零；
+    /// 柔肤/光晕/颗粒各看独立强度，可同时亮起表示叠加。
+    private func isActive(_ style: TextureStyle) -> Bool {
+        switch style {
+        case .standard: return !adj.hasTextureEffect
+        case .softSkin:
+            return adj.softSkinIntensity > 0.01
+                || (adj.texture == .softSkin && adj.textureIntensity > 0.01)
+        case .glow:
+            return adj.glowIntensity > 0.01
+                || (adj.texture == .glow && adj.textureIntensity > 0.01)
+        case .grain: return adj.grainEnabled && adj.grain > 0.01
+        }
+    }
+
+    private func select(_ style: TextureStyle) {
+        // 先把当前柔肤/光晕镜像存回独立字段，切档不丢值
+        if adj.texture == .softSkin {
+            adj.softSkinIntensity = adj.textureIntensity
+        } else if adj.texture == .glow {
+            adj.glowIntensity = adj.textureIntensity
+        }
+        switch style {
+        case .standard:
+            // 标准=刚拍的原图：其余三项效果与数值全部重置
+            adj.softSkinIntensity = 0
+            adj.glowIntensity = 0
+            adj.textureIntensity = 0.35
+            adj.grain = 0
+            adj.grainEnabled = false
+        case .softSkin:
+            if adj.softSkinIntensity < 0.05 { adj.softSkinIntensity = 0.35 }
+            adj.textureIntensity = adj.softSkinIntensity
+        case .glow:
+            if adj.glowIntensity < 0.05 { adj.glowIntensity = 0.35 }
+            adj.textureIntensity = adj.glowIntensity
+        case .grain:
+            adj.grainEnabled = true
+            if adj.grain < 0.05 { adj.grain = 0.5 }
+            adj.grainSize = 0.3 + 0.5 * adj.grain
+        }
+        adj.texture = style
     }
 
     private var textureStyleRow: some View {
         HStack(spacing: 8) {
             ForEach(TextureStyle.allCases) { style in
                 Button {
-                    withAnimation(.tapSelect) {
-                        // 颗粒档即颗粒开关：选颗粒开颗粒（滑杆调强度），
-                        // 从颗粒切走关颗粒，不再有独立颗粒按钮
-                        if style == .grain {
-                            adj.grainEnabled = true
-                            if adj.grain < 0.05 { adj.grain = 0.5 }
-                        } else if adj.texture == .grain {
-                            adj.grainEnabled = false
-                        }
-                        adj.texture = style
-                    }
+                    withAnimation(.tapSelect) { select(style) }
                     Haptics.impact(.light)
                 } label: {
-                    // 图标与文字横向同行一排四等宽，不竖堆
                     HStack(spacing: 5) {
                         Image(systemName: style.icon)
                             .font(.system(size: 16, weight: .medium))
@@ -787,27 +828,30 @@ struct TextureControlsView: View, Equatable {
                             .font(.caption.bold())
                             .lineLimit(1).minimumScaleFactor(0.75)
                     }
-                    .foregroundStyle(adj.texture == style ? .black : Color.appPrimaryText)
+                    .foregroundStyle(isActive(style) ? .black : Color.appPrimaryText)
                     .frame(maxWidth: .infinity)
                     .frame(height: 44)
                     .liquidGlass(cornerRadius: 999, interactive: true,
-                                    tint: adj.texture == style ? Color.sunset : nil)
+                                    tint: isActive(style) ? Color.sunset : nil)
                     .contentShape(Capsule())
                 }
-                .animation(.tapSelect, value: adj.texture)
+                .animation(.tapSelect, value: isActive(style))
                 .accessibilityLabel(style.label)
-                .accessibilityValue(adj.texture == style ? "已选" : "")
+                .accessibilityValue(isActive(style) ? "已生效" : "")
             }
         }
         .animation(.tapSelect, value: adj.texture)
     }
 
     /// 强度滑杆：柔肤/光晕 0...65% 封顶（UI 显示 0...100），
-    /// 颗粒档滑杆直接调颗粒强度 0...100。下方独立颗粒按钮已取消。
+    /// 颗粒档滑杆直接调颗粒强度 0...100。数值旁小恢复图标
+    /// （续批七十三）：点一下回该档默认值，不突兀。
     private var textureIntensityRow: some View {
         let isGrain = adj.texture == .grain
+        let currentValue = isGrain ? adj.grain : adj.textureIntensity
+        let defaultValue = isGrain ? 0.5 : 0.35
         return VStack(spacing: 6) {
-            HStack {
+            HStack(spacing: 6) {
                 Text(adj.texture.intensityTitle)
                     .font(.caption).foregroundStyle(Color.appPrimaryText.opacity(0.75))
                 Spacer()
@@ -815,18 +859,51 @@ struct TextureControlsView: View, Equatable {
                     Text("\(Int(((isGrain ? adj.grain : adj.textureIntensity / 0.65) * 100).rounded()))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(Color.appPrimaryText.opacity(0.75))
+                    Button {
+                        if isGrain {
+                            adj.grain = defaultValue
+                            adj.grainEnabled = true
+                            adj.grainSize = 0.3 + 0.5 * defaultValue
+                        } else {
+                            adj.textureIntensity = defaultValue
+                            if adj.texture == .softSkin {
+                                adj.softSkinIntensity = defaultValue
+                            } else if adj.texture == .glow {
+                                adj.glowIntensity = defaultValue
+                            }
+                        }
+                        Haptics.impact(.light)
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(abs(currentValue - defaultValue) < 0.01
+                                             ? Color.appPrimaryText.opacity(0.3)
+                                             : Color.appPrimaryText.opacity(0.75))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(abs(currentValue - defaultValue) < 0.01)
+                    .accessibilityLabel("\(adj.texture.intensityTitle)恢复默认")
                 }
             }
             VStack(spacing: 2) {
                 if isGrain {
-                    // 颗粒单滑杆：大小随强度联动，不再分开调
                     GuardedSlider(value: Binding(
                         get: { adj.grain },
                         set: { adj.grain = $0; adj.grainEnabled = $0 > 0.001; adj.grainSize = 0.3 + 0.5 * $0 }),
                                   range: 0...1, tint: Color.appPrimaryText,
                                   onEditingChanged: onEditingChanged)
                 } else {
-                    GuardedSlider(value: $adj.textureIntensity, range: 0...0.65,
+                    GuardedSlider(value: Binding(
+                        get: { adj.textureIntensity },
+                        set: { value in
+                            adj.textureIntensity = value
+                            if adj.texture == .softSkin {
+                                adj.softSkinIntensity = value
+                            } else if adj.texture == .glow {
+                                adj.glowIntensity = value
+                            }
+                        }), range: 0...0.65,
                                   tint: Color.appPrimaryText,
                                   onEditingChanged: onEditingChanged)
                 }
@@ -910,6 +987,9 @@ struct StyleThumbnailStrip: View, Equatable {
     var refreshToken: Int = 0
     /// 「自定义」按钮回调（打开二维调色板）；nil 时不显示
     var onCustomize: (() -> Void)? = nil
+    /// 点选回调（续批七十三）：点已选中的同一款也回调，
+    /// 编辑页据此恢复强度/关原片，防选了预览没变
+    var onSelect: (() -> Void)? = nil
     /// 拍摄页预缓存模式：直接取 StyleThumbnailCache，不现算（编辑页关）
     var precache: Bool = false
     /// 编辑页紧凑模式：标题/缩略图/圆点整体收缩，面板不压图片
@@ -934,12 +1014,14 @@ struct StyleThumbnailStrip: View, Equatable {
             && lhs.adj.paletteColor == rhs.adj.paletteColor
             && lhs.cubeCache.mapValues(\.id) == rhs.cubeCache.mapValues(\.id)
             && lhs.baseImage === rhs.baseImage
-            && lhs.fallbackImage === rhs.fallbackImage
+            // fallbackImage 不参与比较：预览图每帧换新会让
+            // 整条缩略图跟着重建（编辑卡顿来源之一）
             && lhs.refreshToken == rhs.refreshToken
             && lhs.precache == rhs.precache
             && lhs.compact == rhs.compact
             && lhs.bigTitleUsesCameraName == rhs.bigTitleUsesCameraName
             && (lhs.onCustomize == nil) == (rhs.onCustomize == nil)
+            && (lhs.onSelect == nil) == (rhs.onSelect == nil)
     }
 
     /// 收藏置顶，其余保持原顺序
@@ -1095,6 +1177,7 @@ struct StyleThumbnailStrip: View, Equatable {
                 // 不与这里的 scrollTo 叠加成两次滚动
                 lastScrolledStockID = item.id
                 withAnimation(.tapSelect) { stock = item }
+                onSelect?()
                 Haptics.impact(.light)
                 withAnimation(.tapSelect) {
                     proxy.scrollTo(item.id, anchor: .center)
@@ -1202,7 +1285,9 @@ struct StyleThumbnailStrip: View, Equatable {
                 }
                 return
             }
-            let rendered: [String: UIImage] = await Task.detached(priority: .userInitiated) {
+            // 缩略图降为 utility：不与编辑预览渲染抢 GPU
+            // （续批七十三编辑整体卡顿）
+            let rendered: [String: UIImage] = await Task.detached(priority: .utility) {
                 StyleThumbnailCache.render(baseImage: renderBase, stocks: stocksToRender,
                                            adj: currentAdj, cubeCache: cache)
             }.value
@@ -1584,6 +1669,8 @@ struct CameraSampleSheet: View {
         sampleAdj.clarity = 0
         sampleAdj.grainSize = 0.5
         sampleAdj.textureIntensity = 0
+        sampleAdj.softSkinIntensity = 0
+        sampleAdj.glowIntensity = 0
         sampleAdj.paletteIntensity = 100
         isRendering = true
         let rendered: [String: UIImage] = await Task.detached(
@@ -1908,57 +1995,73 @@ struct PalettePadView: View, Equatable {
 /// 编辑页整体收缩：图标/文字/内边距一并缩小，高度让给图片。
 struct NativeEditTabBar: View, Equatable {
     @Binding var selection: EditPanelTab
-    @Namespace private var tabGlassNamespace
+    @State private var dragX: CGFloat?
+    @State private var dragging = false
 
     static func == (lhs: NativeEditTabBar, rhs: NativeEditTabBar) -> Bool {
         lhs.selection == rhs.selection
     }
 
     var body: some View {
-        // 三段间距 12（续批六十八）：旧版 spacing 0 且整页
-        // 玻璃容器 spacing 8，相邻段玻璃必然融合成一块；
-        // 间距大于容器融合距，三段各自独立成胶囊
-        HStack(spacing: 12) {
-            ForEach(EditPanelTab.allCases) { tab in
-                Button {
-                    withAnimation(.tapSelect) { selection = tab }
-                    Haptics.impact(.light)
-                } label: {
-                    VStack(spacing: 0) {
-                        Image(systemName: "arrowtriangle.down.fill")
-                            .font(.system(size: 6))
-                            .frame(height: 6)
-                            .foregroundStyle(Color.sunset)
-                            .opacity(selection == tab ? 1 : 0)
-                            .scaleEffect(selection == tab ? 1 : 0.5)
-                        Image(systemName: tab.icon)
-                            .font(.system(size: 17, weight: .medium))
-                            .frame(height: 19)
-                            .scaleEffect(selection == tab ? 1.08 : 1)
-                        Text(tab.label).font(.caption2)
-                            .lineLimit(1).minimumScaleFactor(0.8)
-                            .frame(height: 12)
-                    }
-                    .foregroundStyle(selection == tab ? .black : Color.appPrimaryText.opacity(0.55))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 3)
-                    .liquidGlass(cornerRadius: 999, interactive: true,
-                                 tint: selection == tab ? Color.sunset : nil)
-                    .glassMorphID(selection == tab ? "editTabSelected" : nil,
-                                  in: tabGlassNamespace)
-                    .contentShape(Rectangle())
+        // 续批七十三：与主界面模式胶囊同形式——一条
+        // 288×48 轨道、只留文字、气泡在轨道内滑动，
+        // 不再三段独立胶囊带图标。气泡高 36 防上下透字。
+        let width: CGFloat = 288
+        let item: CGFloat = 92
+        let spacing: CGFloat = 2, pad: CGFloat = 4
+        let step = item + spacing
+        let tabs = EditPanelTab.allCases
+        let centers = tabs.indices.map { pad + item / 2 + CGFloat($0) * step }
+        let current = tabs.firstIndex(of: selection) ?? 0
+        let bubbleWidth = item - 8
+        return ZStack(alignment: .leading) {
+            Capsule().fill(Color.black.opacity(0.22))
+                .overlay(Capsule().strokeBorder(
+                    Color.white.opacity(0.08), lineWidth: 1))
+                .frame(width: width, height: 48)
+            LiquidDragBubble(width: bubbleWidth, height: 36,
+                             dragging: dragging, stretchX: 1.08)
+                .offset(x: (dragX ?? centers[current]) - bubbleWidth / 2)
+            HStack(spacing: spacing) {
+                ForEach(Array(tabs.enumerated()), id: \.offset) { i, tab in
+                    Text(tab.label)
+                        .font(.subheadline.bold())
+                        .foregroundStyle(i == current
+                                         ? Color.sunset
+                                         : Color.appPrimaryText.opacity(0.75))
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                        .frame(width: item, height: 40)
+                        .accessibilityLabel(tab.label)
+                        .accessibilityValue(i == current ? "当前" : "")
                 }
-                .animation(.tapSelect, value: selection)
-                .accessibilityLabel(tab.label)
-                .accessibilityValue(selection == tab ? "当前" : "")
             }
+            .padding(pad)
         }
-        .padding(.horizontal, 4).padding(.vertical, 4)
+        .frame(width: width, height: 48)
+        .contentShape(Capsule())
+        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
+            .onChanged { value in
+                dragging = true
+                let x = min(max(value.location.x, centers.first ?? 0),
+                            centers.last ?? width)
+                dragX = x
+                let nearest = centers.indices.min {
+                    abs(centers[$0] - x) < abs(centers[$1] - x)
+                } ?? current
+                if tabs[nearest] != selection {
+                    selection = tabs[nearest]
+                    Haptics.impact(.light)
+                }
+            }
+            .onEnded { _ in
+                dragging = false
+                withAnimation(.spring(response: 0.35,
+                                      dampingFraction: 0.85)) {
+                    dragX = nil
+                }
+            })
         .frame(maxWidth: .infinity)
-        // 编辑底 Dock 大玻璃面（恒深色）；圆角取栏高一半
-        // （24）：999 超高胶囊两端被裁切（Fu 真机反馈）
-        .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .animation(.tapSelect, value: selection)
+        .animation(.spring(response: 0.35, dampingFraction: 0.85),
+                   value: selection)
     }
 }
-

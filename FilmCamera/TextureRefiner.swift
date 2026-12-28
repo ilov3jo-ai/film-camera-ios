@@ -11,22 +11,34 @@ extension FilmProcessor {
 
     func applyTexture(_ img: CIImage, adj: FilmAdjustments,
                               extent: CGRect) -> CIImage {
-        let t = CGFloat(min(max(adj.textureIntensity, 0), 0.65))   // 65% 封顶（Fu：原 65% 即最高）
-        guard adj.texture != .standard, t > 0.01 else { return img }
+        // 续批七十三：柔肤/光晕独立强度叠加保留，颗粒在
+        // 主管线另叠；标准档已在 UI 侧把三项重置为 0，
+        // 这里只认强度、不认当前编辑档。旧状态只有
+        // texture+textureIntensity 时回退认当前档。
+        var soft = min(max(adj.softSkinIntensity, 0), 0.65)
+        var glow = min(max(adj.glowIntensity, 0), 0.65)
+        if soft <= 0.01, adj.texture == .softSkin {
+            soft = min(max(adj.textureIntensity, 0), 0.65)
+        }
+        if glow <= 0.01, adj.texture == .glow {
+            glow = min(max(adj.textureIntensity, 0), 0.65)
+        }
+        guard soft > 0.01 || glow > 0.01 else { return img }
         let maxSide = max(extent.width, extent.height)
-        switch adj.texture {
-        case .standard:
-            return img
-        case .softSkin:
+        var out = img
+        if soft > 0.01 {
+            let t = CGFloat(soft)
             // 轻微降锐/皮肤柔化近似：小半径高斯混合，低强度
-            let blurred = img.clampedToExtent()
+            let blurred = out.clampedToExtent()
                 .applyingFilter("CIGaussianBlur",
                                 parameters: [kCIInputRadiusKey: maxSide * 0.0035 * (0.4 + t)])
                 .cropped(to: extent)
-            return blend(blurred, over: img, alpha: t * 0.35, extent: extent)
-        case .glow:
+            out = blend(blurred, over: out, alpha: t * 0.35, extent: extent)
+        }
+        if glow > 0.01 {
+            let t = CGFloat(glow)
             // 高光柔光扩散：提取高光大半径模糊，滤色叠加
-            var highlights = img.applyingFilter("CIColorMatrix", parameters: [
+            var highlights = out.applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: 1.6, y: 0, z: 0, w: 0),
                 "inputGVector": CIVector(x: 0, y: 1.6, z: 0, w: 0),
                 "inputBVector": CIVector(x: 0, y: 0, z: 1.6, w: 0),
@@ -38,12 +50,10 @@ extension FilmProcessor {
                 .cropped(to: extent)
             highlights = highlights.applyingFilter("CIColorMatrix", parameters: [
                 "inputAVector": CIVector(x: 0, y: 0, z: 0, w: t * 0.55)])
-            return highlights.applyingFilter("CIScreenBlendMode",
-                parameters: [kCIInputBackgroundImageKey: img]).cropped(to: extent)
-        case .grain:
-            // 颗粒档本身不做模糊/红晕，颗粒在主管线第 10 步按 grain 强度叠加
-            return img
+            out = highlights.applyingFilter("CIScreenBlendMode",
+                parameters: [kCIInputBackgroundImageKey: out]).cropped(to: extent)
         }
+        return out
     }
 
     /// 机身柔化（iPhone 5 古早）+ 三级菜单清晰度：负=柔和、正=轻微清晰，
@@ -376,6 +386,19 @@ extension FilmProcessor {
         }
         """)
 
+    /// 频率分离核（续批七十三）：低频=小半径高斯（光影
+    /// 色彩结构），高频=原图-低频（锐化白边/黑边过冲与
+    /// 细纹理）；只衰减高频保留比例 keep，低频原样，
+    /// 边缘润感肉眼可感知而文字/发丝结构不糊。替代旧
+    /// 整图 0.10 模糊混合 + 0.07 微反差互相抵消。
+    static let oilyFreqKernel = CIColorKernel(source: """
+        kernel vec4 lumenOilyFreq(__sample s, __sample low,
+                                  float keep) {
+            vec3 high = s.rgb - low.rgb;
+            return vec4(low.rgb + high * keep, s.a);
+        }
+        """)
+
     /// 油润干净向（中画幅式「数毛不锐化」，续批五十一
     /// 五刀小步调）：主管线原片分支只进本函数，恒旁路
     /// applyTexture/applySoftnessClarity 锐化与质感精修
@@ -383,18 +406,35 @@ extension FilmProcessor {
     /// 参数刻意保守——油润仍是无滤镜直出，只卸油感来源，
     /// 不引入风格色偏；锐化恒关。每次只动一档量级，
     /// 真机对照（原生/油润48/油润24）后再决定下一刀。
+    func applyOilyFrequencySeparation(_ img: CIImage,
+                                      extent: CGRect,
+                                      maxSide: CGFloat) -> CIImage {
+        guard let kernel = Self.oilyFreqKernel else { return img }
+        let low = img.clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [
+                kCIInputRadiusKey: max(1.0, maxSide * 0.0016)])
+            .cropped(to: extent)
+        // 高频保留 0.62：锐化过冲削近四成，细纹理仍在
+        guard let out = kernel.apply(
+            extent: extent,
+            roiCallback: { _, rect in rect },
+            arguments: [img, low, Float(0.62)]) else { return img }
+        return out.cropped(to: extent)
+    }
+
     func applyOilyClean(_ img: CIImage, extent: CGRect,
                                 preview: Bool) -> CIImage {
         var out = img
-        // 影调（高光软肩）：黑位锚定 0 不抬灰，暗部微压实，
-        // 中间调近锚定，高光慢收口（0.75→0.725、1→0.96，
-        // 旧 0.73/0.97）——亮部慢慢变淡不硬切白，逆光留层次
+        // 影调（续批七十三亮度补偿）：黑位锚定 0 不抬灰，
+        // 中间调微抬补回接近原生（0.25→0.26、0.5→0.515），
+        // 高光仍慢收口（0.75→0.74、1→0.97）不硬切白；
+        // 旧曲线全程压暗叠 -0.3EV 致暗约三成
         out = out.applyingFilter("CIToneCurve", parameters: [
             "inputPoint0": CIVector(x: 0, y: 0),
-            "inputPoint1": CIVector(x: 0.25, y: 0.245),
-            "inputPoint2": CIVector(x: 0.5, y: 0.495),
-            "inputPoint3": CIVector(x: 0.75, y: 0.725),
-            "inputPoint4": CIVector(x: 1, y: 0.96)])
+            "inputPoint1": CIVector(x: 0.25, y: 0.26),
+            "inputPoint2": CIVector(x: 0.5, y: 0.515),
+            "inputPoint3": CIVector(x: 0.75, y: 0.74),
+            "inputPoint4": CIVector(x: 1, y: 0.97)])
         // 色彩分离：饱和只微收 0.98（旧 0.96，少压肤色/
         // 衣物色分离）、对比 1.015（旧 1.02，少手机 HDR
         // 大反差）；不移色相，肤色保持中性自然
@@ -404,9 +444,13 @@ extension FilmProcessor {
             kCIInputBrightnessKey: 0])
         // 肤色守护：复用色彩守护低量 0.30，只收过饱和暖色
         // 与暗部串色（其高光肩部与上曲线同向、量小不叠爆）
-        out = applyFilterGuard(out, amount: 0.30, extent: extent)
-        guard !preview else { return out.cropped(to: extent) }
+        out = applyFilterGuard(out, amount: 0.18, extent: extent) // 降量防与影调曲线双重压高光
         let maxSide = max(extent.width, extent.height)
+        // 频率分离预览/成片同走（续批七十三）：取景所见
+        // 即成片边缘润感，不再预览锐、成片才润
+        out = applyOilyFrequencySeparation(out, extent: extent,
+                                           maxSide: maxSide)
+        guard !preview else { return out.cropped(to: extent) }
         // 色噪分离（成片档）：色度小半径模糊+衰减，亮度
         // 原样——暗光紫绿斑收敛，发丝/织物高频不涂抹。
         // 核不可用时跳过（宁可留色噪不整步失效）
@@ -422,21 +466,7 @@ extension FilmProcessor {
                 out = denoised.cropped(to: extent)
             }
         }
-        // 微反差：小半径（约长边 0.35%，旧 0.8%）低量
-        // 0.07（旧 0.10）局部过渡——皮肤/布料/树皮立体
-        // 咬合，半径小只动中高频、不拉大反差、无白边
-        out = out.clampedToExtent()
-            .applyingFilter("CIUnsharpMask", parameters: [
-                kCIInputRadiusKey: max(3, maxSide * 0.0035),
-                kCIInputIntensityKey: 0.07])
-            .cropped(to: extent)
-        // 极轻去锐化：小半径模糊混合 0.14→0.10，只压
-        // Deep Fusion 边缘峰，毛发保底优先、不糊不出油
-        let blurred = out.clampedToExtent()
-            .applyingFilter("CIGaussianBlur", parameters: [
-                kCIInputRadiusKey: max(0.8, maxSide * 0.0007)])
-            .cropped(to: extent)
-        return blend(blurred, over: out, alpha: 0.10, extent: extent)
+        return out.cropped(to: extent)
     }
 
     func blend(_ top: CIImage, over base: CIImage,

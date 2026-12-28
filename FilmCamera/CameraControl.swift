@@ -231,12 +231,15 @@ final class CameraManager: NSObject, ObservableObject {
     /// 油润预设判定（会话队列）：油润=原片+无锐化、原生=
     /// 原片+锐化、胶片=非原片（ContentView 预设口径，经
     /// setOriginalMode 同步，无需 UI 新增钩子）。油润高光
-    /// 易过曝，设备曝光补偿叠加 -0.3EV（见
+    /// 易过曝，设备曝光补偿叠加 -0.08EV（见
     /// applyExposureBiasToDevice），原生/胶片不叠加。
     var queueOilyPreset: Bool {
         queueOriginalMode && !queueSharpeningEnabled
     }
-    static let oilyExposureOffsetEV: Float = -0.3
+    // 续批七十三：-0.3 一律压暗致油润比原生暗约三成
+    // （Fu 两组 A/B 实测），收至 -0.08 只留高光余量，
+    // 中间调亮度靠影调曲线补回接近原生
+    static let oilyExposureOffsetEV: Float = -0.08
     var queueVideoHDRActive = false
     /// 视频 HDR 模式（GPT 审查 P1）：SDR/HLG/Dolby Vision
     /// 8.4 分开判定，不再一个 Bool 包打天下。DV 只在

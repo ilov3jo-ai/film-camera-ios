@@ -638,8 +638,10 @@ struct FilmAdjustments: Equatable {
     var exposure: Double = 0       // 后期曝光 EV -2...2
     var contrast: Double = 1.0     // 对比倍率 0.7...1.3
     var saturation: Double = 1.0   // 饱和倍率 0...2
-    var texture: TextureStyle = .standard  // 质感四档（原生摄影风格）
-    var textureIntensity: Double = 0.35    // 质感强度 0...0.65（65% 封顶，UI 按 0...100 显示）
+    var texture: TextureStyle = .standard  // 质感当前编辑档（标准=刚拍原图；其余三项可叠加，续批七十三）
+    var textureIntensity: Double = 0.35    // 当前柔肤/光晕档强度镜像 0...0.65（UI 按 0...100 显示）
+    var softSkinIntensity: Double = 0      // 柔肤独立强度：与光晕/颗粒叠加保留，选标准才重置
+    var glowIntensity: Double = 0          // 光晕独立强度：与柔肤/颗粒叠加保留，选标准才重置
     var grainEnabled: Bool = false         // 颗粒开关：选质感「颗粒」档时开启，滑杆调 grain
     var originalMode: Bool = false         // 原片：关模拟/质感/颗粒直拍（六点菜单单独开关）
     var sharpeningEnabled: Bool = false    // 锐化开关（默认关=无锐化，原片页可开）
@@ -652,6 +654,15 @@ struct FilmAdjustments: Equatable {
 }
 
 extension FilmAdjustments {
+    /// 质感三项是否任一生效（续批七十三叠加语义）：
+    /// 柔肤/光晕看独立强度，颗粒看开关与量；旧状态只有
+    /// texture+textureIntensity 时也认当前档，避免升级丢效果。
+    var hasTextureEffect: Bool {
+        softSkinIntensity > 0.01 || glowIntensity > 0.01
+            || (grainEnabled && grain > 0.01)
+            || (texture != .standard && texture != .grain
+                && textureIntensity > 0.01)
+    }
     /// 硬旁路归一（续批五十七）：原片/油润进管线前清掉
     /// 胶片残留（强度/颗粒/质感/调色板/对比饱和/暗角/
     /// 漏光/halation），只留锐化开关、光圈、水印与曝光
@@ -662,6 +673,7 @@ extension FilmAdjustments {
         a.originalMode = true
         a.strength = 0; a.grain = 0; a.grainEnabled = false
         a.texture = .standard; a.textureIntensity = 0
+        a.softSkinIntensity = 0; a.glowIntensity = 0
         a.contrast = 1; a.saturation = 1
         a.paletteTone = 0; a.paletteColor = 0
         a.vignette = 0; a.lightLeak = 0; a.halation = 0
@@ -674,6 +686,7 @@ extension FilmAdjustments {
     mutating func clearFilmResidue() {
         strength = 0; grain = 0; grainEnabled = false
         texture = .standard; textureIntensity = 0.35
+        softSkinIntensity = 0; glowIntensity = 0
         contrast = 1; saturation = 1; exposure = 0
         paletteTone = 0; paletteColor = 0; paletteIntensity = 100
         vignette = 0; lightLeak = 0; halation = 0.12
@@ -710,6 +723,8 @@ extension FilmAdjustments {
         a.contrast = clamp(a.contrast, 0.7, 1.3, 1)
         a.saturation = clamp(a.saturation, 0, 2, 1)
         a.textureIntensity = clamp(a.textureIntensity, 0, 0.65, 0.35)
+        a.softSkinIntensity = clamp(a.softSkinIntensity, 0, 0.65, 0)
+        a.glowIntensity = clamp(a.glowIntensity, 0, 0.65, 0)
         a.clarity = clamp(a.clarity, -1, 1, 0)
         a.aperture = clamp(a.aperture, 1.4, 16, 16)
         a.paletteTone = clamp(a.paletteTone, -100, 100, 0)

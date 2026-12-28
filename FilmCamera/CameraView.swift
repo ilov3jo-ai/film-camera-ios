@@ -35,6 +35,12 @@ struct ContentView: View {
     @State private var showControlPanel = false
     /// 胶片紧凑态只有机型+预览，上拉展开详细调节（续批七十一）
     @State private var controlExpanded = false
+    /// 胶片紧凑面板内嵌自定义调色板（续批七十三）：
+    /// 不再打开大抽屉，取消/完成回紧凑小面板
+    @State private var controlShowsPalette = false
+    @State private var paletteBackup: (tone: Double, color: Double, intensity: Double)?
+    /// 把手下拉收回闩锁：一次拖动只收回一次，不连关
+    @State private var panelCollapseLatched = false
     /// 顶栏二级菜单（一次只开一个，见 TopMenu）
     @State private var topMenu: TopMenu?
     /// 拍摄模式（视频=原始录制；照片=胶片；Live=防抖滤镜相机）
@@ -1087,7 +1093,7 @@ struct ContentView: View {
     private func topMenuPanel(_ menu: TopMenu) -> some View {
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
-                Color.clear.frame(height: 50)
+                Color.clear.frame(height: 59) // 顶栏底 48 + 空隙 11，遮罩硬边不黏按钮
                     .allowsHitTesting(false)
                 Color.black.opacity(0.18)
                     .onTapGesture { closeTopMenu() }
@@ -1100,7 +1106,7 @@ struct ContentView: View {
                 .animation(glassSpring, value: menu)
                 .transition(.menuDrop)
                 .simultaneousGesture(swipeDownToDismiss { closeTopMenu() })
-                .padding(.top, 60) // 续批七十：按钮下方 10pt 间隙粘性弹出，不与按钮连体
+                .padding(.top, 59) // 按钮下方统一 11pt 空隙（续批七十三），不与按钮连体
                 .frame(maxWidth: .infinity, alignment: menu.alignment)
                 .padding(.horizontal, 16)
         }
@@ -2119,7 +2125,7 @@ struct ContentView: View {
             }
             .padding(.vertical, 8).padding(.horizontal, 14)
             .liquidGlassSurface(cornerRadius: GlassRadius.small, interactive: true)
-            .padding(.bottom, 68)
+            .padding(.bottom, 79) // 与下方控件统一留 11pt 空隙（续批七十三）
         }
         .simultaneousGesture(
             TapGesture(count: 2).onEnded { resetAperture() })
@@ -2189,7 +2195,7 @@ struct ContentView: View {
             // 官方气泡盖文字上方折射放大（续批六十三）：
             // 宽 item+4、高 thumb，拖动横拉 1.16 后半宽
             // 26.7<首档中心 27、纵胀 42.8<轨道 48，不越缘
-            LiquidDragBubble(width: bubbleWidth, height: 38 * capsuleScale,
+            LiquidDragBubble(width: bubbleWidth, height: 34 * capsuleScale,
                              dragging: zoomDragging,
                              stretchX: 1.18)
                 .offset(x: (zoomDragX ?? restX) - bubbleWidth / 2)
@@ -2528,7 +2534,7 @@ struct ContentView: View {
             // 官方气泡盖文字上方折射放大（续批六十三）：
             // 宽 item、高 40，拖动横拉 1.08 后半宽 37.8<
             // 首档中心 39、纵胀 42.8<轨道 48，不越缘无残影
-            LiquidDragBubble(width: bubbleWidth, height: height,
+            LiquidDragBubble(width: bubbleWidth, height: height - 4 * capsuleScale,
                              dragging: modeDragging,
                              stretchX: 1.22)
                 .offset(x: (modeDragX ?? centers[current]) - bubbleWidth / 2)
@@ -2785,7 +2791,20 @@ struct ContentView: View {
         withAnimation(glassSpring) {
             showControlPanel = false
             controlExpanded = false
+            controlShowsPalette = false
+            paletteBackup = nil
         }
+    }
+
+    /// 展开态下拉收回判定（续批七十三）：与关闭拆阈值，
+    /// 收回只需明确下拉 52pt 或带甩动的 36pt；关闭仍走
+    /// isDeliberatePanelDismiss 的 110/64，轻滑不误关。
+    private func isDeliberatePanelCollapse(_ value: DragGesture.Value) -> Bool {
+        let dy = value.translation.height
+        let dx = abs(value.translation.width)
+        guard dy > 0, dy > dx * 1.2 else { return false }
+        let predicted = value.predictedEndTranslation.height
+        return dy > 52 || (dy > 36 && predicted > dy + 80)
     }
 
     /// 六点面板下拉关闭判定（续批七十二）：只认足够距离
@@ -2810,7 +2829,7 @@ struct ContentView: View {
             // 预览，框随之变小）；胶片展开态才滚动。
             // 切换预设/展开时高度随内容弹簧动画伸缩。
             Group {
-                if adj.originalMode || !controlExpanded {
+                if adj.originalMode || !controlExpanded || controlShowsPalette {
                     AnyView(controlPanelContent)
                         .fixedSize(horizontal: false, vertical: true)
                         .transition(.opacity)
@@ -2829,6 +2848,7 @@ struct ContentView: View {
             .animation(.tapSelect, value: controlExpanded)
             .padding(.horizontal, 10).padding(.bottom, 8)
             .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
+                guard !controlShowsPalette else { return }
                 // 紧凑态上拉展开全部调节；展开态滚动优先，
                 // 只在把手下拉收回紧凑（续批六十八）。
                 // 关闭（续批七十二）：紧凑态明确下拉才关，
@@ -2854,28 +2874,41 @@ struct ContentView: View {
         VStack(spacing: 10) {
                 // 拖拽把手：上拉展开详细调节，下拉收回紧凑/关闭
                 Capsule().fill(Color.appFill.opacity(0.35)).frame(width: 44, height: 5)
-                    .frame(maxWidth: .infinity).frame(height: 18)
+                    .frame(maxWidth: .infinity).frame(height: 30)
                     .contentShape(Rectangle())
-                    .highPriorityGesture(DragGesture(minimumDistance: 12).onEnded { value in
-                        // 把手下拉与面板同判定（续批七十二）：
-                        // 轻滑不收回/不关闭，明确下拉才生效；
-                        // 展开态先收回紧凑，再下拉才关闭
-                        if value.translation.height < -40
-                            && -value.translation.height
-                                > abs(value.translation.width) * 1.2 {
+                    .highPriorityGesture(DragGesture(minimumDistance: 8)
+                        .onChanged { value in
+                            // 展开态下拉过收回阈值即收回不等松手
+                            // （续批七十三灵敏化），闩锁防连关
+                            guard controlExpanded, !controlShowsPalette,
+                                  !panelCollapseLatched,
+                                  isDeliberatePanelCollapse(value)
+                            else { return }
+                            panelCollapseLatched = true
                             withAnimation(glassSpring) {
-                                controlExpanded = true
+                                controlExpanded = false
                             }
-                        } else if isDeliberatePanelDismiss(value) {
-                            if controlExpanded {
+                            Haptics.impact(.light)
+                        }
+                        .onEnded { value in
+                            defer { panelCollapseLatched = false }
+                            guard !controlShowsPalette else { return }
+                            if value.translation.height < -40
+                                && -value.translation.height
+                                    > abs(value.translation.width) * 1.2 {
+                                withAnimation(glassSpring) {
+                                    controlExpanded = true
+                                }
+                            } else if controlExpanded
+                                        && isDeliberatePanelCollapse(value) {
                                 withAnimation(glassSpring) {
                                     controlExpanded = false
                                 }
-                            } else {
+                            } else if !controlExpanded
+                                        && isDeliberatePanelDismiss(value) {
                                 closeControlPanel()
                             }
-                        }
-                    })
+                        })
                     .accessibilityLabel(controlExpanded ? "下拉收回" : "上拉展开全部调节")
 
                 // 一键预设（六点菜单顶部一行三等宽）：原生/油润/胶片
@@ -2884,7 +2917,13 @@ struct ContentView: View {
                 // 页签行（标题/样片/关闭）
                 AnyView(controlPanelHeader)
 
-                if adj.originalMode {
+                if controlShowsPalette && !adj.originalMode {
+                    // 自定义内嵌紧凑面板（续批七十三）：不展开
+                    // 大空面板；取消恢复进入前调色板值并回
+                    // 紧凑小面板，完成保留并回紧凑小面板
+                    AnyView(controlPaletteBody)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                } else if adj.originalMode {
                     // 原生/油润预设只留最少项（锐化），防抖/HDR/Live/
                     // 像素/画幅都在主界面顶部调整，不重复堆选项
                     AnyView(originalPanel)
@@ -2899,14 +2938,14 @@ struct ContentView: View {
                     AnyView(compactFilmBody)
                     if controlExpanded {
                         // 上拖展开：详细调节同页接在预览下方
-                        // （强度/质感/画质/画幅/介绍/导入），
+                        // （强度/质感/画质/画幅/导入），
                         // 外层滚动，下拉把手收回紧凑
                         AnyView(controlPanelBody)
                             .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
                 }
 
-                if !controlExpanded && !adj.originalMode {
+                if !controlExpanded && !adj.originalMode && !controlShowsPalette {
                     Text("上拉展开全部调节")
                         .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.45))
                         .transition(.opacity)
@@ -2978,6 +3017,8 @@ struct ContentView: View {
 
     private func applyPreset(_ title: String) {
         var oilyEVNote = ""
+        controlShowsPalette = false
+        paletteBackup = nil
         withAnimation(.tapSelect) {
             switch title {
             case "原生":
@@ -3086,13 +3127,60 @@ struct ContentView: View {
         .animation(.tapSelect, value: adj.originalMode)
     }
 
+    private var controlPaletteBody: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Button {
+                    if let backup = paletteBackup {
+                        adj.paletteTone = backup.tone
+                        adj.paletteColor = backup.color
+                        adj.paletteIntensity = backup.intensity
+                    }
+                    paletteBackup = nil
+                    withAnimation(glassSpring) { controlShowsPalette = false }
+                    Haptics.impact(.light)
+                } label: {
+                    Text("取消").font(.subheadline.bold())
+                        .foregroundStyle(Color.appPrimaryText)
+                        .padding(.horizontal, 18).padding(.vertical, 8)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                        .contentShape(Capsule())
+                }
+                Spacer()
+                Text("自定义").font(.headline)
+                    .foregroundStyle(Color.appPrimaryText.opacity(0.85))
+                Spacer()
+                Button {
+                    paletteBackup = nil
+                    withAnimation(glassSpring) { controlShowsPalette = false }
+                    Haptics.impact(.light)
+                } label: {
+                    Text("完成").font(.subheadline.bold())
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 18).padding(.vertical, 8)
+                        .liquidGlass(cornerRadius: 999, interactive: true,
+                                     tint: Color.sunset)
+                        .contentShape(Capsule())
+                }
+            }
+            PalettePadView(adj: $adj, compact: true).equatable()
+        }
+    }
+
     /// 紧凑态胶片预览（续批七十一）：只有风格预览条，
     /// 末尾即「自定义」按钮；详细调节上拖展开
     private var compactFilmBody: some View {
         StyleThumbnailStrip(
             stock: $stock, adj: adj, cubeCache: cubeCache,
             baseImage: drawerSnapshot, refreshToken: drawerSnapshotToken,
-            onCustomize: { openFilmDrawer(palette: true) },
+            onCustomize: {
+                paletteBackup = (adj.paletteTone, adj.paletteColor,
+                                 adj.paletteIntensity)
+                withAnimation(glassSpring) {
+                    controlExpanded = false
+                    controlShowsPalette = true
+                }
+            },
             precache: true).equatable()
     }
 
@@ -3109,7 +3197,8 @@ struct ContentView: View {
             }
             AnyView(qualitySection)
             AnyView(aspectSection)
-            AnyView(cameraIntroSection)
+            // 相机介绍整块已删（续批七十三，含图标/标签/
+            // 文字），导入 LUT 直接接在画幅下方
             AnyView(importedLUTSection)
         }
         .padding(.top, 4)
@@ -3250,36 +3339,8 @@ struct ContentView: View {
         }
     }
 
-    // MARK: 展开调节分区（画质/画幅/相机介绍，续批七十一合并）
+    // MARK: 展开调节分区（画质/画幅，续批七十一合并）
     // 「色彩配置」已删：选风格走机型条+预览条，强度只留一份。
-
-    private var cameraIntroSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 14) {
-                Image(systemName: "camera.fill")
-                    .font(.system(size: 30, weight: .medium))
-                    .foregroundStyle(Color.sunset)
-                    .frame(width: 64, height: 64)
-                    .liquidGlass(cornerRadius: GlassRadius.small)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(stock.cameraName)
-                        .font(.title2.bold()).foregroundStyle(Color.appPrimaryText)
-                    HStack(spacing: 6) {
-                        ForEach(stock.cameraTags, id: \.self) { tag in
-                            Text(tag).font(.caption.bold())
-                                .foregroundStyle(Color.appPrimaryText.opacity(0.85))
-                                .padding(.horizontal, 10).padding(.vertical, 4)
-                                .liquidGlass(cornerRadius: 999)
-                        }
-                    }
-                }
-                Spacer()
-            }
-            Text(stock.strippingCameraPrefix(from: stock.cameraIntro))
-                .font(.subheadline).foregroundStyle(Color.appPrimaryText.opacity(0.75))
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
 
     private var qualitySection: some View {
         VStack(alignment: .leading, spacing: 12) {

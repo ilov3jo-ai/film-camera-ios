@@ -311,6 +311,8 @@ final class StyleThumbnailCache {
         thumbAdj.sharpeningEnabled = false
         thumbAdj.grainSize = 0.5
         thumbAdj.textureIntensity = 0
+        thumbAdj.softSkinIntensity = 0
+        thumbAdj.glowIntensity = 0
         thumbAdj.paletteIntensity = 100
         var result: [String: UIImage] = [:]
         for item in stocks {

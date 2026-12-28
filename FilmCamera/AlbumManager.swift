@@ -1543,22 +1543,81 @@ private struct PhotoViewerView: View {
                 }
             }
             .liquidGlassContainer(spacing: 8)
-        }
-        .confirmationDialog("删除这张照片？",
-                            isPresented: $showDeleteConfirm,
-                            titleVisibility: .visible) {
-            Button("删除（含 Live/RAW 配对）", role: .destructive) {
-                if let currentURL {
-                    PhotoSaver.AppAlbum.delete(urls: [currentURL])
-                    NotificationCenter.default.post(
-                        name: .albumContentsChanged, object: nil)
+            if showDeleteConfirm {
+                // 删除确认贴垃圾桶下方弹出（续批七十三）：
+                // 与按钮留 11pt 空隙、箭头指回垃圾桶，
+                // 不再沉底盖保存/编辑；点外或取消关闭
+                Color.black.opacity(0.25).ignoresSafeArea()
+                    .onTapGesture { showDeleteConfirm = false }
+                    .zIndex(4)
+                VStack(alignment: .trailing, spacing: 0) {
+                    Image(systemName: "triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.appPanel)
+                        .padding(.trailing, 56)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("删除这张照片？")
+                            .font(.headline)
+                            .foregroundStyle(Color.appPrimaryText)
+                        Text("只删 APP 相册里的副本，系统相册不受影响。Live/RAW 配对一并删除。")
+                            .font(.caption)
+                            .foregroundStyle(Color.appPrimaryText.opacity(0.7))
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 10) {
+                            Button {
+                                showDeleteConfirm = false
+                            } label: {
+                                Text("取消").font(.subheadline.bold())
+                                    .foregroundStyle(Color.appPrimaryText)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .liquidGlass(cornerRadius: 999,
+                                                 interactive: true)
+                                    .contentShape(Capsule())
+                            }
+                            Button(role: .destructive) {
+                                showDeleteConfirm = false
+                                if let currentURL {
+                                    PhotoSaver.AppAlbum.delete(
+                                        urls: [currentURL])
+                                    NotificationCenter.default.post(
+                                        name: .albumContentsChanged,
+                                        object: nil)
+                                }
+                                dismiss()
+                            } label: {
+                                Text("删除").font(.subheadline.bold())
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(Color.red, in: Capsule())
+                                    .contentShape(Capsule())
+                            }
+                        }
+                    }
+                    .padding(16)
+                    .frame(width: 264)
+                    .background(Color.appPanel,
+                                in: RoundedRectangle(
+                                    cornerRadius: GlassRadius.small,
+                                    style: .continuous))
+                    .overlay(RoundedRectangle(
+                        cornerRadius: GlassRadius.small,
+                        style: .continuous)
+                        .strokeBorder(Color.appPrimaryText.opacity(0.12),
+                                      lineWidth: 1))
+                    .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
                 }
-                dismiss()
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: .topTrailing)
+                .padding(.top, 69)
+                .padding(.trailing, 18)
+                .transition(.scale(scale: 0.92, anchor: .topTrailing)
+                    .combined(with: .opacity))
+                .zIndex(5)
             }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("只删 APP 相册里的副本，系统相册不受影响")
         }
+        .animation(.tapSelect, value: showDeleteConfirm)
         .task(id: currentIndex) {
             // 预取左右各两张大图（HDR 同路径），滑到不转圈
             let neighbors = [currentIndex - 2, currentIndex - 1,
@@ -2054,7 +2113,20 @@ private struct PhotoViewerPage: View, Equatable {
                         .onTapGesture(count: 2) { toggleZoom() }
                         // simultaneous：长按 Live 不再以独占
                         // .gesture 压住分页/下滑/按钮单点
-                        .simultaneousGesture(livePressGesture)
+                        // 长按语义修正（续批七十三）：旧版
+                        // LongPressGesture.onEnded 是识别成功
+                        // 不是松手，播放 0.35 秒就被停掉=
+                        // 只动两下；改 onPressingChanged 松手停
+                        .onLongPressGesture(
+                            minimumDuration: 0.35,
+                            maximumDistance: 50,
+                            perform: {
+                                liveHolding = true
+                                startLive()
+                            },
+                            onPressingChanged: { pressing in
+                                if !pressing { stopLive() }
+                            })
                     // Live 播放层盖在静图上但不吃手势：下滑关闭/
                     // 横滑分页/松手停止全部穿透到静图手势
                     if livePlaying, let livePlayer {
@@ -2144,17 +2216,6 @@ private struct PhotoViewerPage: View, Equatable {
                 }
             }
         }
-    }
-
-    private var livePressGesture: some Gesture {
-        // 只用长按本身（续批四十）：旧版 sequenced
-        // DragGesture(minimumDistance: 0) 落指即识别，
-        // simultaneous 也会抢分页 ScrollView 的横滑，
-        // 大图左右滑不动。长按失败（滑动）不触发播放，
-        // 横滑完整交给分页；松手 onEnded 停播。
-        LongPressGesture(minimumDuration: 0.35)
-            .onChanged { _ in liveHolding = true; startLive() }
-            .onEnded { _ in liveHolding = false; stopLive() }
     }
 
     /// 预载播放器停在 0 秒（续批六十六）：本地文件

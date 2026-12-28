@@ -69,6 +69,10 @@ struct EditView: View {
     @State private var editZoomed = false
     /// 首帧渲染失败重试次数（上限 2，防无限重试耗电）
     @State private var renderFailureRetries = 0
+    /// 进编辑时的光圈值：滑杆小恢复图标回到这一档
+    private let initialAperture: Double
+    /// 快帧后待补清晰帧（续批七十三选滤镜先小图后清晰）
+    @State private var pendingClearRender = false
 
     init(capture: CapturedPhoto, cubeCache: [String: CubeLUT],
          stock: FilmStock, adj: FilmAdjustments) {
@@ -82,6 +86,7 @@ struct EditView: View {
                         || capture.matteImage != nil)
             ? capture.apertureValue : 16
         _adj = State(initialValue: adj)
+        initialAperture = adj.aperture
         let decoded: CIImage
         if let rawData = capture.rawData,
            let rawFilter = CIRAWFilter(imageData: rawData),
@@ -231,12 +236,7 @@ struct EditView: View {
             if !isSaving { cleanupLiveEditTemp() }
         }
         .onChange(of: stock) { _, _ in
-            // 原片照片进编辑选滤镜即套用：关原片模式让模拟生效
-            if adj.originalMode { adj.originalMode = false }
-            // 颗粒/暗角随所选机型默认（续批五十八），
-            // 之后质感颗粒滑杆/暗角滑杆可改，拉到 0 即关
-            adj.applyStockDefaults(stock)
-            scheduleRender()
+            activateSelectedFilter()
         }
         .onChange(of: adj) { _, _ in scheduleRender() }
         .onChange(of: panelTab) { _, tab in
@@ -246,6 +246,20 @@ struct EditView: View {
             let linked = 0.3 + 0.5 * min(max(newValue, 0), 1)
             if abs(adj.grainSize - linked) > 0.001 { adj.grainSize = linked }
         }
+    }
+
+    /// 选滤镜即生效（续批七十三修预览不生效）：原片/油润
+    /// 状态进编辑时 strength 被清 0、originalMode 开着，
+    /// 只切 stock 不恢复强度，预览看起来毫无变化；点选
+    /// 已选中的同一款时 onChange 不触发，由风格条 onSelect
+    /// 回调走同一入口。只在原片态/强度近零时恢复机型
+    /// 默认强度与颗粒暗角，用户已调的数值不覆盖。
+    private func activateSelectedFilter() {
+        let wasOriginal = adj.originalMode || adj.strength < 0.05
+        if adj.originalMode { adj.originalMode = false }
+        if adj.strength < 0.05 { adj.strength = stock.defaultStrength }
+        if wasOriginal { adj.applyStockDefaults(stock) }
+        scheduleRender()
     }
 
     // MARK: 顶栏（取消玻璃胶囊 / 面板名 / 完成黄色胶囊，原生式）
@@ -376,15 +390,17 @@ struct EditView: View {
                 // （风格类型名在方框下已有，不重复）
                 StyleThumbnailStrip(
                     stock: $stock, adj: adj, cubeCache: cubeCache,
-                    baseImage: baseImage,
+                    baseImage: interactiveBaseImage,
                     fallbackImage: previewImage,
                     onCustomize: {
                         withAnimation(.tapSelect) { showsPalette = true }
                     },
+                    onSelect: { activateSelectedFilter() },
                     compact: true,
                     bigTitleUsesCameraName: true).equatable()
                 // 模拟强度只留这一处入口（调整页的重复行已删）
                 EditStrengthRow(adj: $adj,
+                                defaultStrength: stock.defaultStrength,
                                 onEditingChanged: { setInteractiveEditing($0) })
                     .equatable()
             }
@@ -432,7 +448,7 @@ struct EditView: View {
             if let previewImage {
                 EditZoomableImage(image: previewImage) { zoomed in
                     editZoomed = zoomed
-                    if zoomed { scheduleRender() }
+                    if zoomed { scheduleRender(clearOnly: true) }
                 }
             } else {
                 ProgressView().tint(Color.appPrimaryText)
@@ -510,7 +526,8 @@ struct EditView: View {
         VStack(spacing: 2) {
             if capture.depthImage != nil || capture.matteImage != nil {
                 paramRow("光圈", value: $adj.aperture, range: 1.4...8,
-                         format: { String(format: "ƒ/%.1f", $0) })
+                         format: { String(format: "ƒ/%.1f", $0) },
+                         resetValue: initialAperture)
             } else {
                 Text("无深度数据，光圈不可调")
                     .font(.caption2)
@@ -518,15 +535,18 @@ struct EditView: View {
                     .frame(height: 24)
             }
             paramRow("曝光", value: $adj.exposure, range: -2...2,
-                     format: { String(format: "%+.1f EV", $0) })
+                     format: { String(format: "%+.1f EV", $0) },
+                     resetValue: 0)
             paramRow("对比", value: $adj.contrast, range: 0.7...1.3,
-                     format: { String(format: "%.2f", $0) })
+                     format: { String(format: "%.2f", $0) },
+                     resetValue: 1)
             paramRow("饱和", value: $adj.saturation, range: 0...2,
-                     format: { String(format: "%.2f", $0) })
+                     format: { String(format: "%.2f", $0) },
+                     resetValue: 1)
             Divider().overlay(Color.appFill.opacity(0.15)).padding(.vertical, 3)
-            paramRow("Halation", value: $adj.halation, range: 0...1, format: percent)
-            paramRow("暗角", value: $adj.vignette, range: 0...1, format: percent)
-            paramRow("漏光", value: $adj.lightLeak, range: 0...1, format: percent)
+            paramRow("Halation", value: $adj.halation, range: 0...1, format: percent, resetValue: 0.12)
+            paramRow("暗角", value: $adj.vignette, range: 0...1, format: percent, resetValue: stock.vignette)
+            paramRow("漏光", value: $adj.lightLeak, range: 0...1, format: percent, resetValue: 0)
             Divider().overlay(Color.appFill.opacity(0.15)).padding(.vertical, 3)
             Button {
                 let keepAperture = adj.aperture
@@ -576,7 +596,7 @@ struct EditView: View {
             isInteractiveEditing = true
         } else if isInteractiveEditing {
             isInteractiveEditing = false
-            scheduleRender()
+            scheduleRender(clearOnly: true)
         }
     }
 
@@ -591,16 +611,20 @@ struct EditView: View {
     ///   最终值永不丢、松手后最多等一帧渲染时长；
     /// - generation 校验：旧帧结果绝不覆盖新参数的画面；
     /// - 同参数同档位重复触发直接跳过不重算。
-    private func scheduleRender() {
+    /// 两段渲染（续批七十三修选滤镜卡）：非放大态先用
+    /// 720 小图出快帧让点选立刻有反应，快帧落地后再自动
+    /// 补 1400 清晰帧；放大看细节/滑杆松手直接清晰档。
+    private func scheduleRender(clearOnly: Bool = false) {
         let currentAdj = adj
         let lutID = cubeLUT?.id
-        let interactive = isInteractiveEditing && !editZoomed
+        let fast = !clearOnly && !editZoomed
         if !renderInFlight,
            lastRenderStockID == stock.id,
            lastRenderAdj == currentAdj,
            lastRenderLUTID == lutID,
            lastRenderZoomed == editZoomed,
-           lastRenderInteractive == interactive,
+           lastRenderInteractive == fast
+               || (!lastRenderInteractive && fast),
            previewImage != nil {
             return
         }
@@ -609,18 +633,18 @@ struct EditView: View {
             renderPending = true
             return
         }
-        startRender(adj: currentAdj, lutID: lutID)
+        startRender(adj: currentAdj, lutID: lutID, fast: fast)
     }
 
     private func startRender(adj currentAdj: FilmAdjustments,
-                             lutID: String?) {
+                             lutID: String?, fast: Bool) {
         renderInFlight = true
         let generation = renderGeneration
         lastRenderStockID = stock.id
         lastRenderAdj = currentAdj
         lastRenderLUTID = lutID
         lastRenderZoomed = editZoomed
-        let interactive = isInteractiveEditing && !editZoomed
+        let interactive = fast
         lastRenderInteractive = interactive
         // 拖动中小图底图（已降采样，不再二次缩放）；
         // 其余走全底图，渲染前按档位封顶宽度
@@ -655,10 +679,18 @@ struct EditView: View {
                 if generation == renderGeneration, let ui {
                     previewImage = ui
                     renderFailureRetries = 0
+                    // 快帧落地且不在拖动中：排清晰帧补上
+                    if interactive, !isInteractiveEditing, !editZoomed {
+                        pendingClearRender = true
+                    }
                 }
                 if renderPending {
                     renderPending = false
+                    pendingClearRender = false
                     scheduleRender()
+                } else if pendingClearRender {
+                    pendingClearRender = false
+                    scheduleRender(clearOnly: true)
                 } else if previewImage == nil {
                     // 首帧被旧代丢弃/渲染出空图且无人补排：
                     // 立即补渲染，绝不留空白等用户点按（3b）；
@@ -831,11 +863,19 @@ private struct EditZoomableImage: View {
     @State private var baseOffset: CGSize = .zero
 
     var body: some View {
-        Image(uiImage: image)
-            .resizable().scaledToFit()
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .scaleEffect(scale)
-            .offset(offset)
+        // 手势绑未缩放的图框容器并裁切（续批七十三）：
+        // 旧版手势绑缩放后的图片，放大后图片热区溢出
+        // 图框盖住外面按钮，哪里拖都是拖图、按钮失效。
+        ZStack {
+            Image(uiImage: image)
+                .resizable().scaledToFit()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .scaleEffect(scale)
+                .offset(offset)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .contentShape(Rectangle())
             .gesture(MagnificationGesture()
                 .onChanged { value in
                     scale = min(max(baseScale * value, 1), 6)
@@ -892,11 +932,13 @@ private struct EditZoomableImage: View {
 /// 模拟强度行（Equatable：其它参数变化时整行跳过）
 private struct EditStrengthRow: View, Equatable {
     @Binding var adj: FilmAdjustments
+    var defaultStrength: Double
     var onEditingChanged: (Bool) -> Void
 
     static func == (lhs: EditStrengthRow, rhs: EditStrengthRow) -> Bool {
         lhs.adj.strength == rhs.adj.strength
             && lhs.adj.originalMode == rhs.adj.originalMode
+            && lhs.defaultStrength == rhs.defaultStrength
     }
 
     var body: some View {
@@ -917,6 +959,22 @@ private struct EditStrengthRow: View, Equatable {
                 .lineLimit(1)
                 .foregroundStyle(Color.appPrimaryText.opacity(0.75))
                 .frame(width: 32, alignment: .trailing)
+            // 数值旁小恢复图标（续批七十三）：回机型默认强度
+            Button {
+                adj.strength = defaultStrength
+                if adj.originalMode { adj.originalMode = false }
+                Haptics.impact(.light)
+            } label: {
+                Image(systemName: "arrow.counterclockwise")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(abs(adj.strength - defaultStrength) < 0.01
+                                     ? Color.appPrimaryText.opacity(0.3)
+                                     : Color.appPrimaryText.opacity(0.75))
+                    .frame(width: 24, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .disabled(abs(adj.strength - defaultStrength) < 0.01)
+            .accessibilityLabel("模拟强度恢复默认")
         }
         .frame(height: 28)
     }
@@ -958,12 +1016,12 @@ private struct EditParamRow: View, Equatable {
                     Haptics.impact(.light)
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
-                        .appIcon(size: 12)
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(abs(value - resetValue) < 0.01
-                                         ? Color.appPrimaryText.opacity(0.35)
-                                         : Color.sunset)
-                        .frame(width: 28, height: 28)
-                        .liquidGlass(cornerRadius: 999, interactive: true)
+                                         ? Color.appPrimaryText.opacity(0.3)
+                                         : Color.appPrimaryText.opacity(0.75))
+                        .frame(width: 24, height: 28)
+                        .contentShape(Rectangle())
                 }
                 .disabled(abs(value - resetValue) < 0.01)
                 .accessibilityLabel("\(title)恢复默认")

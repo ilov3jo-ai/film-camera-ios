@@ -325,6 +325,12 @@ extension CameraManager {
         // 漏光/水印仍只留静图（逐帧贵且水印不进片段）
         adj.halation = 0; adj.lightLeak = 0
         adj.markStyle = .off
+        // Live 颗粒单独降强降粒径（续批七十三）：静图同参
+        // 在 960 长边片段上颗粒相对粗约一倍、固定种子又
+        // 像蒙层贴屏；强度 0.4 倍、粒径收小，种子逐源帧
+        // 变化像胶片逐帧换图案，不再飘
+        adj.grain *= 0.4
+        adj.grainSize = max(0.15, adj.grainSize * 0.55)
         let width = Int(first.extent.width) / 2 * 2
         let height = Int(first.extent.height) / 2 * 2
         guard width >= 16, height >= 16,
@@ -355,7 +361,7 @@ extension CameraManager {
                 AVVideoExpectedSourceFrameRateKey: 30,
                 AVVideoMaxKeyFrameIntervalKey: 30,
                 AVVideoAverageBitRateKey:
-                    max(2_000_000, width * height * 8)]])
+                    max(2_000_000, width * height * 12)]])
         videoInput.expectsMediaDataInRealTime = false
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: videoInput, sourcePixelBufferAttributes: [
@@ -480,6 +486,7 @@ extension CameraManager {
         let duration = 3.0
         let stepCount = Int((duration * 30).rounded())
         var sourceIndex = 0
+        var uniqueUsed = Set<Int>()
         var cachedIndex = -1
         var cachedBuffer: CVPixelBuffer?
         for step in 0...stepCount {
@@ -496,6 +503,7 @@ extension CameraManager {
                 < target - frames[sourceIndex].time {
                 sourceIndex += 1
             }
+            uniqueUsed.insert(sourceIndex)
             let pixelBuffer: CVPixelBuffer?
             if sourceIndex == cachedIndex {
                 pixelBuffer = cachedBuffer
@@ -507,7 +515,7 @@ extension CameraManager {
                 let ci = croppedToAspect(raw)
                 let processed = FilmProcessor.shared.process(
                     ci, stock: stock, adj: adj, cubeLUT: cube,
-                    seed: 42, preview: false)
+                    seed: 42 + CGFloat(sourceIndex), preview: false)
                 var buffer: CVPixelBuffer?
                 if let pool {
                     CVPixelBufferPoolCreatePixelBuffer(
@@ -569,7 +577,7 @@ extension CameraManager {
         }
         videoInput.markAsFinished()
         metadataInput?.markAsFinished()
-        BootLog.write("live video appended=\(appended) sourceFrames=\(frames.count) span=\(String(format: "%.2f", frames[frames.count - 1].time - frames[0].time)) duration=3.0")
+        BootLog.write("live video appended=\(appended) sourceFrames=\(frames.count) uniqueUsed=\(uniqueUsed.count) span=\(String(format: "%.2f", frames[frames.count - 1].time - frames[0].time)) duration=3.0")
         if let audioInput {
             var lastAudioPTS = -1.0
             for item in audio {
