@@ -60,7 +60,7 @@ final class FilmProcessor {
     /// 保存时后一次覆盖前一次，gain map/成片配对/主体掩膜
     /// 都可能串图。容量封顶 4，命中提升为最近使用，超出
     /// 淘汰最久未用；调用方各自持锁/串行队列保护。
-    fileprivate struct SmallLRU<Key: Hashable, Value> {
+    struct SmallLRU<Key: Hashable, Value> {
         let capacity: Int
         var order: [Key] = []
         var values: [Key: Value] = [:]
