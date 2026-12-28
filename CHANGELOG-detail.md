@@ -537,3 +537,21 @@
 2. 六点面板防误关（CameraView controlPanel/把手）：删点面板外关闭（遮罩只压暗+拦背后取景点按）；关闭只走 X 按钮或明确下拉——isDeliberatePanelDismiss 判定纵向占主导（dy>dx×1.2）且慢拖过 110pt、或甩动实际过 64pt 且 predictedEnd 外推超实际 120pt，轻滑/横滑不关；面板本体与把手同判定，把手改 highPriorityGesture 保展开态滚动中也能下拉收回，展开态下拉只收回紧凑、再下拉才关闭；紧凑上拉展开加纵向占主导防横滑风格条误展开。
 3. 编辑滑杆小图实时（EditView/GlassComponents）：拖动中（模拟强度/曝光/对比/饱和/halation/暗角/漏光/光圈/颗粒/质感强度/调色板全覆盖）渲染走宽封顶 720 的小图底图全管线后台算（约旧 1400 宽 1/4 像素，颗粒/暗角/halation 等效果照常实时可见，只降像素量），单飞+pending 合并、generation 防旧帧覆盖不变，滑杆本身不被渲染堵；松手切回 1400 宽补清晰帧（同参数也重渲染，lastRenderInteractive 档位判定防停在小图糊帧），放大看细节时拖动走 2600 清晰档保颗粒真实；首帧垫图改用小图底图；保存恒走全分辨率 baseImage 不受影响。TextureControlsView/PalettePadView 新增可选 onEditingChanged 回调，拍摄页不传行为不变。
 - 自检：13 个 Swift 文件花括号全配平（FilmFilterEngine 圆括号差为既有字符串内容）；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传。上传清单：FilmCamera/CameraView.swift、EditView.swift、GlassComponents.swift + 根目录 CHANGELOG-detail.md（与六十八至七十一合并去重）。真机验：点按对焦太阳在线上竖直拖调曝光无斜线、贴右边缘对焦太阳翻左侧；六点轻滑/点外不关、明确下拉或 X 才关、展开态下拉先收回；编辑各滑杆拖动跟手实时变图、松手变清晰、保存成片全分辨率。
+
+## 续批七十三（2026-12-29 真机十五条）
+1. 编辑放大拖图范围（EditView EditZoomableImage）：手势改绑未缩放图框容器+裁切，放大后拖动只在图框内，框外按钮恢复可用。
+2. 胶片自定义不展开大面板（CameraView）：调色板内嵌紧凑六点面板，取消恢复进入前值回小面板，完成保留回小面板；不再打开 640 高大抽屉。
+3. 展开面板删相机介绍（CameraView）：图标/机型名/标签/文字整块删除，导入 LUT 上移到画幅下方。
+4. 展开下拉收回灵敏化（CameraView）：收回与关闭拆阈值（收回 52/甩动 36，关闭仍 110/64 防误关），把手热区 18→30、过阈值即收回不等松手+闩锁防连关。
+5. 气泡上下透字（GlassComponents/CameraView）：模式气泡高 40→36、变焦 38→34、纵向拉伸 1.18→1.10、玻璃下垫黑 0.10+细描边压鬼影。
+6. Live 颗粒蒙层飘移（LiveCapture）：片段颗粒强度 0.4 倍、粒径收小、种子逐源帧变化、码率 8→12 倍像素，静图颗粒不变。
+7. 相册 Live 只动两下真根因（AlbumManager）：LongPressGesture.onEnded 是识别成功非松手，播放 0.35 秒被自停；改 onLongPressGesture perform 开播、onPressingChanged 松手停，maximumDistance 50。
+8. 质感三项叠加（CameraTypes/GlassComponents/TextureRefiner）：柔肤/光晕独立强度字段与颗粒叠加保留、数值不丢；选标准三项效果与数值全重置回刚拍原图；生效档同时亮起。
+9. 滑杆小恢复图标（EditView/GlassComponents）：模拟强度/质感强度/光圈/曝光/对比/饱和/Halation/暗角/漏光数值旁小图标点按回默认，无玻璃胶囊不突兀。
+10. 编辑底栏单胶囊（GlassComponents NativeEditTabBar）：288×48 一条轨道只留文字、气泡滑动（高 36），删图标与三段独立胶囊。
+11. 相册删除确认贴垃圾桶（AlbumManager）：删底部 confirmationDialog，改垃圾桶下方 11pt 空隙锚定弹窗带箭头、明确取消、点外取消，不盖保存/编辑。
+12. 按钮弹窗统一空隙（GlassComponents/CameraView）：顶栏菜单与按钮 11pt、menuDrop 去负偏移、遮罩硬边下移、光圈面板上移留隙。
+13. 油润频率分离+亮度补偿（TextureRefiner/CameraControl）：曝光偏移 -0.3→-0.08EV、影调中间调微抬、守护降量防双重压高光；删微反差+整图模糊抵消，改高频衰减保留 0.62 的频率分离，预览成片同走。RAW 路线存 docs/oily-raw-roadmap.md 后续原型实验。
+14. 相册编辑选滤镜预览不生效（EditView/GlassComponents）：原片/油润态 strength=0 未恢复是根因；选滤镜统一入口关原片、强度近零恢复机型默认、点已选同一款也回调生效。
+15. 编辑整体卡顿（EditView/GlassComponents）：选滤镜两段渲染先 720 快帧后自动补 1400 清晰；缩略图底图改小图、生成降 utility 优先级、预览图变化不再重建整条缩略图。
+- 上传清单：FilmCamera/AlbumManager.swift、AppState.swift、CameraControl.swift、CameraTypes.swift、CameraView.swift、EditView.swift、GlassComponents.swift、LiveCapture.swift、TextureRefiner.swift + CHANGELOG-detail.md + docs/oily-raw-roadmap.md。
