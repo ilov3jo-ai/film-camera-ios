@@ -312,8 +312,9 @@ struct EditView: View {
     private func panel(height: CGFloat) -> some View {
         Group {
             if panelTab == .style && showsPalette {
-                PalettePadView(adj: $adj, compact: true,
-                               onEditingChanged: { setInteractiveEditing($0) })
+                PalettePadView(adj: $adj,
+                               onEditingChanged: { setInteractiveEditing($0) },
+                               compact: true)
                     .equatable()
                     .frame(maxWidth: .infinity)
                     .frame(height: height)
