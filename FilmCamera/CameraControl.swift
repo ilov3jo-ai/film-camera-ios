@@ -279,7 +279,7 @@ final class CameraManager: NSObject, ObservableObject {
     var lastExposureApplied: Float = .nan
     // Live 相机环形缓冲（liveQueue 独占）：JPEG 帧 + 音频样本，
     // 保留约 3.5 秒供长按合成前 1.5s + 后 1.5s
-    var liveRingFrames: [(time: Double, data: Data)] = []
+    var liveRingFrames: [(time: Double, data: Data, angle: CGFloat)] = []
     var liveRingAudio: [(time: Double, buffer: CMSampleBuffer)] = []
     /// 在飞编码数（liveRingGateLock 保护，上限 2）
     var liveEncodeInFlight = 0
@@ -2454,7 +2454,8 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
             onFrame?(image)
         }
         if snap.liveMode {
-            appendLiveRingFrame(image, time: frameTime)
+            appendLiveRingFrame(image, time: frameTime,
+                                angle: queueCaptureRotationAngle)
         }
     }
 }

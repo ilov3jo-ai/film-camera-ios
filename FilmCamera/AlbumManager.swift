@@ -2135,7 +2135,9 @@ private struct PhotoViewerPage: View, Equatable {
                     // 按住不松循环播（续批六十八）
                     livePlayer.seek(to: .zero, toleranceBefore: .zero,
                                     toleranceAfter: .zero) { _ in
-                        if liveHolding { livePlayer.play() }
+                        if liveHolding {
+                            livePlayer.playImmediately(atRate: 1)
+                        }
                     }
                 } else {
                     stopLive()
@@ -2161,6 +2163,10 @@ private struct PhotoViewerPage: View, Equatable {
         guard livePlayer == nil, let liveURL else { return }
         let item = AVPlayerItem(url: liveURL)
         item.preferredForwardBufferDuration = 3
+        // 预载轨道/时长（续批六十九）：长按时现解析
+        // 容器首帧迟到、像只动两下；当前页先备好
+        item.asset.loadValuesAsynchronously(
+            forKeys: ["tracks", "duration", "playable"]) {}
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = false
         player.actionAtItemEnd = .pause
@@ -2177,10 +2183,12 @@ private struct PhotoViewerPage: View, Equatable {
         if livePlayer.currentTime().seconds > 0.05 {
             livePlayer.seek(to: .zero, toleranceBefore: .zero,
                             toleranceAfter: .zero) { _ in
-                if liveHolding { livePlayer.play() }
+                if liveHolding {
+                    livePlayer.playImmediately(atRate: 1)
+                }
             }
         } else {
-            livePlayer.play()
+            livePlayer.playImmediately(atRate: 1)
         }
         Haptics.impact(.light)
     }

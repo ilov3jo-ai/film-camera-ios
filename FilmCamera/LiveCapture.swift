@@ -45,7 +45,8 @@ extension CameraManager {
     /// 90 张内存爆炸，JPEG 约 9MB。双路并发编码（续批
     /// 六十六），单帧编码慢不再整段丢帧；预览帧回调
     /// 绝不被编码阻塞。
-    func appendLiveRingFrame(_ image: CIImage, time: Double) {
+    func appendLiveRingFrame(_ image: CIImage, time: Double,
+                             angle: CGFloat = 90) {
         // 派发前门控：在飞编码满 2 路或距上次接受
         // <1/30 秒直接丢帧，队列不堆积；环形片段
         // 30fps，静图取 lastFrame 全尺寸帧不受节流
@@ -89,9 +90,25 @@ extension CameraManager {
                 let at = self.liveRingFrames.firstIndex {
                     $0.time > time
                 } ?? self.liveRingFrames.endIndex
-                self.liveRingFrames.insert((time, data), at: at)
+                self.liveRingFrames.insert((time, data, angle), at: at)
                 self.liveRingFrames.removeAll { time - $0.time > 3.5 }
             }
+        }
+    }
+
+    /// 预览帧恒 90° 竖屏转正（连接口径）；横握时内容
+    /// 横置，存盘前按拍摄角度补转到正向（续批六十九：
+    /// 横屏拍相册里还是横的根源，照片档有 EXIF 转正、
+    /// Live 取预览帧一直没转）。角度差映射 EXIF：
+    /// 0°->8（逆时针90）、180°->6（顺时针90）、
+    /// 270°->3（180），90° 不转。
+    static func uprightLiveFrame(_ image: CIImage,
+                                 angle: CGFloat) -> CIImage {
+        switch angle {
+        case 0: return image.oriented(forExifOrientation: 8)
+        case 180: return image.oriented(forExifOrientation: 6)
+        case 270: return image.oriented(forExifOrientation: 3)
+        default: return image
         }
     }
 
@@ -104,7 +121,11 @@ extension CameraManager {
             onVideoMessage?("画面未就绪，请重试")
             return
         }
-        deliverLiveCapture(still: frame, liveURL: nil)
+        let angle = Self.rotationAngle(
+            for: UIDevice.current.orientation) ?? 90
+        deliverLiveCapture(
+            still: Self.uprightLiveFrame(frame, angle: angle),
+            liveURL: nil, angle: angle)
     }
 
     /// Live 长按：定格静图，等后 1.5 秒进环形缓冲后合成
@@ -142,6 +163,8 @@ extension CameraManager {
             filterName: liveFilterName(),
             pixelSize: frame.extent.size, location: pressLocation)
         let pressTime = CACurrentMediaTime()
+        let pressAngle = Self.rotationAngle(
+            for: UIDevice.current.orientation) ?? 90
         // 静图物化移 liveQueue（续批四十一）：主线程同步
         // createCGImage 全尺寸帧内存尖峰+卡顿；CIImage
         // 持有像素缓冲引用，延迟物化不会被池回收复用
@@ -163,16 +186,21 @@ extension CameraManager {
             self.liveSynthesizingGate = true
             self.liveRingGateLock.unlock()
             let stillCopy: CIImage = {
+                let upright = Self.uprightLiveFrame(
+                    stillFrame, angle: pressAngle)
                 if let cg = FilmProcessor.shared.context
-                    .createCGImage(stillFrame, from: stillFrame.extent) {
+                    .createCGImage(upright, from: upright.extent) {
                     return CIImage(cgImage: cg)
                 }
-                return stillFrame
+                return upright
             }()
             BootLog.write("live still materialized")
             self.synthesizeLiveClip(
                 frames: frames, audio: audio, pressTime: pressTime,
-                aspect: self.captureAspect, liveContentIdentifier: liveID,
+                aspect: self.captureAspect.map {
+                    (pressAngle == 0 || pressAngle == 180) && $0 > 0
+                        ? 1 / $0 : $0
+                }, liveContentIdentifier: liveID,
                 location: pressLocation) { url in
                 self.liveRingGateLock.lock()
                 self.liveSynthesizingGate = false
@@ -191,7 +219,7 @@ extension CameraManager {
                         still: stillCopy, liveURL: url,
                         liveContentIdentifier: url == nil ? nil : liveID,
                         metadata: pressMetadata,
-                        location: pressLocation)
+                        location: pressLocation, angle: pressAngle)
                 }
             }
         }
@@ -215,7 +243,7 @@ extension CameraManager {
         still: CIImage, liveURL: URL?,
         liveContentIdentifier: String? = nil,
         metadata: [String: Any]? = nil,
-        location: CLLocation? = nil) {
+        location: CLLocation? = nil, angle: CGFloat = 90) {
         LocationTracker.shared.refresh()
         let captureLocation = location
             ?? LocationTracker.shared.latestLocation
@@ -228,7 +256,11 @@ extension CameraManager {
         let capture = CapturedPhoto(
             orientedImage: still, rawData: nil, liveURL: liveURL,
             size: still.extent.size, isRAW: false,
-            cropAspect: captureAspect,
+            // 横拍画幅宽高互换（与照片档同口径），
+            // 不把横图裁成竖图
+            cropAspect: captureAspect.map {
+                (angle == 0 || angle == 180) && $0 > 0 ? 1 / $0 : $0
+            },
             location: captureLocation,
             metadata: captureMetadata,
             liveContentIdentifier: liveContentIdentifier,
@@ -244,14 +276,17 @@ extension CameraManager {
     /// AVAssetWriter HEVC。静图由直存管线套同一滤镜，
     /// 两边同色。音频有样本才加音轨，失败静音不拖垮片段。
     func synthesizeLiveClip(
-        frames: [(time: Double, data: Data)],
+        frames: [(time: Double, data: Data, angle: CGFloat)],
         audio: [(time: Double, buffer: CMSampleBuffer)],
         pressTime: Double, aspect: CGFloat?,
         liveContentIdentifier: String, location: CLLocation?,
         completion: @escaping (URL?) -> Void) {
         BootLog.write("live synthesize begin frames=\(frames.count) audio=\(audio.count)")
+        liveFilterLock.lock()
+        BootLog.write("live filter stock=\(liveFilterStock?.id ?? "nil") strength=\(liveFilterAdj.strength) original=\(liveFilterAdj.originalMode) lut=\(liveFilterCube != nil)")
+        liveFilterLock.unlock()
         guard frames.count >= 6,
-              let firstRaw = CIImage(data: frames[0].data) else {
+              let firstDecoded = CIImage(data: frames[0].data) else {
             BootLog.write("live synthesize abort frames=\(frames.count)")
             completion(nil); return
         }
@@ -269,6 +304,8 @@ extension CameraManager {
                 x: e.midX - size.width / 2, y: e.midY - size.height / 2,
                 width: size.width, height: size.height))
         }
+        let firstRaw = Self.uprightLiveFrame(
+            firstDecoded, angle: frames[0].angle)
         let first = croppedToAspect(firstRaw)
         liveFilterLock.lock()
         let stock = liveFilterStock ?? FilmStock.all[0]
@@ -282,8 +319,11 @@ extension CameraManager {
         // writer 未就绪丢帧是片段两帧跳的主因之一；
         // 色彩/强度与静图同参不变
         adj.aperture = 16
-        adj.grain = 0; adj.grainEnabled = false
-        adj.vignette = 0; adj.halation = 0; adj.lightLeak = 0
+        // 颗粒/暗角与静图同参逐帧烘入（续批六十九：
+        // 旧版只静图有、片段清零，看着只有第一帧有
+        // 滤镜）；颗粒种子逐帧固定不闪烁。halation/
+        // 漏光/水印仍只留静图（逐帧贵且水印不进片段）
+        adj.halation = 0; adj.lightLeak = 0
         adj.markStyle = .off
         let width = Int(first.extent.width) / 2 * 2
         let height = Int(first.extent.height) / 2 * 2
@@ -304,6 +344,13 @@ extension CameraManager {
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.hevc,
             AVVideoWidthKey: width, AVVideoHeightKey: height,
+            AVVideoColorPropertiesKey: [
+                AVVideoColorPrimariesKey:
+                    AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoTransferFunctionKey:
+                    AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey:
+                    AVVideoYCbCrMatrix_ITU_R_709_2],
             AVVideoCompressionPropertiesKey: [
                 AVVideoExpectedSourceFrameRateKey: 30,
                 AVVideoMaxKeyFrameIntervalKey: 30,
@@ -453,12 +500,14 @@ extension CameraManager {
             if sourceIndex == cachedIndex {
                 pixelBuffer = cachedBuffer
             } else {
-                guard let raw = CIImage(
+                guard let decoded = CIImage(
                     data: frames[sourceIndex].data) else { return }
+                let raw = Self.uprightLiveFrame(
+                    decoded, angle: frames[sourceIndex].angle)
                 let ci = croppedToAspect(raw)
                 let processed = FilmProcessor.shared.process(
                     ci, stock: stock, adj: adj, cubeLUT: cube,
-                    seed: CGFloat(sourceIndex), preview: false)
+                    seed: 42, preview: false)
                 var buffer: CVPixelBuffer?
                 if let pool {
                     CVPixelBufferPoolCreatePixelBuffer(
@@ -474,6 +523,21 @@ extension CameraManager {
                     bounds: CGRect(x: 0, y: 0,
                                    width: width, height: height),
                     colorSpace: FilmProcessor.sRGBSpace)
+                // 色彩标记随帧走（续批六十九）：无标记时
+                // 播放器按默认矩阵解 HEVC，滤镜色被洗淡
+                // 看着像没套；与 writer 709 标记对齐
+                CVBufferSetAttachment(
+                    buffer, kCVImageBufferColorPrimariesKey,
+                    kCVImageBufferColorPrimaries_ITU_R_709_2,
+                    .shouldPropagate)
+                CVBufferSetAttachment(
+                    buffer, kCVImageBufferTransferFunctionKey,
+                    kCVImageBufferTransferFunction_ITU_R_709_2,
+                    .shouldPropagate)
+                CVBufferSetAttachment(
+                    buffer, kCVImageBufferYCbCrMatrixKey,
+                    kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                    .shouldPropagate)
                 cachedIndex = sourceIndex
                 cachedBuffer = buffer
                 pixelBuffer = buffer

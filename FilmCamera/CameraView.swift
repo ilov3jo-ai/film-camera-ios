@@ -928,6 +928,33 @@ struct ContentView: View {
                 visionDepthFallback: true)
             // gain map 同步裁切；HDR 关不写、开必保留
             var gainMap = hdrOn ? capture.hdrGainMapImage : nil
+            // Live 静图 HDR（续批六十九）：静图取预览帧
+            // 无系统 gain map，HDR 开时按处理后高光
+            // 合成 gain map 写回 HEIF，相册大图 EDR
+            // 提亮与照片档同口径；合成失败回退 SDR
+            // HEIF 不丢图。亮度掩膜 0.55 以下为 0、
+            // 高光渐入，1/4 分辨率够增益平滑
+            if gainMap == nil, hdrOn, capture.isLiveCameraCapture {
+                let lum = processed.applyingFilter(
+                    "CIColorMatrix", parameters: [
+                        "inputRVector": CIVector(
+                            x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
+                        "inputGVector": CIVector(
+                            x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
+                        "inputBVector": CIVector(
+                            x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
+                        "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)])
+                let mask = lum.applyingFilter(
+                    "CIToneCurve", parameters: [
+                        "inputPoint0": CIVector(x: 0, y: 0),
+                        "inputPoint1": CIVector(x: 0.55, y: 0),
+                        "inputPoint2": CIVector(x: 0.75, y: 0.3),
+                        "inputPoint3": CIVector(x: 0.9, y: 0.7),
+                        "inputPoint4": CIVector(x: 1, y: 1)])
+                gainMap = mask.transformed(by: CGAffineTransform(
+                    scaleX: 0.25, y: 0.25))
+                BootLog.write("live synthetic gain map for HDR still")
+            }
             if let gain = gainMap, base.extent != capture.orientedImage.extent,
                capture.orientedImage.extent.width > 0,
                capture.orientedImage.extent.height > 0 {
@@ -1060,7 +1087,7 @@ struct ContentView: View {
     private func topMenuPanel(_ menu: TopMenu) -> some View {
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
-                Color.clear.frame(height: 58)
+                Color.clear.frame(height: 50)
                     .allowsHitTesting(false)
                 Color.black.opacity(0.18)
                     .onTapGesture { closeTopMenu() }
@@ -1073,7 +1100,7 @@ struct ContentView: View {
                 .animation(glassSpring, value: menu)
                 .transition(.menuDrop)
                 .simultaneousGesture(swipeDownToDismiss { closeTopMenu() })
-                .padding(.top, 66)
+                .padding(.top, 60) // 续批七十：按钮下方 10pt 间隙粘性弹出，不与按钮连体
                 .frame(maxWidth: .infinity, alignment: menu.alignment)
                 .padding(.horizontal, 16)
         }
@@ -1107,7 +1134,7 @@ struct ContentView: View {
         .padding(18)
         .frame(width: menu.cardWidth)
         .liquidGlassSurface(cornerRadius: GlassRadius.large)
-        .glassMorphID(menu.morphID, in: glassNamespace)
+        // 续批七十：不挂 morphID，菜单与顶栏按钮不连体融合
         .contentShape(RoundedRectangle(cornerRadius: GlassRadius.large, style: .continuous))
         .onTapGesture {}
     }
@@ -1251,7 +1278,7 @@ struct ContentView: View {
     // MARK: 顶栏（照片闪光/HDR/画幅/格式；Live 帧率/防抖；视频常亮/格式）
 
     private var topBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 12) {
             if captureMode == .live {
                 // Live 顶栏：帧率 / 防抖 / 设置，防抖在设置与
                 // 帧率之间（Fu 定版），默认关手动开
@@ -1297,9 +1324,9 @@ struct ContentView: View {
             // 设置齿轮放最后
             settingsTopButton
         }
-        .font(.system(size: 19, weight: .medium))
+        .font(.system(size: 17, weight: .medium))
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 14).padding(.top, 4).padding(.bottom, 2)
+        .padding(.horizontal, 16).padding(.top, 2).padding(.bottom, 2)
         // 防抖图标显隐时其余按钮平滑补位，不跳不留空；
         // 顶栏各图标状态/打开态统一点选过渡，不生硬跳变
         .animation(.tapSelect, value: camera.liveStabilizationUnavailable)
@@ -1320,7 +1347,7 @@ struct ContentView: View {
             VStack(spacing: 1) {
                 ZStack {
                     Image(systemName: "hand.raised.fill")
-                        .font(.system(size: 17, weight: .medium))
+                        .font(.system(size: 15, weight: .medium))
                     if level == .off {
                         Image(systemName: "line.diagonal")
                             .appIcon(size: 20)
@@ -1331,11 +1358,8 @@ struct ContentView: View {
                     .lineLimit(1)
             }
             .foregroundStyle(level != .off ? Color.sunset : .gray)
-            .frame(width: 42, height: 42)
-            .liquidGlass(cornerRadius: 999, interactive: true,
-                         tint: topMenu == .stabilization ? Color.sunset : nil)
-            .glassMorphID(topMenu == .stabilization ? nil : TopMenu.stabilization.morphID,
-                          in: glassNamespace)
+            .frame(width: 44, height: 44)
+            .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
             .contentShape(Rectangle())
         }
         .accessibilityLabel("防抖 \(level.label)，点开选择")
@@ -1347,12 +1371,9 @@ struct ContentView: View {
         } label: {
             Image(systemName: camera.torchOn ? "bolt.fill" : "bolt.slash.fill")
                 .foregroundStyle(camera.torchOn ? Color.sunset : .gray)
-                .frame(width: 42, height: 42)
-                .liquidGlass(cornerRadius: 999, interactive: true,
-                         tint: topMenu == .torch ? Color.sunset : nil)
-            .glassMorphID(topMenu == .torch ? nil : TopMenu.torch.morphID,
-                          in: glassNamespace)
-                .contentShape(Rectangle())
+                .frame(width: 44, height: 44)
+                .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
+            .contentShape(Rectangle())
         }
         .accessibilityLabel("常亮灯，点开选择")
     }
@@ -1362,14 +1383,11 @@ struct ContentView: View {
             toggleTopMenu(.videoFormat)
         } label: {
             Text(camera.videoFormat.label)
-                .font(.system(size: 13, weight: .bold))
+                .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(Color.appPrimaryText)
-                .frame(width: 84, height: 42)
-                .liquidGlass(cornerRadius: 999, interactive: true,
-                         tint: topMenu == .videoFormat ? Color.sunset : nil)
-            .glassMorphID(topMenu == .videoFormat ? nil : TopMenu.videoFormat.morphID,
-                          in: glassNamespace)
-                .contentShape(Rectangle())
+                .frame(width: 68, height: 44)
+                .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
+            .contentShape(Rectangle())
         }
         .accessibilityLabel("视频格式 \(camera.videoFormat.label)，点开选择")
     }
@@ -1385,9 +1403,9 @@ struct ContentView: View {
         } label: {
             Image(systemName: "gearshape.fill")
                 .foregroundStyle(Color.appPrimaryText.opacity(0.85))
-                .frame(width: 38, height: 42)
-                .liquidGlass(cornerRadius: 999, interactive: true)
-                .contentShape(Rectangle())
+                .frame(width: 44, height: 44)
+                .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
+            .contentShape(Rectangle())
         }
         .accessibilityLabel("设置")
     }
@@ -1407,11 +1425,8 @@ struct ContentView: View {
                         .offset(x: 6, y: 4)
                 }
             }
-            .frame(width: 42, height: 42)
-            .liquidGlass(cornerRadius: 999, interactive: true,
-                         tint: topMenu == .flash ? Color.sunset : nil)
-            .glassMorphID(topMenu == .flash ? nil : TopMenu.flash.morphID,
-                          in: glassNamespace)
+            .frame(width: 44, height: 44)
+            .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
             .contentShape(Rectangle())
         }
         .accessibilityLabel("闪光灯，点开选择")
@@ -1482,17 +1497,14 @@ struct ContentView: View {
             VStack(spacing: 1) {
                 Image(systemName: frontLandscapeActive
                       ? "rectangle.ratio.4.to.3" : "rectangle.dashed")
-                    .font(.system(size: 17, weight: .medium))
+                    .font(.system(size: 15, weight: .medium))
                 Text(frontLandscapeActive ? "4:3" : aspect.label)
                     .font(.system(size: 10, weight: .semibold))
                     .lineLimit(1).minimumScaleFactor(0.8)
             }
             .foregroundStyle(frontLandscapeActive ? Color.sunset : Color.appPrimaryText)
-            .frame(width: 44, height: 42)
-            .liquidGlass(cornerRadius: 999, interactive: true,
-                         tint: topMenu == .aspect ? Color.sunset : nil)
-            .glassMorphID(topMenu == .aspect ? nil : TopMenu.aspect.morphID,
-                          in: glassNamespace)
+            .frame(width: 44, height: 44)
+            .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
             .contentShape(Rectangle())
         }
         .accessibilityLabel(frontLandscapeActive
@@ -1505,17 +1517,14 @@ struct ContentView: View {
         } label: {
             VStack(spacing: 0) {
                 Text(camera.rawEnabled ? "RAW" : "HEIF")
-                    .font(.system(size: 13, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                 Text("\(camera.resolution.rawValue)")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(Color.appPrimaryText.opacity(0.75))
             }
             .foregroundStyle(camera.rawEnabled ? Color.sunset : Color.appPrimaryText)
-            .frame(width: 50, height: 42)
-            .liquidGlass(cornerRadius: 999, interactive: true,
-                         tint: topMenu == .format ? Color.sunset : nil)
-            .glassMorphID(topMenu == .format ? nil : TopMenu.format.morphID,
-                          in: glassNamespace)
+            .frame(width: 48, height: 44)
+            .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
             .contentShape(Rectangle())
         }
         .accessibilityLabel("格式与像素，点开选择")
@@ -1528,18 +1537,15 @@ struct ContentView: View {
         } label: {
             ZStack {
                 Text("HDR")
-                    .font(.system(size: 13, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                 if !camera.hdrEnabled {
                     Image(systemName: "line.diagonal")
                         .appIcon(size: 24)
                 }
             }
             .foregroundStyle(camera.hdrEnabled ? Color.sunset : .gray)
-            .frame(width: 42, height: 42)
-            .liquidGlass(cornerRadius: 999, interactive: true,
-                         tint: topMenu == .hdr ? Color.sunset : nil)
-            .glassMorphID(topMenu == .hdr ? nil : TopMenu.hdr.morphID,
-                          in: glassNamespace)
+            .frame(width: 44, height: 44)
+            .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
             .contentShape(Rectangle())
         }
         .accessibilityLabel(camera.hdrEnabled ? "HDR 开，点开选择" : "HDR 关，点开选择")
@@ -1595,7 +1601,7 @@ struct ContentView: View {
         .padding(18)
         .frame(width: 292)
         .liquidGlassSurface(cornerRadius: GlassRadius.large)
-        .glassMorphID(TopMenu.format.morphID, in: glassNamespace)
+        // 续批七十：格式卡同样不与顶栏按钮连体
         .contentShape(RoundedRectangle(cornerRadius: GlassRadius.large, style: .continuous))
         .onTapGesture {}
     }
@@ -1670,6 +1676,10 @@ struct ContentView: View {
                                 focusPoint: focusImagePoint,
                                 hdrPreview: camera.hdrEnabled
                                     && captureMode != .video,
+                                // Live 取景与视频一样亮（续批六十九）：
+                                // 胶片预览续批六十一压 SDR，Live 档
+                                // 单独走 EDR 提亮，滤镜照常套
+                                brightPreview: captureMode == .live,
                                 // 预览降级（续批五十）：面板开/
                                 // 高倍裁切/暗光高 ISO 时降采样
                                 // 保帧率，成片仍全分辨率管线
@@ -2256,7 +2266,7 @@ struct ContentView: View {
             // 三杆面板删）。点按呼出/收起光圈滑杆；开虚化时
             // 显示 ƒ 值并变落日橙。Live/视频占位保快门居中。
             if captureMode != .photo {
-                Color.clear.frame(width: 58, height: 58)
+                Color.clear.frame(width: 56, height: 56)
             } else {
             Button {
                 withAnimation(glassSpring) {
@@ -2281,7 +2291,7 @@ struct ContentView: View {
                 }
                 .foregroundStyle(showAperture || adj.aperture < 15.9
                                  ? .black : Color.appPrimaryText)
-                .frame(width: 58, height: 58, alignment: .center)
+                .frame(width: 56, height: 56, alignment: .center)
                 .liquidGlass(cornerRadius: 999, interactive: true,
                              tint: showAperture || adj.aperture < 15.9
                                  ? Color.sunset : nil)
@@ -2331,7 +2341,7 @@ struct ContentView: View {
                         Circle().fill(.white).frame(width: 64, height: 64)
                     }
                 }
-                .frame(width: 80, height: 80)
+                .frame(width: 76, height: 76, alignment: .center) // 续批七十：与外环同径同心
                 .scaleEffect(shutterPressed ? 0.92 : 1)
                 .animation(.spring(response: 0.18,
                                    dampingFraction: 0.7),
@@ -2389,7 +2399,7 @@ struct ContentView: View {
             Spacer()
             // 六点按钮：胶片/质感面板。视频模式原始录制不套滤镜，隐藏此钮占位
             if captureMode == .video {
-                Color.clear.frame(width: 58, height: 58)
+                Color.clear.frame(width: 56, height: 56)
                     .transition(.opacity)
             } else {
                 Button {
@@ -2422,7 +2432,7 @@ struct ContentView: View {
                     .foregroundStyle(showControlPanel ? .black
                                      : adj.texture != .standard
                                      ? Color.sunset : Color.appPrimaryText)
-                    .frame(width: 58, height: 58)
+                    .frame(width: 56, height: 56, alignment: .center)
                     .liquidGlass(cornerRadius: 999, interactive: true,
                                  tint: showControlPanel ? Color.sunset : nil)
                     .glassMorphID(showControlPanel ? nil : "controlPanel",
@@ -2455,11 +2465,11 @@ struct ContentView: View {
                         Image(systemName: "photo.on.rectangle")
                             .font(.system(size: 20, weight: .medium))
                             .foregroundStyle(Color.appPrimaryText)
-                            .frame(width: 52, height: 52)
+                            .frame(width: 56, height: 56, alignment: .center)
                             .liquidGlass(cornerRadius: 999, interactive: true)
                     }
                 }
-                .frame(width: 52, height: 52)
+                .frame(width: 56, height: 56, alignment: .center)
                 .clipShape(Circle())
                 .overlay(Circle().strokeBorder(Color.appPrimaryText.opacity(0.35), lineWidth: 1))
             }
@@ -2478,7 +2488,7 @@ struct ContentView: View {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .font(.system(size: 21, weight: .semibold))
                     .foregroundStyle(Color.appPrimaryText)
-                    .frame(width: 52, height: 52)
+                    .frame(width: 56, height: 56, alignment: .center)
                     .liquidGlass(cornerRadius: 999, interactive: true)
             }
             .disabled(camera.isCapturing)
@@ -3565,6 +3575,8 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
     /// 点按对焦点（成片归一化）：预览管线焦点定位
     var focusPoint: CGPoint? = nil
     var hdrPreview: Bool = false
+    /// Live 档亮预览（续批六十九）：与视频同亮度口径
+    var brightPreview: Bool = false
     var reducedPreview: Bool = false
     /// 扩展动态范围预览（续批六十一）：仅视频直通与
     /// 原生/油润（originalMode）走 EDR 提亮贴近视频
@@ -3572,7 +3584,7 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
     /// 准肤色/边缘，不用 gain map 逻辑二次拔高亮度
     /// 误判（成片落盘再走 gain map 守门）
     var extendedPreview: Bool {
-        rawPreview || (hdrPreview && adj.originalMode)
+        rawPreview || brightPreview || (hdrPreview && adj.originalMode)
     }
 
     static func == (lhs: FilmPreviewView, rhs: FilmPreviewView) -> Bool {
@@ -3584,6 +3596,7 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             && lhs.rawPreview == rhs.rawPreview
             && lhs.focusPoint == rhs.focusPoint
             && lhs.hdrPreview == rhs.hdrPreview
+            && lhs.brightPreview == rhs.brightPreview
             && lhs.reducedPreview == rhs.reducedPreview
     }
 
@@ -3620,6 +3633,7 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
                                   zebra: zebra, rawPreview: rawPreview,
                                   focusPoint: focusPoint,
                                   hdrPreview: hdrPreview,
+                                  brightPreview: brightPreview,
                                   reducedPreview: reducedPreview)
         // 初始 colorspace 在这里设好：updateUIView 只在直通/HDR
         // 状态变化时重设，若以视频直通状态重建预览也不能漏设。
@@ -3645,7 +3659,8 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
         let spaceChanged = context.coordinator.apply(
             stock: stock, adj: adj, cubeLUT: cubeLUT, zebra: zebra,
             rawPreview: rawPreview, focusPoint: focusPoint,
-            hdrPreview: hdrPreview, reducedPreview: reducedPreview)
+            hdrPreview: hdrPreview, brightPreview: brightPreview,
+            reducedPreview: reducedPreview)
         if spaceChanged, let metalLayer = view.layer as? CAMetalLayer {
             // 视频直通/HDR 预览走 extended linear P3 显示 EDR 高亮；
             // HDR 关的胶片预览走 sRGB 与成片一致
@@ -3678,6 +3693,7 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
         private var rawPreview = false
         private var focusPoint: CGPoint?
         private var hdrPreview = false
+        private var brightPreview = false
         private var reducedPreview = false
         /// 参数版本：任一预览参数真变时 +1，draw 据此判断
         /// 「同一帧是否需要重绘」（参数变了哪怕帧没变也要重绘）
@@ -3696,6 +3712,7 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             let rawPreview: Bool
             let focusPoint: CGPoint?
             let hdrPreview: Bool
+            let brightPreview: Bool
             let reducedPreview: Bool
             let frameCounter: Int
             let paramsVersion: Int
@@ -3727,6 +3744,7 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
         func apply(stock: FilmStock, adj: FilmAdjustments, cubeLUT: CubeLUT?,
                    zebra: Bool, rawPreview: Bool,
                    focusPoint: CGPoint?, hdrPreview: Bool = false,
+                   brightPreview: Bool = false,
                    reducedPreview: Bool = false) -> Bool {
             lock.lock()
             var changed = false
@@ -3743,16 +3761,21 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             let rawChanged = self.rawPreview != rawPreview
             if rawChanged { self.rawPreview = rawPreview; changed = true }
             let hdrChanged = self.hdrPreview != hdrPreview
+            let brightChanged = self.brightPreview != brightPreview
             if self.focusPoint != focusPoint {
                 self.focusPoint = focusPoint; changed = true
             }
             if hdrChanged { self.hdrPreview = hdrPreview; changed = true }
+            if brightChanged {
+                self.brightPreview = brightPreview; changed = true
+            }
             if self.reducedPreview != reducedPreview {
                 self.reducedPreview = reducedPreview; changed = true
             }
             if changed { paramsVersion += 1 }
             lock.unlock()
-            return rawChanged || hdrChanged || originalChanged
+            return rawChanged || hdrChanged || brightChanged
+                || originalChanged
         }
 
         func snapshot() -> Snapshot? {
@@ -3763,6 +3786,7 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
                             cubeLUT: cubeLUT, zebra: zebra,
                             rawPreview: rawPreview, focusPoint: focusPoint,
                             hdrPreview: hdrPreview,
+                            brightPreview: brightPreview,
                             reducedPreview: reducedPreview,
                             frameCounter: frameCounter,
                             paramsVersion: paramsVersion)
@@ -3879,8 +3903,9 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             // 胶片预览不提亮（续批六十一）：模拟相机按
             // SDR 看准色彩，gain map 提亮只留视频直通/
             // 原生油润；成片登记后走 gain map 守门
-            if snap.hdrPreview, n > 1,
-               snap.rawPreview || snap.adj.originalMode {
+            if n > 1, snap.brightPreview
+                || (snap.hdrPreview
+                    && (snap.rawPreview || snap.adj.originalMode)) {
                 // HDR 预览增亮（Fu：原生预览要像视频一样亮堂，
                 // 胶片不能洗色）：旧版只给胶片 +0.28EV 全图曝光
                 // 且 layer 是 sRGB，高光钳在 SDR 白、中间调被洗；
@@ -3890,8 +3915,10 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
                 // 整体再 +0.18EV + 更强高光，贴近视频 HLG 亮度。
                 processed = Self.hdrHighlightBoost(
                     processed,
-                    overallEV: snap.rawPreview ? 0.18 : 0.05,
-                    highlightEV: snap.rawPreview ? 0.85 : 0.55)
+                    overallEV: snap.rawPreview || snap.brightPreview
+                        ? 0.18 : 0.05,
+                    highlightEV: snap.rawPreview || snap.brightPreview
+                        ? 0.85 : 0.55)
             }
             guard processed.extent.width > 0, processed.extent.height > 0,
                   processed.extent.width.isFinite, processed.extent.height.isFinite
@@ -3913,7 +3940,7 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             FilmProcessor.shared.context.render(
                 placed, to: drawable.texture, commandBuffer: commandBuffer,
                 bounds: target,
-                colorSpace: (snap.rawPreview
+                colorSpace: (snap.rawPreview || snap.brightPreview
                     || (snap.hdrPreview && snap.adj.originalMode))
                     ? (Self.extendedP3Space ?? FilmProcessor.sRGBSpace)
                     : FilmProcessor.sRGBSpace)

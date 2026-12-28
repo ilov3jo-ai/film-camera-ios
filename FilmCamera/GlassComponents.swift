@@ -51,12 +51,15 @@ extension AnyTransition {
                 .combined(with: .scale(scale: 0.96, anchor: .bottom)),
             removal: .move(edge: .bottom).combined(with: .opacity))
     }
-    /// 顶栏二级菜单：自顶栏下方展开 + 淡入，收起反向
+    /// 顶栏二级菜单（续批七十）：自按钮下方区域粘性弹出——
+    /// 以卡片顶边为锚弹性展开（像从下方粘出来），与按钮
+    /// 留间隙不连体、不从天上掉；收起反向缩回顶边。
     static var menuDrop: AnyTransition {
         .asymmetric(
-            insertion: .scale(scale: 0.9, anchor: .top).combined(with: .opacity)
-                .combined(with: .move(edge: .top)),
-            removal: .scale(scale: 0.95, anchor: .top).combined(with: .opacity))
+            insertion: .scale(scale: 0.82, anchor: .top).combined(with: .opacity)
+                .combined(with: .offset(y: -4)),
+            removal: .scale(scale: 0.92, anchor: .top).combined(with: .opacity)
+                .combined(with: .offset(y: -2)))
     }
     /// 居中浮层（引导/倒计时）：淡入 + 轻缩放
     static var fadeScale: AnyTransition {
