@@ -7,24 +7,28 @@
 
 /* Begin PBXBuildFile section */
 		BB0000000000000000000000 /* FilmCameraApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000000 /* FilmCameraApp.swift */; };
-		BB0000000000000000000001 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000001 /* ContentView.swift */; };
-		BB0000000000000000000002 /* CameraManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000002 /* CameraManager.swift */; };
-		BB0000000000000000000003 /* FilmStock.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000003 /* FilmStock.swift */; };
-		BB0000000000000000000004 /* FilmProcessor.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000004 /* FilmProcessor.swift */; };
+		BB0000000000000000000001 /* CameraView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000001 /* CameraView.swift */; };
+		BB0000000000000000000002 /* CameraControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000002 /* CameraControl.swift */; };
+		BB0000000000000000000003 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000003 /* AppState.swift */; };
+		BB0000000000000000000004 /* FilmFilterEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000004 /* FilmFilterEngine.swift */; };
 		BB0000000000000000000005 /* PhotoSaver.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000005 /* PhotoSaver.swift */; };
 		BB0000000000000000000006 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000006 /* Assets.xcassets */; };
 		BB0000000000000000000007 /* EditView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000007 /* EditView.swift */; };
 		BB0000000000000000000008 /* LUTs in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000008 /* LUTs */; };
 		BB0000000000000000000009 /* GlassComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000009 /* GlassComponents.swift */; };
 		BB0000000000000000000010 /* CameraTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000010 /* CameraTypes.swift */; };
+		BB0000000000000000000011 /* VideoRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000011 /* VideoRecorder.swift */; };
+		BB0000000000000000000012 /* LiveCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000012 /* LiveCapture.swift */; };
+		BB0000000000000000000013 /* TextureRefiner.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000013 /* TextureRefiner.swift */; };
+		BB0000000000000000000014 /* AlbumManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000014 /* AlbumManager.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		AA0000000000000000000000 /* FilmCameraApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilmCameraApp.swift; sourceTree = "<group>"; };
-		AA0000000000000000000001 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
-		AA0000000000000000000002 /* CameraManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraManager.swift; sourceTree = "<group>"; };
-		AA0000000000000000000003 /* FilmStock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilmStock.swift; sourceTree = "<group>"; };
-		AA0000000000000000000004 /* FilmProcessor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilmProcessor.swift; sourceTree = "<group>"; };
+		AA0000000000000000000001 /* CameraView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraView.swift; sourceTree = "<group>"; };
+		AA0000000000000000000002 /* CameraControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraControl.swift; sourceTree = "<group>"; };
+		AA0000000000000000000003 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
+		AA0000000000000000000004 /* FilmFilterEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilmFilterEngine.swift; sourceTree = "<group>"; };
 		AA0000000000000000000005 /* PhotoSaver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoSaver.swift; sourceTree = "<group>"; };
 		AA0000000000000000000006 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		AA0000000000000000000007 /* EditView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditView.swift; sourceTree = "<group>"; };
@@ -33,6 +37,10 @@
 		CC0000000000000000000002 /* FilmCamera.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FilmCamera.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA0000000000000000000009 /* GlassComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassComponents.swift; sourceTree = "<group>"; };
 		AA0000000000000000000010 /* CameraTypes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraTypes.swift; sourceTree = "<group>"; };
+		AA0000000000000000000011 /* VideoRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoRecorder.swift; sourceTree = "<group>"; };
+		AA0000000000000000000012 /* LiveCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCapture.swift; sourceTree = "<group>"; };
+		AA0000000000000000000013 /* TextureRefiner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextureRefiner.swift; sourceTree = "<group>"; };
+		AA0000000000000000000014 /* AlbumManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumManager.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -58,13 +66,17 @@
 			isa = PBXGroup;
 			children = (
 				AA0000000000000000000000 /* FilmCameraApp.swift */,
-				AA0000000000000000000001 /* ContentView.swift */,
-				AA0000000000000000000002 /* CameraManager.swift */,
-				AA0000000000000000000003 /* FilmStock.swift */,
-				AA0000000000000000000004 /* FilmProcessor.swift */,
+				AA0000000000000000000001 /* CameraView.swift */,
+				AA0000000000000000000002 /* CameraControl.swift */,
+				AA0000000000000000000003 /* AppState.swift */,
+				AA0000000000000000000004 /* FilmFilterEngine.swift */,
 				AA0000000000000000000005 /* PhotoSaver.swift */,
 				AA0000000000000000000007 /* EditView.swift */,
 				AA0000000000000000000010 /* CameraTypes.swift */,
+				AA0000000000000000000014 /* AlbumManager.swift */,
+				AA0000000000000000000013 /* TextureRefiner.swift */,
+				AA0000000000000000000012 /* LiveCapture.swift */,
+				AA0000000000000000000011 /* VideoRecorder.swift */,
 				AA0000000000000000000009 /* GlassComponents.swift */,
 				CC0000000000000000000001 /* Info.plist */,
 				AA0000000000000000000006 /* Assets.xcassets */,
@@ -152,13 +164,17 @@
 			buildActionMask = 2147483647;
 			files = (
 				BB0000000000000000000000 /* FilmCameraApp.swift in Sources */,
-				BB0000000000000000000001 /* ContentView.swift in Sources */,
-				BB0000000000000000000002 /* CameraManager.swift in Sources */,
-				BB0000000000000000000003 /* FilmStock.swift in Sources */,
-				BB0000000000000000000004 /* FilmProcessor.swift in Sources */,
+				BB0000000000000000000001 /* CameraView.swift in Sources */,
+				BB0000000000000000000002 /* CameraControl.swift in Sources */,
+				BB0000000000000000000003 /* AppState.swift in Sources */,
+				BB0000000000000000000004 /* FilmFilterEngine.swift in Sources */,
 				BB0000000000000000000005 /* PhotoSaver.swift in Sources */,
 				BB0000000000000000000007 /* EditView.swift in Sources */,
 				BB0000000000000000000010 /* CameraTypes.swift in Sources */,
+				BB0000000000000000000014 /* AlbumManager.swift in Sources */,
+				BB0000000000000000000013 /* TextureRefiner.swift in Sources */,
+				BB0000000000000000000012 /* LiveCapture.swift in Sources */,
+				BB0000000000000000000011 /* VideoRecorder.swift in Sources */,
 				BB0000000000000000000009 /* GlassComponents.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
