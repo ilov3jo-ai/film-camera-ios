@@ -511,3 +511,17 @@
 5. 变焦气泡太圆（CameraView）：档宽 42→46、档间距 2→8（同底部导航段距观感）、气泡约 52×38 椭圆（不与模式气泡同长）、拖动横拉 1.32→1.18 封顶不越缘。
 6. 六点胶片面板紧凑/展开（CameraView）：点开六点/切胶片先紧凑态，只到风格条「自定义」；上拖展开全部调节+相机详情同页滚动（导入 LUT 去重只出现一次），把手下拉收回紧凑、再下拉关闭；展开态页签/相机条不再淡化。
 - 自检：13 个 Swift 文件花括号全配平（FilmFilterEngine 圆括号差为既有字符串内容）；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传。上传清单：FilmCamera/AlbumManager.swift、AppState.swift、CameraView.swift、EditView.swift、GlassComponents.swift、LiveCapture.swift + 根目录 CHANGELOG-detail.md。真机验：编辑底栏三段分开、风格缩略图首开/切页回来不灰、Live 新拍长按约 3 秒流畅且按住循环、气泡静止文字清拖动才折射、变焦气泡椭圆档距分明、六点胶片紧凑到自定义上拖展开下拉收回。
+
+## 续批六十九（2026-12-29 Live 亮预览/同滤镜/HDR/横拍转正，未构建未上传，六十八构建中）
+1. Live 取景亮如视频（CameraView FilmPreviewView 新增 brightPreview，captureMode==.live 传入）：续批六十一胶片预览压 SDR 只留照片档，Live 档走 extended P3 layer + 高光掩膜 EDR 提亮（overall 0.18/highlight 0.85 同视频直通量），滤镜照常套不直通原帧；参数快照/Equatable/colorspace 切换全链同步 brightPreview，切档不残留。
+2. Live 静图与片段同滤镜（LiveCapture synthesizeLiveClip）：颗粒/暗角不再逐帧清零、与静图同参烘入（颗粒种子固定 42 防逐帧闪烁），halation/漏光/水印/光圈仍只留静图；writer 写 709 色彩标记 + 每帧 pixelBuffer 附 709 primaries/transfer/matrix 附件（旧版无标记播放器默认矩阵解 HEVC 洗淡滤镜色，像只有第一帧有滤镜）；合成日志记 stock/strength/original/lut 可核。
+3. Live 静图 HDR（CameraView saveCaptureDirectly）：静图取预览帧无系统 gain map，HDR 开时按处理后亮度合成高光 gain map（0.55 以下 0、高光渐入、1/4 分辨率）随 HEIF 写回，相册大图 allowedDynamicRange EDR 提亮；合成/编码失败回退 SDR HEIF 不丢图。片段仍 SDR HEVC（逐帧 HDR 近似不做，静图 HDR 为准）。
+4. 相册 Live 播放流畅完整（AlbumManager）：当前页预载时 loadValuesAsynchronously 预解析 tracks/duration/playable，长按/循环重播 playImmediately(atRate:1) 不等缓冲策略；续批六十八固定 3 秒时间轴+按住循环保留。
+5. 横拍转正（LiveCapture/CameraControl）：根源 Live 静图/环形帧取预览帧（连接恒 90° 竖屏），横握内容横置且从未转正（照片档靠 EXIF）。环形帧元组带拍摄角度（appendLiveRingFrame 传 queueCaptureRotationAngle），静图按下角度、片段逐帧按各自角度 uprightLiveFrame 补转（0°->EXIF8、180°->6、270°->3、90° 不转）；静图/片段画幅横拍宽高互换同照片档，不裁成竖图。
+- 自检：13 个 Swift 文件花括号全配平（FilmFilterEngine 圆括号差为既有字符串内容）；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传。上传清单：FilmCamera/CameraView.swift、LiveCapture.swift、CameraControl.swift、AlbumManager.swift + 根目录 CHANGELOG-detail.md。真机验：Live 取景与视频同亮且滤镜在、Live 长按片段全程同滤镜含颗粒暗角、静图 HDR 高光亮、相册长按即播流畅约 3 秒循环、横握拍 Live/照片相册正向横图。
+
+## 续批七十（2026-12-29 顶栏官方化/菜单粘性弹出/底部同心圆，未构建未上传）
+1. 顶栏官方化（CameraView topBar 及各顶栏按钮）：HDR/闪光/画幅/HEIF/防抖/常亮/视频格式/设置全部去掉液态玻璃轮廓与 morph 连体，只留图标/文字+轻阴影（亮取景可读），同官方相机；视觉字号收小（顶栏 19→17、图标 17→15、文字 13→12、视频格式宽 84→68），按钮间距 6→12，热区统一 44×44（格式 48×44）互不重叠，点击不再连在一起。橙色只留选中/激活态（HDR 开、闪光开/自动、防抖开、RAW、旋转构图、常亮开），未选白/灰。
+2. 菜单粘性弹出（CameraView topMenuPanel/menuCard/formatPanelCard + GlassComponents menuDrop）：菜单卡去掉 morphID 不与按钮连体融合；卡片在顶栏下方 10pt 间隙处（padding top 60，顶栏底约 50）以顶边为锚 0.82→1 弹性展开，像从按钮下方区域粘出来，不从天上掉、不遮顶栏；横向锚点按按钮位置（左/中/右）不变，卡宽不变不压底部控件；收起反向缩回。下滑关闭/点外关闭/切换菜单逻辑不变。
+3. 底部圆钮同心统一（CameraView shutterRow/modeRow）：光圈/六点/相册/翻转及占位统一 56×56 居中（旧 58/52 两档），图标在圆心；快门外框 80→76 与外环同径同心，内圆 64 居中，Live 橙圈同心。模式/变焦胶囊不变。
+- 自检：13 个 Swift 文件花括号全配平；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传。上传清单：FilmCamera/CameraView.swift、GlassComponents.swift + 根目录 CHANGELOG-detail.md（与六十八/六十九合并去重）。真机验：顶栏无轮廓间距分明点按不串、菜单从按钮下方留隙粘性弹出不连体不遮挡、橙色只在激活态、底部四圆钮同大同心快门环居中。
