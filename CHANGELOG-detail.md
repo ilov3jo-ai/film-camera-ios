@@ -300,3 +300,15 @@
 - 访问级机械调整（非逻辑）：跨文件 extension 需访问的 CameraManager/FilmProcessor/AppState 成员 private→internal，AppAlbumCore private→internal；同文件私有的 @State/相册 private 结构/保存核 private 保持不变。
 - project.pbxproj 登记 13 文件（删 ContentView/CameraManager/FilmStock/FilmProcessor 旧名）；project.yml 为目录 glob 无需改。自检：13 文件花/圆/方括号全配平、顶层声明无重复、本机无 swiftc 未编译，需云端冒烟确认。
 - tools/check_luts.py 与 bake_luts.py 的 FilmStock.swift 路径同步改 CameraTypes.swift，check_luts 实跑通过（exit 0，警告 14 条同前）。
+
+## 续批四十（2026-12-28 拆包确认后真机反馈 9 项，按模块修）
+1. 风格缩略图首开空（AppState/GlassComponents）：渲染底图中心裁切后归一 extent origin 到 (0,0) 再逐款 process，createCGImage 用原点矩形；单款出空图回退底图占位、整批空记 BootLog；新增 plainThumbnail 垫图，StyleThumbnailStrip 首帧无缓存/编辑现算中先垫无滤镜小图，风格渲染回来覆盖。抽屉与编辑页同路径。
+2. 浅色模式（AlbumManager/GlassComponents/EditView）：相册网格 ScrollView 背景写死 Color.black 改 Color.appBackground（空相册浅、有照片黑的根源）；LiquidGlassSurface 新增 forceDark（默认 true 拍摄面不变），编辑面板传 false 跟随外观——恒深色曾把文字逼白、玻璃面随系统变浅，白字压浅底看不清。
+3. 引导确认键无反应（CameraView）：删整卡 simultaneous 下滑手势抢单点；确认键改实色落日橙胶囊 + 全宽 50 高 + contentShape + plain 样式，跳过键补 contentShape；引导文案同步删「风格」按钮说法。
+4. 4K120 闪退试无 HDR（VideoRecorder）：applyVideoFormat 内 effectiveHDRAllowed = hdrAllowed && option != .uhd120，120 档不选 HLG format、不切 HLG 色彩空间、不开 isVideoHDREnabled，writer 输出随 queueVideoHDRMode=.sdr 走 8-bit 420 且不保留动态 HDR 元数据；makeWriter120 强制 effectiveHDR=.sdr 双保险（不声明 Main10/HLG/PreserveDynamicHDRMetadata）；进视频/切档 toast 明示「4K120 SDR（原生不支持 HDR）」。档位保留，4K60 及以下 HDR 不变。真机若仍崩，下一步砍档或查崩溃日志新栈。
+5. Live 无震动+合成闪退（CameraView/AppState/LiveCapture）：按下即 prepareMedium+impact 且不被 isCapturing 守卫挡；双震从定时 1.6 秒改合成真正完成时触发。合成防御：BootLog 检查点（begin/synthesize begin/abort/dims/done）、片段 adj.aperture=16 不逐帧景深、尺寸钳 16–1920、AAC 参数钳制+码率、像素缓冲改用 adaptor.pixelBufferPool、音频 timing duration/decode 归一（invalid duration 带进 CreateCopy 后 append 抛异常面）。静图保存路径不变。
+6. 相册大图不能左右滑（AlbumManager）：Live 长按播放手势删 sequenced DragGesture(minimumDistance: 0)（落指即识别、simultaneous 仍抢分页横滑），改纯 LongPressGesture，滑动完整交分页；scrollDisabled 只锁当前放大页，滑到新页清旧页放大锁防残留锁死。
+7. 信息卡滤镜名截断（AlbumManager）：Label 改 HStack 图标+Text，Text lineLimit 2 + fixedSize 纵向、整行 maxWidth infinity 左对齐 + layoutPriority，Spacer 不再把标题压成一字。
+8. 删多余「风格」按钮（CameraView）：六点面板顶栏删按钮（面板内已有相机条+风格条）；抽屉保留自定义调色板，入口改风格条「自定义」openFilmDrawer(palette: true)，openFilmDrawer 新增 palette 参数；引导/VERSION/App 内文案同步。
+9. 相机条长按框中框（CameraView/GlassComponents）：六点面板与样片页相机条按钮改 interactive:false 玻璃、删描边 overlay、plain 按钮样式，横滑功能不变。
+- VERSION/App 内 1.0.2 亮点同步：4K120 SDR、Live 合成完成双震、相册左右滑/浅色跟随/缩略图首显/删多余按钮。未动：油润/滤镜色彩、液态玻璃拍摄面、视频纯原生、像素档、拖选状态机。
