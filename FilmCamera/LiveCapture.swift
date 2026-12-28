@@ -109,6 +109,7 @@ extension CameraManager {
         }
         isLiveSynthesizing = true
         isCapturing = true
+        BootLog.write("live capture begin")
         // 不在按下时关环形门控（GPT 审查 P0）：后 1.5 秒
         // 帧还要进环形缓冲，门控改到快照冻结后、合成前
         onVideoMessage?("Live 合成中，保持稳定…")
@@ -159,6 +160,10 @@ extension CameraManager {
                 DispatchQueue.main.async {
                     self.isLiveSynthesizing = false
                     self.isCapturing = false
+                    // 合成真正完成才双震（续批四十），
+                    // 成功失败都给收尾反馈
+                    Haptics.doubleLight()
+                    BootLog.write("live capture done url=\(url != nil)")
                     if url == nil {
                         self.onVideoMessage?("Live 合成失败，已保存照片")
                     }
@@ -225,8 +230,10 @@ extension CameraManager {
         pressTime: Double, aspect: CGFloat?,
         liveContentIdentifier: String, location: CLLocation?,
         completion: @escaping (URL?) -> Void) {
+        BootLog.write("live synthesize begin frames=\(frames.count) audio=\(audio.count)")
         guard frames.count >= 10,
               let firstRaw = CIImage(data: frames[0].data) else {
+            BootLog.write("live synthesize abort frames=\(frames.count)")
             completion(nil); return
         }
         // 片段与静图同画幅中心裁切，配对画幅一致
@@ -246,12 +253,19 @@ extension CameraManager {
         let first = croppedToAspect(firstRaw)
         liveFilterLock.lock()
         let stock = liveFilterStock ?? FilmStock.all[0]
-        let adj = liveFilterAdj
+        var adj = liveFilterAdj
         let cube = liveFilterCube
         liveFilterLock.unlock()
+        // 片段不走光圈景深（续批四十）：逐帧深度虚化
+        // 既慢又是合成异常面，静图仍按原 adj 保存
+        adj.aperture = 16
         let width = Int(first.extent.width) / 2 * 2
         let height = Int(first.extent.height) / 2 * 2
-        guard width > 0, height > 0 else { completion(nil); return }
+        guard width >= 16, height >= 16,
+              width <= 1920, height <= 1920 else {
+            BootLog.write("live synthesize bad dims \(width)x\(height)")
+            completion(nil); return
+        }
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("live-\(UUID().uuidString).mov")
         guard let writer = try? AVAssetWriter(outputURL: url,
@@ -271,6 +285,7 @@ extension CameraManager {
         guard writer.canAdd(videoInput) else { completion(nil); return }
         writer.add(videoInput)
         var audioInput: AVAssetWriterInput?
+        var liveAudioSampleRate = 48000.0
         if !audio.isEmpty {
             // 音频参数取源样本真实格式（写死 44.1k/单声道与
             // 48k 源不匹配时 append 抛异常偶发闪退）
@@ -283,10 +298,16 @@ extension CameraManager {
                     channels = Int(asbd.mChannelsPerFrame)
                 }
             }
+            // 参数钳制（续批四十）：越界 AAC 设置会让
+            // writer append 抛 ObjC 异常，钳进合法区
+            sampleRate = min(max(sampleRate, 8000), 96000)
+            channels = min(max(channels, 1), 2)
+            liveAudioSampleRate = sampleRate
             let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: sampleRate,
-                AVNumberOfChannelsKey: channels])
+                AVNumberOfChannelsKey: channels,
+                AVEncoderBitRateKey: 128_000])
             input.expectsMediaDataInRealTime = false
             if writer.canAdd(input) {
                 writer.add(input)
@@ -360,13 +381,12 @@ extension CameraManager {
         }
         metadataInput?.markAsFinished()
         let startTime = frames[0].time
-        var pool: CVPixelBufferPool?
-        let poolStatus = CVPixelBufferPoolCreate(nil, nil, [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: width,
-            kCVPixelBufferHeightKey as String: height] as CFDictionary, &pool)
-        if poolStatus != kCVReturnSuccess || pool == nil {
-            BootLog.write("live pixel pool failed status=\(poolStatus)")
+        // 用 adaptor 自己的 pixelBufferPool（续批四十，
+        // Apple 文档口径）：自建 pool 属性与 adaptor
+        // 声明不一致时 append 可能抛异常
+        let pool = adaptor.pixelBufferPool
+        if pool == nil {
+            BootLog.write("live pixel pool nil")
             writer.cancelWriting(); completion(nil); return
         }
         var appended = 0
@@ -460,6 +480,14 @@ extension CameraManager {
                         seconds: timings[i].presentationTimeStamp.seconds
                             + shift,
                         preferredTimescale: 600)
+                    // duration/decode 归一（续批四十）：
+                    // 源样本 duration 可能 invalid，带进
+                    // CreateCopy 后 append 抛异常
+                    timings[i].duration = CMTime(
+                        seconds: Double(numSamples)
+                            / max(liveAudioSampleRate, 8000),
+                        preferredTimescale: 600)
+                    timings[i].decodeTimeStamp = .invalid
                 }
                 var copy: CMSampleBuffer?
                 let copyStatus = CMSampleBufferCreateCopyWithNewTiming(

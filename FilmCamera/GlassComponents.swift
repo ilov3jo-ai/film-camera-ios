@@ -223,10 +223,16 @@ struct LiquidGlassSurface<Content: View>: View {
     var cornerRadius: CGFloat = 32
     var tint: Color? = nil
     var interactive: Bool = false
+    /// 拍摄面恒深色（取景上白字）；编辑面板在浅色页上
+    /// 必须跟随外观（续批四十：恒深色把文字逼成白色，
+    /// 玻璃面本身随系统变浅，白字压浅底看不清）
+    var forceDark: Bool = true
     @ViewBuilder var content: Content
+    @Environment(\.colorScheme) private var colorScheme
     var body: some View {
         content
-            .environment(\.colorScheme, .dark)
+            .environment(\.colorScheme,
+                         forceDark ? .dark : colorScheme)
             .background(Color.black.opacity(0.10),
                         in: RoundedRectangle(cornerRadius: cornerRadius,
                                              style: .continuous))
@@ -239,9 +245,11 @@ extension View {
     /// 大玻璃面修饰版（Dock/抽屉/面板/菜单卡）
     func liquidGlassSurface(cornerRadius: CGFloat = 32,
                             tint: Color? = nil,
-                            interactive: Bool = false) -> some View {
+                            interactive: Bool = false,
+                            forceDark: Bool = true) -> some View {
         LiquidGlassSurface(cornerRadius: cornerRadius, tint: tint,
-                           interactive: interactive) { self }
+                           interactive: interactive,
+                           forceDark: forceDark) { self }
     }
 }
 
@@ -983,6 +991,19 @@ struct StyleThumbnailStrip: View, Equatable {
             if precache, thumbnails.isEmpty {
                 thumbnails = StyleThumbnailCache.shared.cachedImages()
             }
+            // 仍为空（首开预热未完/编辑页现算中）：先垫
+            // 无滤镜底图小图，打开就有图，风格渲染回来
+            // 逐款覆盖，不再一片灰格（续批四十）
+            if thumbnails.isEmpty,
+               let seedBase = precache
+                   ? (FixedSample.primary ?? baseImage) : baseImage,
+               let plain = StyleThumbnailCache.plainThumbnail(
+                   baseImage: seedBase) {
+                thumbnails = Dictionary(
+                    uniqueKeysWithValues: FilmStock.all.map {
+                        ($0.id, plain)
+                    })
+            }
         }
         .task(id: generationKey) { await generateThumbnails() }
     }
@@ -1076,7 +1097,7 @@ struct StyleThumbnailStrip: View, Equatable {
             if precache {
                 StyleThumbnailCache.shared.prepare(cubeCount: cubeCache.count)
                 let cached = StyleThumbnailCache.shared.cachedImages()
-                if !cached.isEmpty { thumbnails = cached }
+                if !cached.isEmpty { thumbnails.merge(cached) { _, new in new } }
                 if StyleThumbnailCache.shared.isComplete { return }
             }
             // 拍摄页固定样片（缺失时退回取景帧快照）；编辑页用当前照片
@@ -1098,7 +1119,7 @@ struct StyleThumbnailStrip: View, Equatable {
                 : FilmStock.all
             if stocksToRender.isEmpty {
                 if useCache {
-                    thumbnails = StyleThumbnailCache.shared.cachedImages()
+                    thumbnails.merge(StyleThumbnailCache.shared.cachedImages()) { _, new in new }
                 }
                 return
             }
@@ -1110,7 +1131,7 @@ struct StyleThumbnailStrip: View, Equatable {
                 if !rendered.isEmpty {
                     StyleThumbnailCache.shared.store(rendered)
                 }
-                thumbnails = StyleThumbnailCache.shared.cachedImages()
+                thumbnails.merge(StyleThumbnailCache.shared.cachedImages()) { _, new in new }
                 if StyleThumbnailCache.shared.isComplete { return }
                 // 仍有缺失（预热并发/LUT 后到清缓存等）：等一拍再补
                 if attempt < 3 {
@@ -1358,10 +1379,14 @@ struct CameraSampleSheet: View {
                             }
                             .foregroundStyle(selected ? .black : Color.appPrimaryText)
                             .padding(.horizontal, 14).padding(.vertical, 9)
-                            .liquidGlass(cornerRadius: 999, interactive: true,
+                            // 长按不出现框中框（续批四十）：
+                            // 横滑条按钮不用 interactive 玻璃
+                            // 的触摸形变高光，滑动功能不变
+                            .liquidGlass(cornerRadius: 999, interactive: false,
                                         tint: selected ? Color.sunset : nil)
                             .contentShape(Capsule())
                         }
+                        .buttonStyle(.plain)
                         .id(cameraItem.id)
                         .animation(.tapSelect, value: selected)
                         .accessibilityLabel(cameraItem.name)

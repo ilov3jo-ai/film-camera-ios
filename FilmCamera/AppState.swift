@@ -109,6 +109,16 @@ enum Haptics {
             DispatchQueue.main.async { lightGenerator.prepare() }
         }
     }
+    /// Live 快门按下前预热中震（续批四十：冷启动首震
+    /// 经常被 Taptic Engine 吞掉，按下即震要先 prepare）
+    static func prepareMedium() {
+        guard enabled else { return }
+        if Thread.isMainThread {
+            mediumGenerator.prepare()
+        } else {
+            DispatchQueue.main.async { mediumGenerator.prepare() }
+        }
+    }
     static func impact(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
         guard enabled else { return }
         guard Thread.isMainThread else {
@@ -264,6 +274,13 @@ final class StyleThumbnailCache {
             let scale = 192 / side
             image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         }
+        // 归一到原点（续批四十）：中心裁切后 extent origin
+        // 非零，后续滤镜链个别步（颗粒/混合）会把 extent
+        // 扩成无限或偏移，createCGImage(from:) 拿到空图，
+        // 首开一片空白。先平移回 (0,0) 再逐款渲染。
+        image = image.transformed(by: CGAffineTransform(
+            translationX: -image.extent.origin.x,
+            y: -image.extent.origin.y))
         var thumbAdj = adj
         thumbAdj.grainEnabled = false
         thumbAdj.vignette = 0
@@ -293,12 +310,46 @@ final class StyleThumbnailCache {
             let lut = item.cubeName.flatMap { cubeCache[$0] }
             let processed = FilmProcessor.shared.process(
                 image, stock: item, adj: itemAdj, cubeLUT: lut, seed: 7)
+            let rect = CGRect(origin: .zero, size: image.extent.size)
             if let cg = FilmProcessor.shared.context.createCGImage(
-                processed, from: processed.extent) {
+                processed, from: rect) {
+                result[item.id] = UIImage(cgImage: cg)
+            } else if let cg = FilmProcessor.shared.context
+                .createCGImage(image, from: rect) {
+                // 单款渲染出空图也给底图占位，绝不留空格
                 result[item.id] = UIImage(cgImage: cg)
             }
         }
+        if result.isEmpty {
+            BootLog.write("style thumbnails render empty stocks=\(stocks.count)")
+        }
         return result
+    }
+
+    /// 无滤镜底图小图（首开垫图）：风格渲染回来前先有图，
+    /// 不再一片灰格等后台（续批四十）
+    static func plainThumbnail(baseImage: CIImage) -> UIImage? {
+        let extent = baseImage.extent
+        guard extent.width > 0, extent.height > 0,
+              extent.width.isFinite, extent.height.isFinite
+        else { return nil }
+        let side = min(extent.width, extent.height)
+        var image = baseImage.cropped(to: CGRect(
+            x: extent.midX - side / 2, y: extent.midY - side / 2,
+            width: side, height: side))
+        if side > 192 {
+            let scale = 192 / side
+            image = image.transformed(
+                by: CGAffineTransform(scaleX: scale, y: scale))
+        }
+        image = image.transformed(by: CGAffineTransform(
+            translationX: -image.extent.origin.x,
+            y: -image.extent.origin.y))
+        guard let cg = FilmProcessor.shared.context.createCGImage(
+            image, from: CGRect(origin: .zero,
+                                size: image.extent.size))
+        else { return nil }
+        return UIImage(cgImage: cg)
     }
 }
 
@@ -808,7 +859,7 @@ struct VersionNotesView: View {
             "原生与油润分得更清：原生带锐化、油润干净自然，照片信息里也写得明明白白",
         ]),
         ("视频与 Live", [
-            "4K120 实时录制不再慢动作、点录制不再闪退，HDR 杜比视界，打开视频更稳",
+            "4K120 实时录制不再慢动作（原生无 HDR，恒 SDR 更稳），4K60 及以下 HDR 杜比视界",
             "Live 按下轻震、结束双震，静图信息与格式对齐原生相册",
         ]),
         ("液态玻璃与操作", [
@@ -821,7 +872,7 @@ struct VersionNotesView: View {
             "高光更耐看、肤色和美食不发腻，渐变不易断层，颗粒更细腻",
         ]),
         ("相册与面板", [
-            "相册长按滑动拖选、多选时直接滑动连选；取景上滑不再误开风格抽屉，点六点里的「风格」打开",
+            "相册大图左右滑、长按滑动拖选；浅色模式相册与编辑面板跟随外观，风格缩略图打开就有",
             "切模式、相册、编辑更顺手，少闪退少卡顿",
         ]),
     ]

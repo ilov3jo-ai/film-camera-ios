@@ -29,7 +29,7 @@ struct ContentView: View {
     /// 供预览/成片管线定位焦点用
     @State private var focusImagePoint: CGPoint?
     @State private var appeared = false
-    /// 胶片风格抽屉（六点面板「风格」按钮呼出，默认隐藏）
+    /// 胶片抽屉（自定义调色板，风格条「自定义」呼出）
     @State private var showFilmDrawer = false
     /// 六点面板：胶片/质感（默认打开先看到胶片选项）
     @State private var showControlPanel = false
@@ -622,7 +622,7 @@ struct ContentView: View {
     /// 新手引导：首次打开出现，可跳过，只出现一次（设置页可重看）
     private var guideOverlay: some View {
         let pages: [(String, String, String)] = [
-            ("camera.aperture", "光圈与风格", "点快门左侧光圈钮调 ƒ 值景深虚化（双击关闭）；点右下六点、再点「风格」选模拟相机，横滑缩略图换风格"),
+            ("camera.aperture", "光圈与风格", "点快门左侧光圈钮调 ƒ 值景深虚化（双击关闭）；点右下六点选模拟相机，横滑缩略图换风格"),
             ("circle.grid.3x3.fill", "六点选相机和质感", "点右下六点选原生/油润/胶片预设与模拟相机/质感，上拉展开三级详情"),
             ("doc.on.doc", "RAW 双存", "顶栏 HEIF 胶囊切普通/RAW 与 12/24/48MP；RAW 存模拟成片 + 原片两张"),
             ("gearshape", "设置", "顶栏齿轮里有网格、水平仪、直方图、斑马纹、镜像前置等，都会记住"),
@@ -636,6 +636,7 @@ struct ContentView: View {
                         .font(.subheadline.bold()).foregroundStyle(Color.appPrimaryText.opacity(0.8))
                         .padding(.horizontal, 16).padding(.vertical, 7)
                         .liquidGlass(cornerRadius: 999, interactive: true)
+                        .contentShape(Capsule())
                 }
                 Image(systemName: pages[guidePage].0)
                     .font(.system(size: 44, weight: .light))
@@ -665,15 +666,21 @@ struct ContentView: View {
                 } label: {
                     Text(guidePage < pages.count - 1 ? "下一步" : "开始拍摄")
                         .font(.headline).foregroundStyle(.black)
-                        .frame(maxWidth: .infinity).padding(.vertical, 13)
-                        .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 50)
+                        // 实色主按钮 + 全胶囊热区（续批四十：
+                        // 玻璃 tint 套玻璃卡 + 整卡下滑手势
+                        // 时确认键真机点不动）
+                        .background(Color.sunset, in: Capsule())
+                        .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
             }
             .padding(24)
             .liquidGlassSurface(cornerRadius: 32)
             .padding(.horizontal, 28)
-            // 引导卡垂直居中（Fu：之前太靠上）
-            .simultaneousGesture(swipeDownToDismiss { finishGuide() })
+            // 引导卡垂直居中；整卡不再挂下滑手势抢按钮
+            // 单点（续批四十），关闭只走跳过/开始拍摄
         }
     }
 
@@ -1690,8 +1697,7 @@ struct ContentView: View {
             }
             .onEnded { _ in pinchBaseZoom = nil })
         // 胶片抽屉不再由取景上滑呼出（续批三十八）：上滑
-        // 极易误触（调曝光/捏合/握持滑动都会蹭到），只认
-        // 六点面板顶栏「风格」按钮明确点按打开
+        // 极易误触；风格选择在六点面板内完成（续批四十）
         // 按住看原图：长按 0.3s 后预览直通原图，松手恢复；
         // simultaneous 不抢点按对焦（tap 仍走 onTapGesture）
         .simultaneousGesture(
@@ -2139,12 +2145,15 @@ struct ContentView: View {
                 // 长按触发合成后定时双震收尾
                 guard captureMode == .live else { return }
                 if pressed {
+                    // 按下即震（续批四十）：先预热再震，且
+                    // 不被 isCapturing/旧任务守卫挡掉——
+                    // 合成中再按也要有反馈；双震改由合成
+                    // 真正完成时触发（LiveCapture），不再
+                    // 定时 1.6 秒猜（崩溃/慢合成时对不上）
+                    Haptics.prepareMedium()
+                    Haptics.impact(.medium)
                     guard livePressTask == nil,
                           !camera.isCapturing else { return }
-                    // 震动单路（续批三十二去重）：真机已确认
-                    // generator 路生效，sensoryFeedback 双路
-                    // 同帧连震发闷，删之；合成完成 doubleLight
-                    Haptics.impact(.medium)
                     livePressTriggered = false
                     livePressTask = Task {
                         try? await Task.sleep(
@@ -2153,10 +2162,6 @@ struct ContentView: View {
                         await MainActor.run {
                             livePressTriggered = true
                             camera.captureLivePhoto()
-                            DispatchQueue.main.asyncAfter(
-                                deadline: .now() + 1.6) {
-                                Haptics.doubleLight()
-                            }
                         }
                     }
                 } else {
@@ -2440,13 +2445,13 @@ struct ContentView: View {
 
     // MARK: 风格选择（原生式：取消/完成、缩略图条、自定义调色板、底部图标栏）
 
-    private func openFilmDrawer() {
+    private func openFilmDrawer(palette: Bool = false) {
         // 打开时抓一帧取景画面生成各风格实时缩略图，
         // 并预热/刷新缩略图缓存，首次打开也不空白
         drawerSnapshot = camera.snapshotFrame()
         drawerSnapshotToken += 1
         prewarmStyleThumbnails()
-        drawerShowsPalette = false
+        drawerShowsPalette = palette
         withAnimation(glassSpring) {
             showControlPanel = false
             topMenu = nil
@@ -2787,27 +2792,9 @@ struct ContentView: View {
 
             Spacer(minLength: 0)
 
-            // 风格抽屉唯一入口（续批三十八）：取景上滑已删
-            // （误触），只认这里明确点按；视频纯原生不套
-            // 滤镜不显示，与六点钮同规则
-            if captureMode != .video {
-                Button {
-                    Haptics.impact(.light)
-                    openFilmDrawer()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "film")
-                            .font(.system(size: 13, weight: .semibold))
-                        Text("风格").font(.subheadline.bold())
-                            .lineLimit(1).minimumScaleFactor(0.8)
-                    }
-                    .foregroundStyle(Color.appPrimaryText)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .liquidGlass(cornerRadius: 999, interactive: true)
-                    .contentShape(Capsule())
-                }
-                .accessibilityLabel("打开风格抽屉选模拟相机")
-            }
+            // 「风格」按钮已删（续批四十，Fu：多余）：
+            // 六点面板内已有相机条+风格条，抽屉只保留
+            // 自定义调色板入口（风格条「自定义」呼出）
 
             // 样片：三预设对应全（原生/油润/胶片当前相机当前风格，
             // 胶片全部风格可达），打开即对应当前预设
@@ -2846,6 +2833,7 @@ struct ContentView: View {
             StyleThumbnailStrip(
                 stock: $stock, adj: adj, cubeCache: cubeCache,
                 baseImage: drawerSnapshot, refreshToken: drawerSnapshotToken,
+                onCustomize: { openFilmDrawer(palette: true) },
                 precache: true).equatable()
             strengthRow
             TextureControlsView(adj: $adj).equatable()
@@ -3229,11 +3217,14 @@ struct ContentView: View {
                             }
                             .foregroundStyle(selected ? .black : Color.appPrimaryText)
                             .padding(.horizontal, 14).padding(.vertical, 9)
-                            .liquidGlass(cornerRadius: 999, interactive: true,
+                            // 长按不出现框中框（续批四十）：
+                            // 横滑条不用 interactive 玻璃触摸
+                            // 高光、不叠描边框，滑动功能不变
+                            .liquidGlass(cornerRadius: 999, interactive: false,
                                         tint: selected ? Color.sunset : nil)
-                            .overlay(Capsule().strokeBorder(
-                                selected ? Color.sunset.opacity(0.65) : Color.appFill.opacity(0.2), lineWidth: 1))
+                            .contentShape(Capsule())
                         }
+                        .buttonStyle(.plain)
                         .id(cameraItem.id)
                         .animation(.tapSelect, value: selected)
                         .disabled(adj.originalMode)

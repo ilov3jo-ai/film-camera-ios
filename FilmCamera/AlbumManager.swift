@@ -976,8 +976,10 @@ struct AlbumView: View {
             .onPreferenceChange(AlbumCellFrameKey.self) { cellFrameBox.frames = $0 }
             .scrollDisabled(dragSelecting)
             }
-            // 网格下方空白区也属 ScrollView 区域，下拉手势可达
-            .background(Color.black)
+            // 网格下方空白区也属 ScrollView 区域，下拉手势可达；
+            // 背景跟随外观（续批四十：写死黑色时浅色模式
+            // 有照片整片黑、空相册才是浅色）
+            .background(Color.appBackground)
             .contentShape(Rectangle())
         }
     }
@@ -1487,7 +1489,7 @@ private struct PhotoViewerView: View {
             }
             .scrollTargetBehavior(.paging)
             .scrollPosition(id: $currentID)
-            .scrollDisabled(zoomedIndex != nil)
+            .scrollDisabled(zoomedIndex == currentIndex)
             .onChange(of: currentID) { _, id in
                 if let id, let index = urls.firstIndex(where: { $0.path == id }) {
                     currentIndex = index
@@ -1523,9 +1525,11 @@ private struct PhotoViewerView: View {
                 .map { urls[$0] }
             AlbumImageCache.prefetchLarge(urls: neighbors)
         }
-        .onChange(of: currentIndex) { _, _ in
+        .onChange(of: currentIndex) { _, newIndex in
             toast = nil
             dismissOffset = 0
+            // 滑到新页清掉旧页的放大锁，分页不被残留状态锁死
+            if zoomedIndex != newIndex { zoomedIndex = nil }
             // 信息卡开着左右滑：跟随当前张刷新，快速对比滤镜
             if showInfo { loadInfo() }
         }
@@ -1568,11 +1572,18 @@ private struct PhotoViewerView: View {
                 HStack {
                     // 加载中不误报「滤镜未记录」；原生照片的
                     // 「原生」判定在 PhotoInfo.fillPhoto（9/10）
-                    Label(infoFilterLabel,
-                          systemImage: "camera.filters")
-                        .font(.headline).foregroundStyle(Color.appPrimaryText)
-                        .lineLimit(2)
-                    Spacer()
+                    HStack(spacing: 6) {
+                        Image(systemName: "camera.filters")
+                        Text(infoFilterLabel)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                    }
+                    .font(.headline)
+                    .foregroundStyle(Color.appPrimaryText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .layoutPriority(1)
+                    Spacer(minLength: 8)
                     Button {
                         showInfo = false
                     } label: {
@@ -1929,11 +1940,13 @@ private struct PhotoViewerPage: View, Equatable {
     }
 
     private var livePressGesture: some Gesture {
-        LongPressGesture(minimumDuration: 0.3)
-            .sequenced(before: DragGesture(minimumDistance: 0))
-            .onChanged { value in
-                if case .second(true, _) = value { startLive() }
-            }
+        // 只用长按本身（续批四十）：旧版 sequenced
+        // DragGesture(minimumDistance: 0) 落指即识别，
+        // simultaneous 也会抢分页 ScrollView 的横滑，
+        // 大图左右滑不动。长按失败（滑动）不触发播放，
+        // 横滑完整交给分页；松手 onEnded 停播。
+        LongPressGesture(minimumDuration: 0.35)
+            .onChanged { _ in startLive() }
             .onEnded { _ in stopLive() }
     }
 

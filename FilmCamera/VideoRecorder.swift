@@ -116,6 +116,8 @@ extension CameraManager {
                         ? self.liveStabilization == .off ? "Live 相机 · 点按照片长按 Live" : "Live 相机 · 防抖开 · 点按照片长按 Live"
                         : !result.supported
                         ? "当前镜头不支持 \(format.label)，请换档位或镜头"
+                        : format == .uhd120
+                        ? "视频模式 · 4K120 SDR（原生 4K120 不支持 HDR）"
                         : result.hdr
                         ? "视频模式 · HDR（Dolby Vision）"
                         : "当前镜头/格式不支持 HDR 视频，已用 SDR 录制")
@@ -352,7 +354,7 @@ extension CameraManager {
                    self.isVideoMode, !self.isLiveMode {
                     self.videoPipelineReady = ready
                 }
-                let hdrText = self.queueLiveMode ? " · 滤镜烘入" : result.hdr ? " · HDR" : " · SDR（当前镜头不支持 HDR）"
+                let hdrText = self.queueLiveMode ? " · 滤镜烘入" : option == .uhd120 ? " · SDR（4K120 不支持 HDR）" : result.hdr ? " · HDR" : " · SDR（当前镜头不支持 HDR）"
                 self.onVideoMessage?(!result.supported
                     ? "当前镜头不支持 \(option.label)，请换档位或镜头"
                     : result.exact
@@ -462,6 +464,11 @@ extension CameraManager {
     func applyVideoFormat(_ option: VideoFormatOption,
                                   hdrAllowed: Bool = true)
         -> VideoFormatResult {
+        // 4K120 不带 HDR（续批四十，Fu 指出苹果原生
+        // 4K120 不支持 HDR）：120 档恒 SDR——不选 HLG
+        // format、不切 HLG 色彩空间、不开 isVideoHDR，
+        // writer 走 8-bit 420。4K60 及以下 HDR 不变。
+        let effectiveHDRAllowed = hdrAllowed && option != .uhd120
         guard let device else {
             return VideoFormatResult(supported: false, exact: false,
                                      hdr: false)
@@ -518,7 +525,7 @@ extension CameraManager {
                     == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
                     || subtype
                     == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-                let mode: VideoHDRMode = !hdrAllowed || !hasHLG
+                let mode: VideoHDRMode = !effectiveHDRAllowed || !hasHLG
                     ? .sdr : is10Bit ? .dolbyVision84 : .hlg
                 let hdrCapable = mode != .sdr
                 var colorPenalty = 0.0
@@ -1125,10 +1132,12 @@ extension CameraManager {
             == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             || subtype
             == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-        let effectiveHDR: VideoHDRMode =
-            pending.hdrMode != .sdr && !is10Bit ? .sdr : pending.hdrMode
-        if effectiveHDR != pending.hdrMode {
-            BootLog.write("writer120 HDR downgraded to SDR: subtype=\(subtype) not 10-bit")
+        // 4K120 恒 SDR（续批四十）：即使上游误传 HDR
+        // 模式，writer 也不声明 Main10/HLG/动态 HDR
+        // 元数据，与原生 4K120 无 HDR 对齐
+        let effectiveHDR: VideoHDRMode = .sdr
+        if pending.hdrMode != .sdr {
+            BootLog.write("writer120 HDR forced SDR (4K120 no HDR) subtype=\(subtype) is10Bit=\(is10Bit)")
         }
         let writer: AVAssetWriter
         do {

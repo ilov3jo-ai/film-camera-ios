@@ -327,7 +327,7 @@ struct EditView: View {
         .frame(maxWidth: .infinity)
         .frame(height: height)
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .liquidGlassSurface(cornerRadius: 22)
+        .liquidGlassSurface(cornerRadius: 22, forceDark: false)
         .glassMorphID("editPanel", in: glassNamespace)
         // 面板导航切换平滑过渡（风格/质感/调整/调色盘）
         .animation(.tapSelect, value: panelTab)
