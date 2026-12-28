@@ -293,3 +293,10 @@
 - 胶片抽屉误触：删取景 simultaneous DragGesture 上滑呼出（height<-60 任意上滑即开，调曝光/握持易蹭）；抽屉唯一入口改六点面板顶栏「风格」按钮（视频模式不显示，与六点钮同规则），openFilmDrawer 本就关面板/顶栏菜单。引导文案同步。
 - 相册拖选不生效根因：LongPress sequenced Drag 挂 ScrollView .gesture 被滚动手势吞；且 albumScroll/albumGrid 两个 coordinateSpace 叠同一 ScrollView 互相覆盖。
 - 修法：albumGrid 坐标系移到 LazyVGrid（内容坐标，格子 frame 与落点同系不随滚动漂），拖选手势 simultaneous 挂网格手工状态机——普通模式长按 0.35s（移动>24pt 判滚动放弃本次触摸）定锚拖选，多选模式移动>12pt 直接滑动连选；拖选中 scrollDisabled 锁滚动、近边缘自动滚动保留；松手 suppressTapUntil 0.35s 防同触摸 tap 把锚点切回；下拉返回手势加 !dragSelecting 守卫。
+
+## 续批三十九（2026-12-28 拆包：13 文件，纯结构迁移）
+- Fu 批准先拆包再修下一批（4K120 砍档/缩略图首开/浅色模式/引导确认键均未动，留下一批）。只搬代码不改逻辑：逐行比对旧 9 文件 vs 新 13 文件，除文件头注释与 TextureRefiner 的 extension 包裹外零代码增删。
+- 映射：CameraTypes=原 CameraTypes+FilmStock；GlassComponents=原 GlassComponents+ContentView 通用 UI（水印控件/滑杆/水平仪直方图叠层/质感控件/风格条/样片/调色盘/编辑 TabBar）；CameraControl=CameraManager 主类+实时帧/拍照回调；VideoRecorder=原视频 extension+文件录制回调；LiveCapture=原 Live extension；FilmFilterEngine=FilmProcessor 主体+CubeLUT/CIImage；TextureRefiner=applyTexture/applySoftnessClarity/applyFilterGuard/applyOilyClean/blend 以 extension 迁出（静态核留引擎）；PhotoSaver=保存/元数据/DepthSidecar+嵌套 AppAlbum 入口；AlbumManager=AppAlbumCore/AppAlbum+相册/大图/信息卡 UI（自 EditView）；EditView=编辑页本体；CameraView=ContentView 主取景+预览层（struct 名 ContentView 不变）；AppState=状态/枚举/缓存/设置页（自 ContentView）；FilmCameraApp 不变。
+- 访问级机械调整（非逻辑）：跨文件 extension 需访问的 CameraManager/FilmProcessor/AppState 成员 private→internal，AppAlbumCore private→internal；同文件私有的 @State/相册 private 结构/保存核 private 保持不变。
+- project.pbxproj 登记 13 文件（删 ContentView/CameraManager/FilmStock/FilmProcessor 旧名）；project.yml 为目录 glob 无需改。自检：13 文件花/圆/方括号全配平、顶层声明无重复、本机无 swiftc 未编译，需云端冒烟确认。
+- tools/check_luts.py 与 bake_luts.py 的 FilmStock.swift 路径同步改 CameraTypes.swift，check_luts 实跑通过（exit 0，警告 14 条同前）。
