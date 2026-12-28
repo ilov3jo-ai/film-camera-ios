@@ -502,3 +502,12 @@
 - 近亲对开外层色相微调（只动 cube 路径生效字段 saturation/separation/warmMidHigh，不动 .cube；temperatureShift 在 cube 路径不生效故不用）：华为标准饱和 1.0→0.99（更中性德味）vs 鲜艳饱和 1.01→1.03+separation 0.7→0.78；哈苏 HNCS 饱和 1.0→0.99（更净）vs iPhone 5s 清透 warmMidHigh 0.3→0.45（中高亮更暖）；诺基亚自然（全表最弱）饱和 0.98→1.0+separation 0.25→0.38 青绿深蓝分离补量。
 - 注释修正：defaultStrength 过期注释（旧写 ×0.65/默认 0.85-0.92 实际 0.55-0.60 与表不符）改与分段映射/新分档一致；FilmFilterEngine 预览系数、步骤 9 分档、gain map 告警注释同步——默认抬高后四告警款（哈苏 HNCS/理光正片/诺基亚浓/富士 NN）与重风格默认即降级 SDR 防 EDR 放大裁切/灰偏，用户拉低强度 <=0.58 自动恢复 HDR 补偿，强性格换稳定为既定取舍、真机盯哈苏高光与诺基亚灰偏是否显形。
 - 自检：十三款默认脚本核对全在 0.78-0.92；13 个 Swift 文件花括号全配平；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传。上传清单（与续批六十五、六十六合并去重）：FilmCamera/CameraTypes.swift、FilmFilterEngine.swift（另六十五/六十六的 AlbumManager/CameraView/GlassComponents/CameraControl/LiveCapture/PhotoSaver/EditView/VideoRecorder）+ 根目录 CHANGELOG-detail.md。真机验：同多彩场景十三款连拍盲测可辨、暗光中性复拍差异可见、预览≈成片、哈苏逆光高光不死白、诺基亚暗部不脏灰、强款默认 SDR 无光晕。
+
+## 续批六十八（2026-12-29 真机六条，未构建未上传）
+1. 编辑底栏三段连块（GlassComponents/EditView）：根因 NativeEditTabBar spacing 0 且整页玻璃容器 spacing 8，相邻段必然融合。段间距改 12、整页容器融合距降 4，三段各自独立胶囊不再融合 blob；选中 morph 保留。
+2. 编辑风格缩略图灰框（GlassComponents/AppState/EditView）：生成 key 补 LUT 身份（LUT 后到必重生成，旧版失败版被钉死）；单轮部分成功改合并+重试补齐不整表替换抹垫图；渲染后 extent 归一原点再取图、失败退底图 extent；垫图/显示兜底链加编辑预览原图→固定样片，永不灰格。
+3. Live 只动两下（LiveCapture/AlbumManager）：环形帧长边 1280→960、JPEG 0.78→0.72、编码在飞 2→3 路提密度（与预览共用 CIContext 编码太慢是稀疏主因）；快照延后 1.55→1.8 秒等尾部帧入环；合成固定约 3 秒时间轴（按下±1.5 秒，首尾最近帧垫齐、中间取最近帧），时长不再随帧跨度缩水，日志记 sourceFrames/span；相册长按住播完循环、松手停，seek 完成才 play 防卡首帧。
+4. 气泡静止折射过多（GlassComponents LiquidDragBubble）：静止 regular 弱折射，只有拖动切 clear interactive 放大折射；减弱透明度静止填充同步变淡。
+5. 变焦气泡太圆（CameraView）：档宽 42→46、档间距 2→8（同底部导航段距观感）、气泡约 52×38 椭圆（不与模式气泡同长）、拖动横拉 1.32→1.18 封顶不越缘。
+6. 六点胶片面板紧凑/展开（CameraView）：点开六点/切胶片先紧凑态，只到风格条「自定义」；上拖展开全部调节+相机详情同页滚动（导入 LUT 去重只出现一次），把手下拉收回紧凑、再下拉关闭；展开态页签/相机条不再淡化。
+- 自检：13 个 Swift 文件花括号全配平（FilmFilterEngine 圆括号差为既有字符串内容）；tools/check_luts.py exit 0，14 条既有警告同前。本机无 swiftc，未构建未上传。上传清单：FilmCamera/AlbumManager.swift、AppState.swift、CameraView.swift、EditView.swift、GlassComponents.swift、LiveCapture.swift + 根目录 CHANGELOG-detail.md。真机验：编辑底栏三段分开、风格缩略图首开/切页回来不灰、Live 新拍长按约 3 秒流畅且按住循环、气泡静止文字清拖动才折射、变焦气泡椭圆档距分明、六点胶片紧凑到自定义上拖展开下拉收回。
