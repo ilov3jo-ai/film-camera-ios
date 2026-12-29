@@ -570,7 +570,7 @@ extension CameraManager {
             // 就只剩几帧；上限 5 秒防 writer 卡死挂合成，
             // 未就绪硬 append 抛 ObjC 异常的防线不变
             var waited = 0
-            while !videoInput.isReadyForMoreMediaData, waited < 1000,
+            while !videoInput.isReadyForMoreMediaData, waited < 40,
                   writer.status == .writing {
                 Thread.sleep(forTimeInterval: 0.005); waited += 1
             }
