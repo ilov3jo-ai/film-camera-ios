@@ -167,6 +167,7 @@ extension Color {
 
 @main
 struct FilmCameraApp: App {
+    @State private var showLaunch = true
     init() {
         BootLog.start()
         BootLog.write("App init")
@@ -176,6 +177,123 @@ struct FilmCameraApp: App {
         WindowGroup {
             ContentView()
                 .appAppearance()
+                .overlay {
+                    if showLaunch {
+                        LaunchAnimationView { showLaunch = false }
+                            .transition(.opacity)
+                    }
+                }
         }
+    }
+}
+
+/// 启动动画（Fu 2026-12-29 按 logo 设计）：落日半圆自地平线升起，
+/// 四条横线依次亮起，Lueur 与口号淡入，约 1.4 秒后淡出进取景。
+/// 纯代码绘制，深浅自动切换；不阻塞相机初始化（叠加层）。
+struct LaunchAnimationView: View {
+    var onFinish: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var risen = false
+    @State private var linesShown = 0
+    @State private var textShown = false
+
+    var body: some View {
+        ZStack {
+            (colorScheme == .dark ? Color.black
+             : Color(red: 0.97, green: 0.95, blue: 0.92))
+                .ignoresSafeArea()
+            VStack(spacing: 0) {
+                ZStack {
+                    SunsetMark()
+                        .fill(RadialGradient(
+                            colors: [Color(red: 1, green: 0.66, blue: 0.22),
+                                     Color.sunset,
+                                     Color(red: 0.93, green: 0.38, blue: 0.10)],
+                            center: UnitPoint(x: 0.5, y: 1.0),
+                            startRadius: 4, endRadius: 84))
+                        .overlay(
+                            SunsetMark().stroke(
+                                LinearGradient(
+                                    colors: [Color(red: 1, green: 0.86, blue: 0.58).opacity(0.85),
+                                             Color.sunset.opacity(0.15)],
+                                    startPoint: .top, endPoint: .bottom),
+                                lineWidth: 2))
+                        .shadow(color: Color.sunset.opacity(0.45),
+                                radius: 18, x: 0, y: 4)
+                        .frame(width: 118, height: 62)
+                        .offset(y: risen ? 0 : 46)
+                        .opacity(risen ? 1 : 0)
+                }
+                .frame(height: 62)
+                VStack(spacing: 9) {
+                    ForEach(0..<4, id: \.self) { i in
+                        Capsule()
+                            .fill(LinearGradient(
+                                colors: [Color(red: 1, green: 0.72, blue: 0.34),
+                                         Color.sunset],
+                                startPoint: .top, endPoint: .bottom))
+                            .frame(width: 118, height: 5)
+                            .opacity(linesShown > i ? 1 : 0)
+                            .offset(y: linesShown > i ? 0 : 6)
+                    }
+                }
+                .padding(.top, 14)
+                Text("Lueur")
+                    .font(.system(size: 40, weight: .bold))
+                    .foregroundStyle(colorScheme == .dark ? .white : .black)
+                    .padding(.top, 30)
+                    .opacity(textShown ? 1 : 0)
+                    .offset(y: textShown ? 0 : 10)
+                Capsule().fill(Color.sunset)
+                    .frame(width: 30, height: 3)
+                    .padding(.top, 12)
+                    .opacity(textShown ? 1 : 0)
+                Text("Capture the light.")
+                    .font(.subheadline)
+                    .foregroundStyle((colorScheme == .dark ? Color.white : .black)
+                        .opacity(0.55))
+                    .padding(.top, 14)
+                    .opacity(textShown ? 1 : 0)
+                Text("让每一道光，都有自己的表达。")
+                    .font(.subheadline)
+                    .foregroundStyle((colorScheme == .dark ? Color.white : .black)
+                        .opacity(0.55))
+                    .padding(.top, 6)
+                    .opacity(textShown ? 1 : 0)
+                Text("一款更懂光的相机应用")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.black.opacity(0.85))
+                    .padding(.horizontal, 16).padding(.vertical, 8)
+                    .background(Capsule().fill(Color.sunset))
+                    .padding(.top, 20)
+                    .opacity(textShown ? 1 : 0)
+            }
+            VStack {
+                Spacer()
+                Text("© 2026 Fu · Lueur")
+                    .font(.caption2)
+                    .foregroundStyle((colorScheme == .dark ? Color.white : .black)
+                        .opacity(0.35))
+                    .padding(.bottom, 28)
+                    .opacity(textShown ? 1 : 0)
+            }
+        }
+        .onAppear {
+            withAnimation(.easeOut(duration: 0.65)) { risen = true }
+            for i in 0..<4 {
+                withAnimation(.easeOut(duration: 0.3)
+                    .delay(0.45 + Double(i) * 0.12)) { linesShown = i + 1 }
+            }
+            withAnimation(.easeOut(duration: 0.5).delay(0.85)) {
+                textShown = true
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.7) {
+                withAnimation(.easeInOut(duration: 0.35)) { onFinish() }
+            }
+        }
+        .onTapGesture {
+            withAnimation(.easeInOut(duration: 0.25)) { onFinish() }
+        }
+        .accessibilityHidden(true)
     }
 }

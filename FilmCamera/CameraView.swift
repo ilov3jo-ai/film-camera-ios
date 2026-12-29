@@ -2163,8 +2163,8 @@ struct ContentView: View {
         // （同底部导航段间距观感），气泡约 52×38 椭圆，
         // 不与模式气泡同长
         let item: CGFloat = 52 * capsuleScale
-        let trackHeight: CGFloat = 54 * capsuleScale
-        let thumbHeight: CGFloat = 46 * capsuleScale
+        let trackHeight: CGFloat = 48 * capsuleScale
+        let thumbHeight: CGFloat = 40 * capsuleScale
         let spacing: CGFloat = 8, pad: CGFloat = 8
         let step = item + spacing
         let width = item * CGFloat(stops.count) + spacing * CGFloat(stops.count - 1) + pad * 2
@@ -2207,7 +2207,7 @@ struct ContentView: View {
             // 官方气泡盖文字上方折射放大（续批六十三）：
             // 宽 item+4、高 thumb，拖动横拉 1.16 后半宽
             // 26.7<首档中心 27、纵胀 42.8<轨道 48，不越缘
-            LiquidDragBubble(width: bubbleWidth, height: 36 * capsuleScale,
+            LiquidDragBubble(width: bubbleWidth, height: 38 * capsuleScale,
                              dragging: zoomDragging,
                              stretchX: 1.18)
                 .offset(x: (zoomDragX ?? restX) - bubbleWidth / 2)
@@ -3136,7 +3136,7 @@ struct ContentView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(Color.appPrimaryText)
-                    .frame(width: 36, height: 36)
+                    .frame(width: ButtonSize.compact, height: ButtonSize.compact)
                     .liquidGlass(cornerRadius: 999, interactive: true)
             }
             .accessibilityLabel("关闭面板")
@@ -3394,7 +3394,7 @@ struct ContentView: View {
                         Text(option.label)
                             .font(.headline)
                             .foregroundStyle(selected ? AppTheme.onAccent : Color.appPrimaryText)
-                            .frame(maxWidth: .infinity).padding(.vertical, 16)
+                            .frame(maxWidth: .infinity).frame(height: ButtonSize.regular)
                             .liquidGlass(cornerRadius: GlassRadius.control, interactive: true, tint: selected ? Color.sunset : nil)
                             .overlay(RoundedRectangle(cornerRadius: 16,
                                                       style: .continuous)

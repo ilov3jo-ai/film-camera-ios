@@ -880,7 +880,7 @@ extension CameraManager {
                  ISO8601DateFormatter().string(from: Date())),
             item(.commonIdentifierMake, "Apple"),
             item(.commonIdentifierModel, Self.deviceModelName()),
-            item(.commonIdentifierSoftware, "Lumen Film"),
+            item(.commonIdentifierSoftware, "Lueur"),
         ]
         if !summary.lens.isEmpty {
             let parts = [
@@ -945,7 +945,7 @@ extension CameraManager {
             kCGImagePropertyTIFFMake as String: "Apple",
             kCGImagePropertyTIFFModel as String:
                 Self.deviceModelName(),
-            kCGImagePropertyTIFFSoftware as String: "Lumen Film",
+            kCGImagePropertyTIFFSoftware as String: "Lueur",
             kCGImagePropertyTIFFDateTime as String: stamp,
         ]
         var exif: [String: Any] = [

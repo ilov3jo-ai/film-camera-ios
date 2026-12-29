@@ -100,6 +100,12 @@ enum ButtonSize {
     static let primary: CGFloat = 52
     /// 图标按钮统一热区（视觉可小于热区，左右必须一致）
     static let hit: CGFloat = 44
+    /// 胶囊选择器统一（变焦/模式/编辑导航同类同尺寸）
+    static let capsuleTrack: CGFloat = 48
+    static let capsuleBubble: CGFloat = 38
+    /// 主操作胶囊统一高（保存/取消/导出/删除）
+    static let capsuleHeight: CGFloat = 38
+    static let capsuleWidth: CGFloat = 68
 }
 
 // MARK: - 统一点选过渡动画（选中态/菜单/预设共用一套手感）
@@ -684,7 +690,7 @@ struct MarkPreviewOverlay: View, Equatable {
                 VStack(alignment: adj.markPosition.uiIsLeft ? .leading : .trailing,
                        spacing: 2) {
                     if adj.markStyle.uiShowsWatermark {
-                        Text("Lumen Film")
+                        Text("Lueur")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(Color.appPrimaryText.opacity(0.88))
                             .shadow(color: .black.opacity(0.45), radius: 3)
@@ -928,7 +934,7 @@ struct TextureControlsView: View, Equatable {
                     }
                     .foregroundStyle(isActive(style) ? .black : Color.appPrimaryText)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 44)
+                    .frame(height: ButtonSize.regular)
                     .background(adj.texture == style && !isActive(style)
                                 ? Color.appFill.opacity(0.18) : Color.clear,
                                 in: Capsule())
@@ -1583,7 +1589,7 @@ struct CameraSampleSheet: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(Color.appPrimaryText)
-                    .frame(width: 36, height: 36)
+                    .frame(width: ButtonSize.compact, height: ButtonSize.compact)
                     .liquidGlass(cornerRadius: 999, interactive: true)
             }
             .accessibilityLabel("关闭样片")
@@ -2120,13 +2126,13 @@ struct NativeEditTabBar: View, Equatable {
             // 轨道透明玻璃（续批七十四）：旧黑 0.22 实底
             // 在浅色编辑页成不透明灰胶囊；改极淡填充+
             // 气泡透明液态玻璃，选中橙字清晰
-            Capsule().fill(AppTheme.fill.opacity(0.10))
+            Capsule().fill(AppTheme.trackBacking)
                 .overlay(Capsule().strokeBorder(
-                    AppTheme.stroke, lineWidth: 1))
+                    AppTheme.trackStroke, lineWidth: 1))
                 .frame(width: width, height: 48)
             LiquidDragBubble(width: bubbleWidth, height: 38,
                              dragging: dragging, stretchX: 1.08,
-                             backingOpacity: 0.0)
+                             backingOpacity: 0.20)
                 .offset(x: (dragX ?? centers[current]) - bubbleWidth / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(tabs.enumerated()), id: \.offset) { i, tab in

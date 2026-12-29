@@ -722,13 +722,13 @@ final class CameraManager: NSObject, ObservableObject {
                         self.sessionQueue.async { self.configure() }
                     } else {
                         self.state = .denied
-                        self.errorMessage = "需要相机权限才能拍摄，请在系统设置里允许「Lumen Film」使用相机"
+                        self.errorMessage = "需要相机权限才能拍摄，请在系统设置里允许「Lueur」使用相机"
                     }
                 }
             }
         default:
             state = .denied
-            errorMessage = "相机权限未开启，请在系统设置里允许「Lumen Film」使用相机"
+            errorMessage = "相机权限未开启，请在系统设置里允许「Lueur」使用相机"
         }
     }
 

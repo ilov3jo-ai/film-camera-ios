@@ -21,7 +21,7 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>CFBundleDisplayName</key>
-	<string>Lumen Film</string>
+	<string>Lueur</string>
 	<key>NSCameraUsageDescription</key>
 	<string>需要使用相机拍摄照片、Live Photo 和视频</string>
 	<key>NSPhotoLibraryUsageDescription</key>

@@ -1909,7 +1909,7 @@ final class FilmProcessor {
 
         var lines: [(text: NSString, attrs: [NSAttributedString.Key: Any])] = []
         if style.showsWatermark {
-            lines.append(("Lumen Film", [
+            lines.append(("Lueur", [
                 .font: UIFont.systemFont(ofSize: fontSize, weight: .semibold),
                 .foregroundColor: UIColor.white.withAlphaComponent(0.88),
                 .shadow: shadow]))

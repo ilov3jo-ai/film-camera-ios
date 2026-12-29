@@ -206,7 +206,7 @@ struct EditView: View {
                     // 取消/保存独立行，与图片错开不压图
                     topBar
                         .zIndex(20)
-                        .frame(height: 46)
+                        .frame(height: ButtonSize.regular)
                         .padding(.horizontal, 4)
                         .padding(.top, imageTopOffset)
                     preview(height: previewHeight)
@@ -293,7 +293,7 @@ struct EditView: View {
                     Text(showsPalette && panelTab == .style ? "返回" : "取消")
                         .font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
                         .lineLimit(1)
-                        .frame(width: 68, height: 38)
+                        .frame(width: ButtonSize.capsuleWidth, height: ButtonSize.capsuleHeight)
                         .contentShape(Capsule())
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
@@ -308,14 +308,14 @@ struct EditView: View {
                                 .lineLimit(1)
                         }
                     }
-                    .frame(width: 68, height: 38)
+                    .frame(width: ButtonSize.capsuleWidth, height: ButtonSize.capsuleHeight)
                     .contentShape(Capsule())
                     .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
                 }
                 .disabled(isSaving)
             }
         }
-        .frame(height: 46)
+        .frame(height: ButtonSize.regular)
         .padding(.horizontal, 10)
         // 标题/保存态平滑过渡，按钮位置不动
         .animation(.tapSelect, value: showsPalette)
@@ -549,11 +549,9 @@ struct EditView: View {
             paramRow("饱和", value: $adj.saturation, range: 0...2,
                      format: { String(format: "%.2f", $0) },
                      resetValue: 1)
-            Divider().overlay(AppTheme.stroke).padding(.vertical, 3)
-            paramRow("Halation", value: $adj.halation, range: 0...1, format: percent, resetValue: 0.12)
+            paramRow("光晕", value: $adj.halation, range: 0...1, format: percent, resetValue: 0.12)
             paramRow("暗角", value: $adj.vignette, range: 0...1, format: percent, resetValue: stock.vignette)
             paramRow("漏光", value: $adj.lightLeak, range: 0...1, format: percent, resetValue: 0)
-            Divider().overlay(AppTheme.stroke).padding(.vertical, 3)
             Button {
                 let keepAperture = adj.aperture
                 adj = FilmAdjustments()

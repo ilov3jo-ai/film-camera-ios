@@ -514,6 +514,8 @@ struct SettingsView: View {
     @Environment(\.colorScheme) var colorScheme
     @State var cacheMessage: String?
     @State var showVersionNotes = false
+    /// 设置卡片展开状态：默认只展开外观，其余折叠（Fu 2026-12-29）
+    @State var expandedCards: Set<String> = ["外观"]
     // 权限开关与系统授权状态同步（进设置页/从系统设置回来时刷新）
     @State var photoStatus: PHAuthorizationStatus = PhotoSaver.authorizationStatus
     @State var locationStatus: CLAuthorizationStatus = .notDetermined
@@ -588,13 +590,15 @@ struct SettingsView: View {
 
                     ScrollView {
                         VStack(spacing: 16) {
+                            brandHeader
+                                .padding(18)
+                                .frame(maxWidth: .infinity)
+                                .liquidGlass(cornerRadius: GlassRadius.large)
                             appearanceSettingsCard
                             viewfinderSettingsCard
                             markSettingsCard
                             permissionSettingsCard
                             shootingSettingsCard
-                            soundSettingsCard
-                            generalSettingsCard
                             aboutSettingsCard
                         }
                         .padding(.horizontal, 16).padding(.bottom, 28)
@@ -641,7 +645,7 @@ struct SettingsView: View {
                 if photoStatus == .denied || photoStatus == .restricted {
                     permissionAlert = PermissionAlert(
                         title: "相册权限未开启",
-                        message: "没有相册权限，照片没法保存到系统相册。请在系统设置里允许 Lumen Film 访问照片。")
+                        message: "没有相册权限，照片没法保存到系统相册。请在系统设置里允许 Lueur 访问照片。")
                 }
             }
         } else if photoAuthorized {
@@ -664,7 +668,7 @@ struct SettingsView: View {
                     location = false
                     permissionAlert = PermissionAlert(
                         title: "位置权限未开启",
-                        message: "没有位置权限，照片没法记录拍摄地点。请在系统设置里允许 Lumen Film 使用位置。")
+                        message: "没有位置权限，照片没法记录拍摄地点。请在系统设置里允许 Lueur 使用位置。")
                 default:
                     break
                 }
@@ -715,7 +719,7 @@ struct SettingsView: View {
                                 .lineLimit(1).minimumScaleFactor(0.8)
                         }
                         .foregroundStyle(selected ? AppTheme.onAccent : primaryText)
-                        .frame(maxWidth: .infinity).padding(.vertical, 10)
+                        .frame(maxWidth: .infinity).padding(.vertical, 4)
                         .liquidGlass(cornerRadius: 999, interactive: true, tint: selected ? Color.sunset : nil)
                         .contentShape(Capsule())
                         .scaleEffect(selected ? 1.03 : 1)
@@ -772,18 +776,89 @@ struct SettingsView: View {
             Text("保留设置关：每次打开回到默认格式/像素/影调开关")
                 .font(.caption2).foregroundStyle(primaryText.opacity(0.5))
                 .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    var soundSettingsCard: some View {
-        card("声音与触感") {
             toggleRow("快门声音", "speaker.wave.2.fill", $sound)
             toggleRow("触感反馈", "iphone.radiowaves.left.and.right", $haptics)
         }
     }
 
-    var generalSettingsCard: some View {
-        card("通用") {
+
+    /// 品牌卡（关于页头图）：落日标志 + Lueur + 口号 + 定位胶囊，
+    /// 按品牌卡比例系统排版，浅色/深色自适应（AppState.swift）。
+    var brandHeader: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(primaryText.opacity(0.06))
+                VStack(spacing: 4) {
+                    SunsetMark()
+                        .fill(RadialGradient(colors: [Color(red: 1, green: 0.66, blue: 0.22),
+                                                      Color.sunset,
+                                                      Color(red: 0.93, green: 0.38, blue: 0.10)],
+                                             center: UnitPoint(x: 0.5, y: 1.0),
+                                             startRadius: 2, endRadius: 30))
+                        .overlay(
+                            // 玻璃高光：沿半圆上缘的暖金描边光，不做中心光斑（防发灰）
+                            SunsetMark()
+                                .stroke(LinearGradient(colors: [Color(red: 1, green: 0.86, blue: 0.58).opacity(0.85),
+                                                                Color.sunset.opacity(0.15)],
+                                                       startPoint: .top, endPoint: .bottom),
+                                        lineWidth: 1.4)
+                        )
+                        .shadow(color: Color.sunset.opacity(0.38), radius: 6, x: 0, y: 1)
+                        .frame(width: 42, height: 22)
+                    VStack(spacing: 3) {
+                        ForEach(0..<4, id: \.self) { _ in
+                            Capsule().fill(LinearGradient(colors: [Color(red: 1, green: 0.72, blue: 0.34), Color.sunset],
+                                                          startPoint: .top, endPoint: .bottom))
+                                .frame(width: 42, height: 2)
+                        }
+                    }
+                }
+            }
+            .frame(width: 68, height: 68)
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(primaryText.opacity(0.10), lineWidth: 1))
+            Text("Lueur")
+                .font(.system(size: 24, weight: .bold))
+                .foregroundStyle(primaryText)
+                .padding(.top, 10)
+            Capsule().fill(Color.sunset).frame(width: 22, height: 3)
+                .padding(.top, 8)
+            Text("Capture the light.")
+                .font(.subheadline).foregroundStyle(primaryText.opacity(0.62))
+                .padding(.top, 10)
+            Text("让每一道光，都有自己的表达。")
+                .font(.subheadline).foregroundStyle(primaryText.opacity(0.62))
+                .padding(.top, 5)
+            Text("一款更懂光的相机应用")
+                .font(.caption.bold()).foregroundStyle(Color.black.opacity(0.85))
+                .padding(.horizontal, 14).padding(.vertical, 7)
+                .background(Capsule().fill(Color.sunset))
+                .padding(.top, 12)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 10)
+    }
+
+    var aboutSettingsCard: some View {
+        card("关于") {
+            HStack {
+                Label("Lueur", systemImage: "camera.aperture")
+                    .foregroundStyle(primaryText)
+                Spacer()
+                Text(versionText)
+                    .font(.subheadline).foregroundStyle(primaryText.opacity(0.6))
+            }
+            HStack {
+                Label("作者", systemImage: "person.fill")
+                    .foregroundStyle(primaryText)
+                Spacer()
+                Text("Fu × Muse")
+                    .font(.subheadline).foregroundStyle(primaryText.opacity(0.6))
+            }
+            buttonRow("版本更新", "arrow.down.circle") {
+                withAnimation(.pageSpring) { showVersionNotes = true }
+            }
             buttonRow("重看新手引导", "questionmark.circle") {
                 onRewatchGuide()
             }
@@ -801,29 +876,7 @@ struct SettingsView: View {
                     .font(.caption2).foregroundStyle(primaryText.opacity(0.55))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-        }
-    }
-
-    var aboutSettingsCard: some View {
-        card("关于") {
-            HStack {
-                Label("Lumen Film", systemImage: "camera.aperture")
-                    .foregroundStyle(primaryText)
-                Spacer()
-                Text(versionText)
-                    .font(.subheadline).foregroundStyle(primaryText.opacity(0.6))
-            }
-            HStack {
-                Label("作者", systemImage: "person.fill")
-                    .foregroundStyle(primaryText)
-                Spacer()
-                Text("Fu × Muse")
-                    .font(.subheadline).foregroundStyle(primaryText.opacity(0.6))
-            }
-            buttonRow("版本更新", "arrow.down.circle") {
-                withAnimation(.pageSpring) { showVersionNotes = true }
-            }
-            Text("Lumen Film 是一款胶片模拟相机：诺基亚 808、哈苏 X2D、iPhone 5s、理光 GR、富士经典、华为 P9 徕卡，自然不锐化、油润直出，支持 RAW 双存与导入 LUT。\n\n© 2026 Fu · Lumen Film，保留所有权利。")
+            Text("Lueur 是一款更懂光的胶片模拟相机：诺基亚 808、哈苏 X2D、iPhone 5s、理光 GR、富士经典、华为 P9 徕卡，自然不锐化、油润直出，支持 RAW 双存与导入 LUT。\n\n内置风格为独立创作的色彩模拟，与各相机、镜头及胶片品牌无关。\n© 2026 Fu · Lueur，保留所有权利。")
                 .font(.caption2).foregroundStyle(primaryText.opacity(0.5))
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -831,9 +884,31 @@ struct SettingsView: View {
 
     func card<Content: View>(_ title: String,
                                      @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 13) {
-            Text(title).font(.subheadline.bold()).foregroundStyle(primaryText.opacity(0.85))
-            content()
+        let expanded = expandedCards.contains(title)
+        return VStack(alignment: .leading, spacing: 13) {
+            Button {
+                withAnimation(.pageSpring) {
+                    if expanded { expandedCards.remove(title) }
+                    else { expandedCards.insert(title) }
+                }
+                Haptics.impact(.light)
+            } label: {
+                HStack {
+                    Text(title).font(.subheadline.bold())
+                        .foregroundStyle(primaryText.opacity(0.85))
+                    Spacer()
+                    Image(systemName: "chevron.down")
+                        .font(.caption.bold())
+                        .foregroundStyle(primaryText.opacity(0.45))
+                        .rotationEffect(.degrees(expanded ? 0 : -90))
+                }
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("\(title)设置")
+            .accessibilityValue(expanded ? "已展开" : "已折叠")
+            if expanded {
+                content()
+            }
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -993,5 +1068,19 @@ struct VersionNotesView: View {
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .liquidGlass(cornerRadius: GlassRadius.large)
+    }
+}
+
+
+/// 落日半圆标志（品牌卡/关于页）：上半圆，落日橙渐变。
+struct SunsetMark: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.addArc(center: CGPoint(x: rect.midX, y: rect.maxY),
+                    radius: rect.width / 2,
+                    startAngle: .degrees(180), endAngle: .degrees(0),
+                    clockwise: false)
+        path.closeSubpath()
+        return path
     }
 }

@@ -675,7 +675,7 @@ enum PhotoSaver {
                 tiff[kCGImagePropertyTIFFModel] = deviceModelName()
             }
             if tiff[kCGImagePropertyTIFFSoftware] == nil {
-                tiff[kCGImagePropertyTIFFSoftware] = "Lumen Film"
+                tiff[kCGImagePropertyTIFFSoftware] = "Lueur"
             }
             if exif[kCGImagePropertyExifLensModel] != nil,
                exif[kCGImagePropertyExifLensMake] == nil {

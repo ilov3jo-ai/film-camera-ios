@@ -713,7 +713,7 @@ struct AlbumView: View {
                 } label: {
                     Text("取消").font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
                         .lineLimit(1)
-                        .frame(width: 64, height: 38)
+                        .frame(width: ButtonSize.capsuleWidth, height: ButtonSize.capsuleHeight)
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
                 .disabled(isExportingBatch)
@@ -745,7 +745,7 @@ struct AlbumView: View {
                 } label: {
                     Image(systemName: "xmark")
                         .appIcon(size: AppIcon.small).foregroundStyle(Color.appPrimaryText)
-                        .frame(width: 38, height: 38)
+                        .frame(width: ButtonSize.compact, height: ButtonSize.compact)
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
                 .accessibilityLabel("关闭相册")
@@ -767,7 +767,7 @@ struct AlbumView: View {
                                 .foregroundStyle(Color.appPrimaryText)
                         }
                     }
-                    .frame(width: 38, height: 38)
+                    .frame(width: ButtonSize.compact, height: ButtonSize.compact)
                     .liquidGlass(cornerRadius: 999, interactive: true)
                 }
                 .disabled(isImporting)
@@ -778,7 +778,7 @@ struct AlbumView: View {
                 } label: {
                     Text("选择").font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
                         .lineLimit(1)
-                        .frame(width: 64, height: 38)
+                        .frame(width: ButtonSize.capsuleWidth, height: ButtonSize.capsuleHeight)
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
                 .disabled(isLoading || items.isEmpty)
@@ -799,7 +799,7 @@ struct AlbumView: View {
         } label: {
             Label("删除", systemImage: "trash")
                 .font(.headline).foregroundStyle(.red)
-                .frame(maxWidth: .infinity).frame(height: 50)
+                .frame(maxWidth: .infinity).frame(height: ButtonSize.regular)
                 .liquidGlass(cornerRadius: 999, interactive: true)
         }
         .disabled(isExportingBatch || selectedPaths.isEmpty)
@@ -826,7 +826,7 @@ struct AlbumView: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 50)
+            .frame(height: ButtonSize.regular)
             .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
         }
         .disabled(isExportingBatch || selectedPaths.isEmpty)
@@ -1913,7 +1913,7 @@ private struct PhotoViewerView: View {
                     Image(systemName: "chevron.left")
                         .appIcon(size: 16)
                         .foregroundStyle(Color.appPrimaryText)
-                        .frame(width: 40, height: 40)
+                        .frame(width: ButtonSize.compact, height: ButtonSize.compact)
                         .liquidGlass(cornerRadius: 999, interactive: true)
                         // 热区 44 全圆（旧版仅字形可点，单点
                         // 圆圈边缘落到图片手势上无反应）
@@ -1928,7 +1928,7 @@ private struct PhotoViewerView: View {
                     Image(systemName: "info.circle")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(Color.appPrimaryText)
-                        .frame(width: 40, height: 40)
+                        .frame(width: ButtonSize.compact, height: ButtonSize.compact)
                         .liquidGlass(cornerRadius: 999, interactive: true)
                         // 热区 44 全圆（旧版仅字形可点，单点
                         // 圆圈边缘落到图片手势上无反应）
@@ -1944,7 +1944,7 @@ private struct PhotoViewerView: View {
                     Image(systemName: "trash")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.red)
-                        .frame(width: 40, height: 40)
+                        .frame(width: ButtonSize.compact, height: ButtonSize.compact)
                         .liquidGlass(cornerRadius: 999, interactive: true)
                         // 热区 44 全圆（旧版仅字形可点，单点
                         // 圆圈边缘落到图片手势上无反应）
