@@ -33,7 +33,7 @@ enum LumenConstants {
     /// 高侵略性预设（理光正片/诺基亚浓郁）乘 0.9，
     /// 取景框里即可分辨机型；成片仍满档（续批六十七，
     /// 旧 0.8/0.75 叠低默认把差异压到肉眼难辨）
-    static let previewStrengthFactor: Double = 0.95
+    static let previewStrengthFactor: Double = 1.0
     static let previewAggressiveStrengthFactor: Double = 0.9
     /// 预览暗部去色度下限（续批六十一）：所有机型预览
     /// 进 LUT 前至少此量，暗光彩噪/阴影脏色先掐掉；

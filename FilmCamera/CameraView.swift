@@ -2347,6 +2347,7 @@ struct ContentView: View {
                     } else if captureMode == .live {
                         // Live 橙圈快门（Fu 构思）：点按照片长按 Live
                         Circle().fill(.white).frame(width: 64, height: 64)
+                            .scaleEffect(shutterPressed ? 0.88 : 1)
                             .overlay(Circle().strokeBorder(
                                 Color.sunset, lineWidth: 5)
                                 .frame(width: 64, height: 64))
@@ -2355,7 +2356,7 @@ struct ContentView: View {
                     }
                 }
                 .frame(width: 76, height: 76, alignment: .center) // 续批七十：与外环同径同心
-                .scaleEffect(shutterPressed ? 0.92 : 1)
+                .scaleEffect(shutterPressed && captureMode != .live ? 0.92 : 1)
                 .animation(.spring(response: 0.18,
                                    dampingFraction: 0.7),
                            value: shutterPressed)

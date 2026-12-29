@@ -147,6 +147,18 @@ extension CameraManager {
         }
         isLiveSynthesizing = true
         isCapturing = true
+        // 看门狗（1.1.0）：合成回调若挂住，10 秒强制解锁，
+        // 绝不锁死模式；静图由超时路径保存
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self, self.isLiveSynthesizing else { return }
+            BootLog.write("live synthesize watchdog unlock")
+            self.liveRingGateLock.lock()
+            self.liveSynthesizingGate = false
+            self.liveRingGateLock.unlock()
+            self.isLiveSynthesizing = false
+            self.isCapturing = false
+            self.onVideoMessage?("Live 合成超时，已解锁")
+        }
         BootLog.write("live capture begin")
         // 不在按下时关环形门控（GPT 审查 P0）：后 1.5 秒
         // 帧还要进环形缓冲，门控改到快照冻结后、合成前
