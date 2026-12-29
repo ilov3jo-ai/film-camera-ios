@@ -382,12 +382,16 @@ struct LiquidDragBubble: View {
                     .overlay(Capsule().strokeBorder(
                         Color.white.opacity(0.35), lineWidth: 1))
             } else if #available(iOS 26.0, *) {
-                // 三导航同一组件同材质：静止与拖动恒
-                // clear interactive 透明玻璃，不切 regular
-                // 毛玻璃（编辑导航静止发雾根源），无黑垫底/
-                // 封边渐变层，文字在气泡上方不被盖
-                Color.clear
-                    .glassEffect(.clear.interactive(), in: Capsule())
+                // 隔离折射采样源：气泡自带独立
+                // GlassEffectContainer，与整屏容器
+                // (CameraView 根 liquidGlassContainer)
+                // 分组，玻璃只采气泡下纯背景，不再把
+                // 同组文字层卷进边缘折射(上下透字根源)
+                GlassEffectContainer(spacing: 0) {
+                    Color.clear
+                        .glassEffect(.clear.interactive(),
+                                     in: Capsule())
+                }
             } else {
                 Capsule().fill(Color.white.opacity(0.10))
                     .overlay(Capsule().strokeBorder(
@@ -397,7 +401,7 @@ struct LiquidDragBubble: View {
         }
         .frame(width: width, height: height)
         .scaleEffect(x: stretched ? stretchX : 1,
-                     y: stretched ? 1.06 : 1)
+                     y: stretched ? 1.02 : 1)
         .onChange(of: dragging) { _, now in
             withAnimation(.spring(response: 0.35,
                                   dampingFraction: 0.62)) {
@@ -2104,8 +2108,8 @@ struct NativeEditTabBar: View, Equatable {
                 .overlay(Capsule().strokeBorder(
                     AppTheme.trackStroke, lineWidth: 1))
                 .frame(width: width, height: 48)
-            LiquidDragBubble(width: bubbleWidth, height: 42,
-                             dragging: dragging, stretchX: 1.08)
+            LiquidDragBubble(width: bubbleWidth, height: 38,
+                             dragging: dragging, stretchX: 1.05)
                 .offset(x: (dragX ?? centers[current]) - bubbleWidth / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(tabs.enumerated()), id: \.offset) { i, tab in
@@ -2121,7 +2125,8 @@ struct NativeEditTabBar: View, Equatable {
                 }
             }
             .padding(pad)
-            // 文字层提至气泡上方不参与折射去倒影
+            // 文字独立合成层+提至气泡上方，不进折射源
+            .compositingGroup()
             .zIndex(2)
             .allowsHitTesting(false)
         }

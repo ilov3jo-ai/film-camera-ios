@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 import ImageIO
 import Photos
 import CoreLocation
+import CoreHaptics
 
 // 全局状态/枚举/设置页（拆包：自 ContentView.swift 纯结构迁移，逻辑不变）
 
@@ -122,20 +123,85 @@ enum Haptics {
     /// heavy impact 且 prepare 后立刻 impact，引擎冷启动
     /// 时首震被吞（Fu 真机无震）；现通知路常驻 generator
     /// 并行兜底，进 Live 已 prime 预热（见 CameraView）。
+    // Core Haptics 引擎（爸爸转发排查第 2 类）：UIFeedback
+    // 在录音会话下会被系统抑制（已在 VideoRecorder 显式
+    // setAllowHaptics...true），引擎路再兜一层。supports
+    // 检查、stopped/reset 自动重启、前台 prime 时启动。
+    private static var hapticEngine: CHHapticEngine?
+    private static var lastLivePressAt: TimeInterval = 0
+    static func startEngineIfNeeded() {
+        guard CHHapticEngine.capabilitiesForHardware()
+            .supportsHaptics else { return }
+        if hapticEngine == nil {
+            guard let engine = try? CHHapticEngine() else { return }
+            engine.playsHapticsOnly = true
+            engine.stoppedHandler = { _ in
+                DispatchQueue.main.async { hapticEngine = nil }
+            }
+            engine.resetHandler = { [weak engine] in
+                try? engine?.start()
+            }
+            hapticEngine = engine
+        }
+        try? hapticEngine?.start()
+    }
+    private static func engineTransient(intensity: Float,
+                                        sharpness: Float) {
+        startEngineIfNeeded()
+        guard let engine = hapticEngine else { return }
+        let event = CHHapticEvent(
+            eventType: .hapticTransient,
+            parameters: [
+                CHHapticEventParameter(
+                    parameterID: .hapticIntensity, value: intensity),
+                CHHapticEventParameter(
+                    parameterID: .hapticSharpness, value: sharpness)
+            ], relativeTime: 0)
+        guard let pattern = try? CHHapticPattern(
+            events: [event], parameters: []),
+              let player = try? engine.makePlayer(with: pattern)
+        else { return }
+        try? player.start(atTime: CHHapticTimeImmediate)
+    }
     static func livePress() {
         guard enabled else { return }
         guard Thread.isMainThread else {
             DispatchQueue.main.async { livePress() }
             return
         }
+        // 防抖：按下手势与 captureLivePhoto 入口各发一次，
+        // 0.3 秒内只认第一次，防连续触发被系统丢弃
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastLivePressAt > 0.3 else { return }
+        lastLivePressAt = now
+        engineTransient(intensity: 1.0, sharpness: 0.7)
         heavyGenerator.impactOccurred(intensity: 1.0)
         notificationGenerator.notificationOccurred(.success)
         heavyGenerator.prepare()
         notificationGenerator.prepare()
     }
+    /// 相册 Live 播放震（爸爸转发排查第 2 类）：与相机
+    /// livePress 分离防抖——相机 0.3 秒共享防抖会把相册
+    /// 首击/重播吞掉；相册只防同一次长按重复进 startLive
+    /// 的 0.15 秒窗，连续点按重播每下都震。
+    private static var lastLivePlayAt: TimeInterval = 0
+    static func livePlay() {
+        guard enabled else { return }
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { livePlay() }
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastLivePlayAt > 0.15 else { return }
+        lastLivePlayAt = now
+        engineTransient(intensity: 0.9, sharpness: 0.6)
+        mediumGenerator.impactOccurred(intensity: 1.0)
+        mediumGenerator.prepare()
+    }
     static func primeLive() {
         guard enabled else { return }
         if Thread.isMainThread {
+            startEngineIfNeeded()
             heavyGenerator.prepare()
             mediumGenerator.prepare()
             notificationGenerator.prepare()

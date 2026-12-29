@@ -89,6 +89,10 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var previewAspect: CGFloat = 0.75
     /// 当前像素档位（默认 24MP，不默认满血 48MP 以免卡顿/占空间）
     @Published var resolution: PhotoResolution = .mp24
+    /// 顶栏显示的实际生效像素档（切镜头当帧乐观发布，
+    /// 会话重配后由 applyPhotoTier 校正）：偏好 48 切
+    /// 超广角实际降档时顶栏立即跟随，不再恒显偏好档
+    @Published var displayResolution: PhotoResolution = .mp24
     @Published var isSwitchingResolution = false
     /// 当前摄像头最高可达像素（前置通常 12MP，UI 据此置灰不可用档位）
     @Published var availableMaxMP: Double = 48
@@ -1114,6 +1118,11 @@ final class CameraManager: NSObject, ObservableObject {
                 to: device, photoOutput: photoOutput,
                 resolution: tier) {
                 actualPhotoTier = tier
+                DispatchQueue.main.async {
+                    if self.displayResolution != tier {
+                        self.displayResolution = tier
+                    }
+                }
                 publishFrameState()
                 BootLog.write("photoTier reason=\(reason) device=\(device.deviceType.rawValue) pos=\(device.position.rawValue) pref=\(queueResolution.label) cap=\(cap.label) actual=\(tier.label) dim=\(dim.width)x\(dim.height)")
                 return tier
@@ -1652,21 +1661,50 @@ final class CameraManager: NSObject, ObservableObject {
     func switchCamera() {
         guard !isSwitchingLens, !isRecording else { return }
         isSwitchingLens = true
+        // 乐观更新（主线程当帧）：顶栏/变焦胶囊先跟
+        // 翻转手势走，不等会话重配完才异步回写；
+        // 失败回滚到翻转前状态
+        let prevPosition = position
+        let prevUltraWide = isUltraWideActive
+        let prevZoom = zoom
+        let prevDisplayResolution = displayResolution
+        let optimisticPosition: AVCaptureDevice.Position =
+            prevPosition == .back ? .front : .back
+        if Thread.isMainThread {
+            position = optimisticPosition
+            isUltraWideActive = false
+            pendingZoomPublish?.cancel(); pendingZoomPublish = nil
+            lastZoomPublishAt = Date().timeIntervalSince1970
+            zoom = 1.0
+            displayResolution = PhotoResolution(
+                rawValue: min(resolution.rawValue,
+                              optimisticPosition == .front
+                                ? PhotoResolution.mp24.rawValue
+                                : PhotoResolution.mp48.rawValue))
+                ?? resolution
+        }
         sessionQueue.async {
             defer { self.isSwitchingLens = false }
             let newPosition: AVCaptureDevice.Position = self.currentPosition == .back ? .front : .back
-            guard let newDevice = Self.bestDevice(position: newPosition) else { return }
-            if self.replaceInput(with: newDevice, position: newPosition) {
-                self.currentUltraWide = false
-                self.lastZoomApplied = 0
+            guard let newDevice = Self.bestDevice(position: newPosition),
+                  self.replaceInput(with: newDevice, position: newPosition) else {
                 DispatchQueue.main.async {
-                    self.position = newPosition
-                    self.isUltraWideActive = false
-                    self.zoom = 1.0
+                    self.position = prevPosition
+                    self.isUltraWideActive = prevUltraWide
+                    self.zoom = prevZoom
+                    self.displayResolution = prevDisplayResolution
                 }
-                if newPosition == .front {
-                    self.setZoom(self.frontWide ? 1.0 : 1.31)
-                }
+                return
+            }
+            self.currentUltraWide = false
+            self.lastZoomApplied = 0
+            DispatchQueue.main.async {
+                self.position = newPosition
+                self.isUltraWideActive = false
+                self.zoom = 1.0
+            }
+            if newPosition == .front {
+                self.setZoom(self.frontWide ? 1.0 : 1.31)
             }
         }
     }
@@ -1725,17 +1763,47 @@ final class CameraManager: NSObject, ObservableObject {
     /// 按显示倍率变焦（变焦胶囊 .5/1×/2/5 与捏合共用，原生手感）：
     /// <.8 切超广角镜头，>=.8 切回主摄再变焦；无超广角时最低 1×。
     /// 镜头切换中丢弃重复请求，防捏合反复重配卡顿/闪退。
-    func setDisplayZoom(_ target: CGFloat) {
+    func setDisplayZoom(_ target: CGFloat,
+                        optimisticZoom: Bool = true) {
         guard state == .running else { return }
         let clampedTarget = min(max(target, hasUltraWide && position == .back ? 0.5 : 1.0), 10)
         let wantUltraWide = clampedTarget < 0.8 && position == .back && hasUltraWide
+        let wasUltraWide = isUltraWideActive
         // 录制中禁换物理镜头（样本尺寸突变会让 writer/
         // movie 管线异常）；同镜头 1/2/5x 变焦照常
-        if isRecording, wantUltraWide != isUltraWideActive {
+        if isRecording, wantUltraWide != wasUltraWide {
             BootLog.write("setDisplayZoom lens switch blocked while recording target=\(clampedTarget)")
             return
         }
-        if wantUltraWide == isUltraWideActive {
+        if wantUltraWide != wasUltraWide, isSwitchingLens { return }
+        // 乐观更新（主线程当帧）：顶栏像素档/镜头态/倍率
+        // 先跟手势走，不等会话队列 replaceInput 重配完
+        // 才异步回写（旧版顶栏慢半拍根源）；实际档随后
+        // 由 applyPhotoTier 校正，换镜头失败回滚。
+        // 离散切档绕过 publishZoom 的 30Hz 合并节流。
+        let prevDisplayResolution = displayResolution
+        let prevZoom = zoom
+        let optimisticTier = PhotoResolution(
+            rawValue: min(resolution.rawValue,
+                          wantUltraWide ? PhotoResolution.mp24.rawValue
+                                        : PhotoResolution.mp48.rawValue))
+            ?? resolution
+        if Thread.isMainThread {
+            if isUltraWideActive != wantUltraWide {
+                isUltraWideActive = wantUltraWide
+            }
+            if displayResolution != optimisticTier {
+                displayResolution = optimisticTier
+            }
+            // 捏合连续变焦（optimisticZoom=false）仍走
+            // 30Hz 合并发布防整页高频重算；离散切档当帧发
+            if optimisticZoom {
+                pendingZoomPublish?.cancel(); pendingZoomPublish = nil
+                lastZoomPublishAt = Date().timeIntervalSince1970
+                if zoom != clampedTarget { zoom = clampedTarget }
+            }
+        }
+        if wantUltraWide == wasUltraWide {
             // 同镜头 1/2/5x 不换输入，但像素档可能已被
             // 视频 format/上一镜头回退冲成 12MP：先在会话
             // 队列核对尺寸、脱节即重申（FIFO 在 setZoom
@@ -1757,10 +1825,9 @@ final class CameraManager: NSObject, ObservableObject {
                     self.updateMaxPhotoText()
                 }
             }
-            setZoom(isUltraWideActive ? clampedTarget / 0.5 : clampedTarget)
+            setZoom(wasUltraWide ? clampedTarget / 0.5 : clampedTarget)
             return
         }
-        guard !isSwitchingLens else { return }
         isSwitchingLens = true
         BootLog.verbose("setDisplayZoom \(clampedTarget) ultraWide=\(wantUltraWide)")
         sessionQueue.async {
@@ -1769,7 +1836,15 @@ final class CameraManager: NSObject, ObservableObject {
                 ? Self.device(type: .builtInUltraWideCamera, position: .back)
                 : Self.bestDevice(position: .back)
             guard let newDevice,
-                  self.replaceInput(with: newDevice, position: .back) else { return }
+                  self.replaceInput(with: newDevice, position: .back) else {
+                // 换镜头失败：回滚乐观发布的顶栏/倍率状态
+                DispatchQueue.main.async {
+                    self.isUltraWideActive = wasUltraWide
+                    self.displayResolution = prevDisplayResolution
+                    self.zoom = prevZoom
+                }
+                return
+            }
             self.currentUltraWide = wantUltraWide
             self.lastZoomApplied = 0
             DispatchQueue.main.async { self.isUltraWideActive = wantUltraWide }

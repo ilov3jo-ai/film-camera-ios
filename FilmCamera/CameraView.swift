@@ -155,6 +155,7 @@ struct ContentView: View {
     /// 快门按下态（续批四十九）：touch down 内圆下沉+震动，
     /// 不等松手触发；AE/AF 长按锁定计时任务
     @State private var shutterPressed = false
+    @State private var liveHapticFired = false
     @State private var aeAfLockTask: Task<Void, Never>?
     /// 收藏状态源（与风格条共用同一实例，星标一改相机条立即置顶刷新）
     @ObservedObject private var favorites = FavoriteStocksStore.shared
@@ -650,6 +651,7 @@ struct ContentView: View {
         }
         camera.rawEnabled = preferRaw
         camera.resolution = PhotoResolution(rawValue: preferResolution) ?? .mp24
+        camera.displayResolution = camera.resolution
         camera.liveStabilization = LiveStabilizationLevel(rawValue: preferLiveStab) ?? .off
         camera.hdrEnabled = preferHDR
         camera.mirrorFront = mirrorFront
@@ -1338,10 +1340,9 @@ struct ContentView: View {
         .padding(.horizontal, 16).padding(.top, 2).padding(.bottom, 2)
         // 防抖图标显隐时其余按钮平滑补位，不跳不留空；
         // 顶栏各图标状态/打开态统一点选过渡，不生硬跳变
-        .animation(.tapSelect, value: camera.liveStabilizationUnavailable)
+        // 切镜头相关状态（像素档/防抖档）不挂隐式动画，
+        // 当帧直达不拖尾；只保留菜单开合与模式切换过渡
         .animation(.tapSelect, value: topMenu)
-        .animation(.tapSelect, value: camera.hdrEnabled)
-        .animation(.tapSelect, value: camera.flashMode)
         .animation(.tapSelect, value: captureMode)
     }
 
@@ -1530,7 +1531,7 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 Text(camera.rawEnabled ? "RAW" : "HEIF")
                     .font(.system(size: 14, weight: .semibold))
-                Text("\(camera.resolution.rawValue)")
+                Text("\(camera.displayResolution.rawValue)")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Color.appPrimaryText.opacity(0.75))
             }
@@ -1539,7 +1540,7 @@ struct ContentView: View {
             .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
             .contentShape(Rectangle())
         }
-        .accessibilityLabel("格式与像素，点开选择")
+        .accessibilityLabel("格式与像素，当前实际 \(camera.displayResolution.label)，点开选择")
     }
 
     /// HDR 开关常驻：开=黄色 HDR，关=灰色 HDR + 斜杠（与其他关闭按钮一致）
@@ -1893,7 +1894,8 @@ struct ContentView: View {
                 guard camera.state == .running else { return }
                 guard !camera.isCapturing else { return }
                 if pinchBaseZoom == nil { pinchBaseZoom = camera.zoom }
-                camera.setDisplayZoom((pinchBaseZoom ?? 1) * value)
+                camera.setDisplayZoom((pinchBaseZoom ?? 1) * value,
+                                         optimisticZoom: false)
             }
             .onEnded { _ in pinchBaseZoom = nil })
         // 胶片抽屉不再由取景上滑呼出（续批三十八）：上滑
@@ -2095,8 +2097,8 @@ struct ContentView: View {
     private var apertureOverlay: some View {
         VStack {
             Spacer()
-            VStack(spacing: 4) {
-                HStack(spacing: 8) {
+            VStack(spacing: 3) {
+                HStack(spacing: 6) {
                     Text("光圈").font(.caption2.bold())
                     Text(apertureLabel(adj.aperture))
                         .font(.caption2.bold().monospacedDigit())
@@ -2120,16 +2122,16 @@ struct ContentView: View {
                         scheduleApertureHide(after: 6)
                     }),
                     range: (log2(1.4) ... log2(16.0)))
-                    .frame(width: 190)
+                    .frame(width: 165)
                 HStack {
                     Text("ƒ/1.4").font(.caption2)
                     Spacer()
                     Text("关").font(.caption2)
                 }
                 .foregroundStyle(Color.appPrimaryText)
-                .frame(width: 190)
+                .frame(width: 165)
             }
-            .padding(.vertical, 6).padding(.horizontal, 12)
+            .padding(.vertical, 5).padding(.horizontal, 10)
             .liquidGlassSurface(cornerRadius: GlassRadius.small, interactive: true)
             .padding(.bottom, 79) // 与下方控件统一留 11pt 空隙（续批七十三）
         }
@@ -2178,7 +2180,7 @@ struct ContentView: View {
         let activeIndex = zoomDragIndex
             ?? stops.indices.min(by: { abs(stops[$0] - camera.zoom) < abs(stops[$1] - camera.zoom) }) ?? 0
         // 气泡宽封顶：大字号 capsuleScale 放大时拉伸后仍不越轨道缘
-        let bubbleWidth = min(item + 6, (pad + item / 2) * 2 / 1.18)
+        let bubbleWidth = min(item + 6, (pad + item / 2) * 2 / 1.10)
         return ZStack(alignment: .leading) {
             // 轨道半透明实色不套玻璃（续批六十三）：气泡是
             // 唯一玻璃层，防轨道+气泡双高光/融合糊边
@@ -2188,9 +2190,9 @@ struct ContentView: View {
                 .frame(width: width, height: trackHeight)
             // 气泡在文字下层：文字不参与玻璃折射，
             // 静态上下边不再出现字的倒影
-            LiquidDragBubble(width: bubbleWidth, height: 42 * capsuleScale,
+            LiquidDragBubble(width: bubbleWidth, height: 38 * capsuleScale,
                              dragging: zoomDragging,
-                             stretchX: 1.18)
+                             stretchX: 1.10)
                 .offset(x: (zoomDragX ?? restX) - bubbleWidth / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(stops.enumerated()), id: \.offset) { i, stop in
@@ -2203,6 +2205,7 @@ struct ContentView: View {
                 }
             }
             .padding(.horizontal, pad)
+            .compositingGroup()
             .zIndex(2)
             .allowsHitTesting(false)
         }
@@ -2381,12 +2384,16 @@ struct ContentView: View {
             // simultaneous 不拦截松手 Button action 拍 Live
             .simultaneousGesture(DragGesture(minimumDistance: 0)
                 .onChanged { _ in
-                    guard captureMode == .live, !shutterPressed
+                    // 独立标记防竞态：PressReporting 可能先把
+                    // shutterPressed 置 true，旧守卫会把震动吞掉
+                    guard captureMode == .live, !liveHapticFired
                     else { return }
+                    liveHapticFired = true
                     shutterPressed = true
                     Haptics.livePress()
                 }
                 .onEnded { _ in
+                    liveHapticFired = false
                     if captureMode == .live { shutterPressed = false }
                 })
             Spacer()
@@ -2502,7 +2509,7 @@ struct ContentView: View {
         let current = modes.firstIndex(of: captureMode) ?? 1
         let activeIndex = modeDragIndex ?? current
         let isLocked = camera.isRecording || camera.isLiveSynthesizing
-        let bubbleWidth = min(item, (pad + item / 2) * 2 / 1.22)
+        let bubbleWidth = min(item, (pad + item / 2) * 2 / 1.12)
         return ZStack(alignment: .leading) {
             // 轨道半透明实色不套玻璃（续批六十三）：气泡是
             // 唯一玻璃层，防双高光；锁定态整胶囊降透明度
@@ -2511,9 +2518,9 @@ struct ContentView: View {
                     AppTheme.trackStroke, lineWidth: 1))
                 .frame(width: width, height: height + pad * 2)
             // 气泡在文字下层：文字不参与玻璃折射去倒影
-            LiquidDragBubble(width: bubbleWidth, height: 42 * capsuleScale,
+            LiquidDragBubble(width: bubbleWidth, height: 38 * capsuleScale,
                              dragging: modeDragging,
-                             stretchX: 1.22)
+                             stretchX: 1.12)
                 .offset(x: (modeDragX ?? centers[current]) - bubbleWidth / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(modes.enumerated()), id: \.offset) { i, mode in
@@ -2527,6 +2534,7 @@ struct ContentView: View {
                 }
             }
             .padding(pad)
+            .compositingGroup()
             .zIndex(2)
             .allowsHitTesting(false)
         }

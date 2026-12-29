@@ -262,6 +262,11 @@ extension CameraManager {
         try? AVAudioSession.sharedInstance().setCategory(
             .playAndRecord, mode: .videoRecording,
             options: [.defaultToSpeaker])
+        // 录音会话默认抑制触感（allowHaptics 默认 false）：
+        // Live 激活 playAndRecord 后快门震动被系统吞掉，
+        // 这是 Live 无震、照片有震的根源。显式允许。
+        try? AVAudioSession.sharedInstance()
+            .setAllowHapticsAndSystemSoundsDuringRecording(true)
         try? AVAudioSession.sharedInstance().setActive(true)
         BootLog.write("systemLiveAudio ready input=\(audioInput != nil)")
     }
@@ -311,6 +316,11 @@ extension CameraManager {
         try? AVAudioSession.sharedInstance().setCategory(
             .playAndRecord, mode: .videoRecording,
             options: [.defaultToSpeaker])
+        // 录音会话默认抑制触感（allowHaptics 默认 false）：
+        // Live 激活 playAndRecord 后快门震动被系统吞掉，
+        // 这是 Live 无震、照片有震的根源。显式允许。
+        try? AVAudioSession.sharedInstance()
+            .setAllowHapticsAndSystemSoundsDuringRecording(true)
         try? AVAudioSession.sharedInstance().setActive(true)
         BootLog.write("liveAudio ready category=\(AVAudioSession.sharedInstance().category.rawValue)")
     }

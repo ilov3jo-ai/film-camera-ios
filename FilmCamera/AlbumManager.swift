@@ -2186,6 +2186,11 @@ private struct PhotoViewerPage: View, Equatable {
                             minimumDuration: 0.35,
                             maximumDistance: 50,
                             perform: {
+                                // 手势链路诊断（爸爸转发排查
+                                // 第 1 类）：长按识别进回调即
+                                // 打日志，与震动成对核对；播放层
+                                // allowsHitTesting=false 不抢手势
+                                BootLog.write("album live longPress recognized liveURL=\(liveURL != nil) scale=\(scale) playing=\(livePlaying)")
                                 liveHolding = true
                                 startLive()
                             },
@@ -2287,9 +2292,16 @@ private struct PhotoViewerPage: View, Equatable {
     /// 预载播放器停在 0 秒（续批六十六）：本地文件
     /// 缓冲拉满、不等缓冲策略，长按即刻出帧
     private func prepareLivePlayer() {
+        // 进相册预热触感引擎/常驻 generator（爸爸转发
+        // 排查第 3 类）：相机切相册后引擎可能已停，
+        // 长按首击不等冷启动
+        Haptics.primeLive()
         guard livePlayer == nil, let liveURL else { return }
         try? AVAudioSession.sharedInstance().setCategory(
             .playback, mode: .moviePlayback)
+        // 类别切换失败仍停在录音会话时也不抑制触感
+        try? AVAudioSession.sharedInstance()
+            .setAllowHapticsAndSystemSoundsDuringRecording(true)
         try? AVAudioSession.sharedInstance().setActive(true)
         let item = AVPlayerItem(url: liveURL)
         item.preferredForwardBufferDuration = 3
@@ -2306,18 +2318,25 @@ private struct PhotoViewerPage: View, Equatable {
     }
 
     private func startLive() {
-        guard scale <= 1.01, liveURL != nil, !livePlaying else { return }
-        // 原生逻辑（续批七十五）：长按识别瞬间先震动，
-        // 再开始播放，不等播完
-        Haptics.livePress()
-        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { liveScale = 1.02 }
-        // 音频会话（续批七十四修无声）：Live MOV 有 AAC
-        // 音轨（LiveCapture 写入），但会话停在拍摄的
-        // playAndRecord/ambient 时播放被静音开关压掉；
-        // 播放前切 playback 并激活，同系统相册行为
+        guard scale <= 1.01, liveURL != nil, !livePlaying else {
+            BootLog.write("album live startLive skipped scale=\(scale) liveURL=\(liveURL != nil) playing=\(livePlaying)")
+            return
+        }
+        // 音频会话先切再震（爸爸转发排查第 3 类）：旧序
+        // 先震后切，会话还停在相机 playAndRecord 时
+        // UIFeedback 被系统抑制，相册首击无震。Live MOV
+        // 有 AAC 音轨，播放前切 playback 并激活，
+        // 同系统相册行为；allowHaptics 兜底类别切换失败
         try? AVAudioSession.sharedInstance().setCategory(
             .playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance()
+            .setAllowHapticsAndSystemSoundsDuringRecording(true)
         try? AVAudioSession.sharedInstance().setActive(true)
+        // 原生逻辑（续批七十五）：长按识别瞬间震动，
+        // 再开始播放，不等播完。用相册独立 livePlay，
+        // 不吃相机 livePress 的 0.3 秒共享防抖
+        Haptics.livePlay()
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { liveScale = 1.02 }
         prepareLivePlayer()
         guard let livePlayer else { return }
         livePlayer.isMuted = false
@@ -2361,6 +2380,8 @@ private struct PhotoViewerPage: View, Equatable {
         livePlayer?.pause()
         livePlayer?.replaceCurrentItem(with: nil)
         livePlaying = false
+        liveHolding = false
+        liveScale = 1
         livePlayer = nil
     }
 
