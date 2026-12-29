@@ -2186,10 +2186,16 @@ struct ContentView: View {
                 .overlay(Capsule().strokeBorder(
                     AppTheme.trackStroke, lineWidth: 1))
                 .frame(width: width, height: trackHeight)
+            // 气泡在文字下层：文字不参与玻璃折射，
+            // 静态上下边不再出现字的倒影
+            LiquidDragBubble(width: bubbleWidth, height: 42 * capsuleScale,
+                             dragging: zoomDragging,
+                             stretchX: 1.18)
+                .offset(x: (zoomDragX ?? restX) - bubbleWidth / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(stops.enumerated()), id: \.offset) { i, stop in
                     Text(stop == 0.5 ? ".5" : stop == 1 ? "1×" : "\(Int(stop))")
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(i == activeIndex ? Color.sunset : AppTheme.trackText)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
@@ -2197,18 +2203,9 @@ struct ContentView: View {
                 }
             }
             .padding(.horizontal, pad)
-                        // 文字在气泡上方（续批七十五）：上下不透字，
-            // 气泡玻璃只在字后透感，不折射变形文字
-            .zIndex(1)
-            // 官方气泡盖文字上方折射放大（续批六十三）：
-            // 宽 item+4、高 thumb，拖动横拉 1.16 后半宽
-            // 26.7<首档中心 27、纵胀 42.8<轨道 48，不越缘
-            LiquidDragBubble(width: bubbleWidth, height: 42 * capsuleScale,
-                             dragging: zoomDragging,
-                             stretchX: 1.18)
-                .offset(x: (zoomDragX ?? restX) - bubbleWidth / 2)
+            .zIndex(2)
+            .allowsHitTesting(false)
         }
-        .liquidGlassContainer(spacing: 2)
         .frame(width: width, height: trackHeight)
         .contentShape(Capsule())
         // 高优先级+局部坐标：防外层抽屉/滑动手势抢走横拖（续批三十一）
@@ -2375,11 +2372,23 @@ struct ContentView: View {
                     return
                 }
                 shutterPressed = pressed
-                // Live 点按（Fu 定版）：touch down 内圆下沉
-                // 动效原样保留+按下即震，松手 Button action
-                // 触发系统 Live；双震挂 movie 回调完成
-                if pressed { Haptics.livePress() }
+                // Live 震动改下方手势 touch down 瞬间触发，
+                // 此处只同步按下态防双震
             })
+            // Live 按下瞬间震动：DragGesture minimumDistance 0
+            // 在 touch down 即 onChanged，比 ButtonStyle
+            // onChange 更早且不依赖 isPressed 回调；
+            // simultaneous 不拦截松手 Button action 拍 Live
+            .simultaneousGesture(DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    guard captureMode == .live, !shutterPressed
+                    else { return }
+                    shutterPressed = true
+                    Haptics.livePress()
+                }
+                .onEnded { _ in
+                    if captureMode == .live { shutterPressed = false }
+                })
             Spacer()
             // 六点按钮：胶片/质感面板。视频模式原始录制不套滤镜，隐藏此钮占位
             if captureMode == .video {
@@ -2501,6 +2510,11 @@ struct ContentView: View {
                 .overlay(Capsule().strokeBorder(
                     AppTheme.trackStroke, lineWidth: 1))
                 .frame(width: width, height: height + pad * 2)
+            // 气泡在文字下层：文字不参与玻璃折射去倒影
+            LiquidDragBubble(width: bubbleWidth, height: 42 * capsuleScale,
+                             dragging: modeDragging,
+                             stretchX: 1.22)
+                .offset(x: (modeDragX ?? centers[current]) - bubbleWidth / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(modes.enumerated()), id: \.offset) { i, mode in
                     Text(mode.rawValue)
@@ -2513,16 +2527,9 @@ struct ContentView: View {
                 }
             }
             .padding(pad)
-                        .zIndex(1)
-            // 官方气泡盖文字上方折射放大（续批六十三）：
-            // 宽 item、高 40，拖动横拉 1.08 后半宽 37.8<
-            // 首档中心 39、纵胀 42.8<轨道 48，不越缘无残影
-            LiquidDragBubble(width: bubbleWidth, height: 42 * capsuleScale,
-                             dragging: modeDragging,
-                             stretchX: 1.22)
-                .offset(x: (modeDragX ?? centers[current]) - bubbleWidth / 2)
+            .zIndex(2)
+            .allowsHitTesting(false)
         }
-        .liquidGlassContainer(spacing: 2)
         .frame(width: width, height: height + pad * 2)
         .opacity(isLocked ? 0.65 : 1)
         .contentShape(Capsule())
@@ -3830,16 +3837,21 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
         /// 4 个小滤镜，GPU 余量内；任一步失败回退原图不崩。
         static func hdrHighlightBoost(_ image: CIImage,
                                       overallEV: Double,
-                                      highlightEV: Double) -> CIImage {
+                                      highlightEV: Double,
+                                      shoulder75: Double = 0.72,
+                                      shoulderTop: Double = 0.92) -> CIImage {
             // 提亮前先高光软肩（续批七十四）：0.75 以上慢收口，
-            // 强光主体不被 EDR 提亮顶成死白；中间调不动
+            // 强光主体不被 EDR 提亮顶成死白；中间调不动。
+            // 原片/油润预览对齐成片档传更缓的肩（见 draw），
+            // 旧肩 1.0→0.92 先压暗再小抬，预览恒比带 gain
+            // map 的成片暗一截（Fu 2026-12-30）
             let shouldered = image.applyingFilter(
                 "CIToneCurve", parameters: [
                     "inputPoint0": CIVector(x: 0, y: 0),
                     "inputPoint1": CIVector(x: 0.25, y: 0.25),
                     "inputPoint2": CIVector(x: 0.5, y: 0.5),
-                    "inputPoint3": CIVector(x: 0.75, y: 0.72),
-                    "inputPoint4": CIVector(x: 1, y: 0.92)])
+                    "inputPoint3": CIVector(x: 0.75, y: shoulder75),
+                    "inputPoint4": CIVector(x: 1, y: shoulderTop)])
             let base = overallEV == 0 ? shouldered : shouldered.applyingFilter(
                 "CIExposureAdjust", parameters: [kCIInputEVKey: overallEV])
             let luminance = base.applyingFilter(
@@ -3933,9 +3945,25 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             // 胶片预览不提亮（续批六十一）：模拟相机按
             // SDR 看准色彩，gain map 提亮只留视频直通/
             // 原生油润；成片登记后走 gain map 守门
-            if n > 1, snap.brightPreview
-                || (snap.hdrPreview
-                    && (snap.rawPreview || snap.adj.originalMode)) {
+            if n > 1, snap.adj.originalMode, !snap.brightPreview {
+                // 原片/油润预览对齐成片亮度（Fu 2026-12-30）：
+                // 成片有 Smart HDR 融合 + gain map EDR，取景帧
+                // 没有，旧档全图仅 +0.06EV（油润光圈档 0）还先
+                // 被软肩压暗，预览恒暗于成片。只提预览、成片
+                // 管线不动：中间调全图抬、0.75 以上软肩慢收口
+                // 再掩膜补高光，顶端进 EDR headroom 不冲死白
+                // （HDR 开：0.5→0.57、1.0→约1.22 EDR；
+                // HDR 关走 SDR：抬量收一档、肩压到 0.88，
+                // 顶端约 0.97 不钳白）。原生直通与油润
+                // （含光圈档 processOriginal 路径）同档。
+                processed = Self.hdrHighlightBoost(
+                    processed,
+                    overallEV: snap.hdrPreview ? 0.20 : 0.14,
+                    highlightEV: snap.hdrPreview ? 0.15 : 0,
+                    shoulder75: snap.hdrPreview ? 0.745 : 0.73,
+                    shoulderTop: snap.hdrPreview ? 0.96 : 0.88)
+            } else if n > 1, snap.brightPreview
+                || (snap.hdrPreview && snap.rawPreview) {
                 // HDR 预览增亮（Fu：原生预览要像视频一样亮堂，
                 // 胶片不能洗色）：旧版只给胶片 +0.28EV 全图曝光
                 // 且 layer 是 sRGB，高光钳在 SDR 白、中间调被洗；

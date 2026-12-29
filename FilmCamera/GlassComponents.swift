@@ -2121,6 +2121,9 @@ struct NativeEditTabBar: View, Equatable {
                 }
             }
             .padding(pad)
+            // 文字层提至气泡上方不参与折射去倒影
+            .zIndex(2)
+            .allowsHitTesting(false)
         }
         .frame(width: width, height: 48)
         .contentShape(Capsule())
