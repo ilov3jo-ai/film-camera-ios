@@ -2135,6 +2135,9 @@ private struct PhotoViewerPage: View, Equatable {
     @State private var livePlaying = false
     /// 手指仍按住：播完循环重播，松手才停（续批六十八）
     @State private var liveHolding = false
+    /// 长按计时令牌：按下起表 0.35 秒，松手/移动作废
+    @State private var livePressToken = UUID()
+    @State private var livePressArmed = false
     @State private var liveScale: CGFloat = 1
     /// Live 配对路径只查一次（旧版 computed 每帧 body 都查
     /// 文件系统，捏合/平移时每帧一次 syscall）
@@ -2176,33 +2179,42 @@ private struct PhotoViewerPage: View, Equatable {
                         .simultaneousGesture(magnificationGesture(
                             container: geo.size, image: image))
                         .onTapGesture(count: 2) { toggleZoom() }
-                        // simultaneous：长按 Live 不再以独占
-                        // .gesture 压住分页/下滑/按钮单点
-                        // 长按语义修正（续批七十三）：旧版
-                        // LongPressGesture.onEnded 是识别成功
-                        // 不是松手，播放 0.35 秒就被停掉=
-                        // 只动两下；改 onPressingChanged 松手停
-                        .onLongPressGesture(
-                            minimumDuration: 0.35,
-                            maximumDistance: 50,
-                            perform: {
-                                // 手势链路诊断（爸爸转发排查
-                                // 第 1 类）：长按识别进回调即
-                                // 打日志，与震动成对核对；播放层
-                                // allowsHitTesting=false 不抢手势
-                                BootLog.write("album live longPress recognized liveURL=\(liveURL != nil) scale=\(scale) playing=\(livePlaying)")
-                                liveHolding = true
-                                startLive()
-                            },
-                            onPressingChanged: { pressing in
-                                if !pressing { stopLive() }
-                            })
-                        // 松手兜底停播（续批七十四）：长按识别后
-                        // 手指微移/父级手势接管时 onPressingChanged
-                        // 可能不报 false，拖动结束必停，防松手循环
+                        // 长按识别即播（爸爸反馈）：旧
+                        // onLongPressGesture perform 被手势链
+                        // 拖到松手才触发，长按不松不播、松手
+                        // 才震动播放。改按下即起表 0.35 秒，
+                        // 到点仍按住且没移动就震动+播放，
+                        // 松手停播（原生逻辑）；移动超 10pt
+                        // 作废，让位分页/下滑/放大平移
                         .simultaneousGesture(
                             DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    let moved = hypot(
+                                        value.translation.width,
+                                        value.translation.height)
+                                    if moved > 10 {
+                                        livePressToken = UUID()
+                                        livePressArmed = false
+                                        if livePlaying { stopLive() }
+                                        return
+                                    }
+                                    guard !livePressArmed,
+                                          !livePlaying else { return }
+                                    livePressArmed = true
+                                    let token = UUID()
+                                    livePressToken = token
+                                    DispatchQueue.main.asyncAfter(
+                                        deadline: .now() + 0.35) {
+                                        guard livePressToken == token,
+                                              livePressArmed else { return }
+                                        BootLog.write("album live longPress recognized liveURL=\(liveURL != nil) scale=\(scale) playing=\(livePlaying)")
+                                        liveHolding = true
+                                        startLive()
+                                    }
+                                }
                                 .onEnded { _ in
+                                    livePressToken = UUID()
+                                    livePressArmed = false
                                     if livePlaying { stopLive() }
                                 })
                     // Live 播放层盖在静图上但不吃手势：下滑关闭/

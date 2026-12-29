@@ -401,10 +401,13 @@ struct LiquidDragBubble: View {
         }
         .frame(width: width, height: height)
         .scaleEffect(x: stretched ? stretchX : 1,
-                     y: stretched ? 1.02 : 1)
+                     y: stretched ? 1.12 : 1)
         .onChange(of: dragging) { _, now in
-            withAnimation(.spring(response: 0.35,
-                                  dampingFraction: 0.62)) {
+            // 拖动左右折射：横向拉伸加宽左右折射带，
+            // 弹簧略增过冲，边缘玻璃感更明显；隔离容器
+            // 不动，文字仍在气泡上层不进折射源，无字碎片
+            withAnimation(.spring(response: 0.26,
+                                  dampingFraction: 0.50)) {
                 stretched = now
             }
         }
@@ -2109,7 +2112,7 @@ struct NativeEditTabBar: View, Equatable {
                     AppTheme.trackStroke, lineWidth: 1))
                 .frame(width: width, height: 48)
             LiquidDragBubble(width: bubbleWidth, height: 38,
-                             dragging: dragging, stretchX: 1.05)
+                             dragging: dragging, stretchX: 1.20)
                 .offset(x: (dragX ?? centers[current]) - bubbleWidth / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(tabs.enumerated()), id: \.offset) { i, tab in

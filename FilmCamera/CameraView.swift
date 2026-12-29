@@ -155,7 +155,6 @@ struct ContentView: View {
     /// 快门按下态（续批四十九）：touch down 内圆下沉+震动，
     /// 不等松手触发；AE/AF 长按锁定计时任务
     @State private var shutterPressed = false
-    @State private var liveHapticFired = false
     @State private var aeAfLockTask: Task<Void, Never>?
     /// 收藏状态源（与风格条共用同一实例，星标一改相机条立即置顶刷新）
     @ObservedObject private var favorites = FavoriteStocksStore.shared
@@ -1100,7 +1099,9 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 Color.clear.frame(height: 66) // 顶栏底 48 + 空隙 14（续批七十四再下移），遮罩硬边不黏按钮
                     .allowsHitTesting(false)
-                AppTheme.scrimMenu
+                // 透明拦截层：只管点外收起，不再全屏压暗（爸爸：只突出面板）
+                Color.clear
+                    .contentShape(Rectangle())
                     .onTapGesture { closeTopMenu() }
             }
             topMenuCard(menu)
@@ -1145,6 +1146,7 @@ struct ContentView: View {
         .padding(18)
         .frame(width: menu.cardWidth)
         .liquidGlassSurface(cornerRadius: GlassRadius.large)
+        .shadow(color: .black.opacity(0.28), radius: 24, y: 8)
         // 续批七十：不挂 morphID，菜单与顶栏按钮不连体融合
         .contentShape(RoundedRectangle(cornerRadius: GlassRadius.large, style: .continuous))
         .onTapGesture {}
@@ -2097,7 +2099,7 @@ struct ContentView: View {
     private var apertureOverlay: some View {
         VStack {
             Spacer()
-            VStack(spacing: 3) {
+            VStack(spacing: 0) {
                 HStack(spacing: 6) {
                     Text("光圈").font(.caption2.bold())
                     Text(apertureLabel(adj.aperture))
@@ -2122,16 +2124,16 @@ struct ContentView: View {
                         scheduleApertureHide(after: 6)
                     }),
                     range: (log2(1.4) ... log2(16.0)))
-                    .frame(width: 165)
+                    .frame(width: 172)
                 HStack {
                     Text("ƒ/1.4").font(.caption2)
                     Spacer()
                     Text("关").font(.caption2)
                 }
                 .foregroundStyle(Color.appPrimaryText)
-                .frame(width: 165)
+                .frame(width: 172)
             }
-            .padding(.vertical, 5).padding(.horizontal, 10)
+            .padding(.vertical, 2).padding(.horizontal, 10)
             .liquidGlassSurface(cornerRadius: GlassRadius.small, interactive: true)
             .padding(.bottom, 79) // 与下方控件统一留 11pt 空隙（续批七十三）
         }
@@ -2192,7 +2194,7 @@ struct ContentView: View {
             // 静态上下边不再出现字的倒影
             LiquidDragBubble(width: bubbleWidth, height: 38 * capsuleScale,
                              dragging: zoomDragging,
-                             stretchX: 1.10)
+                             stretchX: 1.26)
                 .offset(x: (zoomDragX ?? restX) - bubbleWidth / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(stops.enumerated()), id: \.offset) { i, stop in
@@ -2375,27 +2377,13 @@ struct ContentView: View {
                     return
                 }
                 shutterPressed = pressed
-                // Live 震动改下方手势 touch down 瞬间触发，
-                // 此处只同步按下态防双震
+                // Live 震动走 PressReporting 按下回调
+                // （爸爸反馈仍无震）：与照片震动同一条
+                // 已验证路径；旧 simultaneous DragGesture
+                // 挂 Button 上被按钮手势吞掉、按下不触发。
+                // captureLivePhoto 入口再发一次由防抖合并
+                if pressed { Haptics.livePress() }
             })
-            // Live 按下瞬间震动：DragGesture minimumDistance 0
-            // 在 touch down 即 onChanged，比 ButtonStyle
-            // onChange 更早且不依赖 isPressed 回调；
-            // simultaneous 不拦截松手 Button action 拍 Live
-            .simultaneousGesture(DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    // 独立标记防竞态：PressReporting 可能先把
-                    // shutterPressed 置 true，旧守卫会把震动吞掉
-                    guard captureMode == .live, !liveHapticFired
-                    else { return }
-                    liveHapticFired = true
-                    shutterPressed = true
-                    Haptics.livePress()
-                }
-                .onEnded { _ in
-                    liveHapticFired = false
-                    if captureMode == .live { shutterPressed = false }
-                })
             Spacer()
             // 六点按钮：胶片/质感面板。视频模式原始录制不套滤镜，隐藏此钮占位
             if captureMode == .video {
@@ -2520,7 +2508,7 @@ struct ContentView: View {
             // 气泡在文字下层：文字不参与玻璃折射去倒影
             LiquidDragBubble(width: bubbleWidth, height: 38 * capsuleScale,
                              dragging: modeDragging,
-                             stretchX: 1.12)
+                             stretchX: 1.24)
                 .offset(x: (modeDragX ?? centers[current]) - bubbleWidth / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(modes.enumerated()), id: \.offset) { i, mode in
@@ -2710,10 +2698,13 @@ struct ContentView: View {
             }
             .frame(maxHeight: 640)
             .liquidGlassSurface(cornerRadius: GlassRadius.large)
+            .shadow(color: .black.opacity(0.28), radius: 24, y: 8)
             .glassMorphID("filmDrawer", in: glassNamespace)
             .padding(.horizontal, 10).padding(.bottom, 8)
         }
-        .background(AppTheme.scrimPanel.ignoresSafeArea()
+        // 透明拦截层：点外关闭保留，不再全屏灰蒙
+        .background(Color.clear.ignoresSafeArea()
+            .contentShape(Rectangle())
             .onTapGesture { closeFilmDrawer() })
     }
 
@@ -2840,6 +2831,7 @@ struct ContentView: View {
                 }
             }
             .liquidGlassSurface(cornerRadius: GlassRadius.large)
+            .shadow(color: .black.opacity(0.28), radius: 24, y: 8)
             .glassMorphID("controlPanel", in: glassNamespace)
             // 预设切换时面板高度/内容平滑过渡（原生/油润 <-> 胶片）
             .animation(glassSpring, value: adj.originalMode)
@@ -2863,9 +2855,10 @@ struct ContentView: View {
                 }
             })
         }
-        // 遮罩只压暗+拦住背后取景点按，不带点外关闭
-        // （续批七十二：关闭只走明确下拉或 X 按钮）
-        .background(AppTheme.scrimPanel.ignoresSafeArea())
+        // 透明拦截层只拦背后取景点按，不压暗全屏
+        // （关闭只走明确下拉或 X 按钮；爸爸：只突出面板）
+        .background(Color.clear.ignoresSafeArea()
+            .contentShape(Rectangle()))
     }
 
     /// 六点面板内容（原生/油润按内容高、胶片放进滚动区共用一份）

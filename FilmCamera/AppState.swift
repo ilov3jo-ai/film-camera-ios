@@ -174,6 +174,10 @@ enum Haptics {
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastLivePressAt > 0.3 else { return }
         lastLivePressAt = now
+        // 按下时重申允许触感：会话若被相册/录制重配，
+        // allowHaptics 可能被重置回默认 false 把震动吞掉
+        try? AVAudioSession.sharedInstance()
+            .setAllowHapticsAndSystemSoundsDuringRecording(true)
         engineTransient(intensity: 1.0, sharpness: 0.7)
         heavyGenerator.impactOccurred(intensity: 1.0)
         notificationGenerator.notificationOccurred(.success)
