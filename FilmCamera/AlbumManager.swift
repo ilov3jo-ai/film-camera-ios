@@ -1368,6 +1368,7 @@ private struct AlbumThumbnailView: View, Equatable {
     }
     @State private var image: UIImage?
     /// RAW/Live 角标只查一次文件系统（body 每帧查 = 滚动卡顿）
+    @Environment(\.colorScheme) private var colorScheme
     @State private var hasRaw = false
     @State private var hasLive = false
 
@@ -1386,12 +1387,12 @@ private struct AlbumThumbnailView: View, Equatable {
             .overlay(alignment: .bottomLeading) {
                 if hasRaw || hasLive {
                     Text(hasRaw && hasLive ? "RAW · LIVE" : hasRaw ? "RAW" : "LIVE")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(Color.appPrimaryText)
-                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(colorScheme == .dark ? .white : .black)
+                        .padding(.horizontal, 5).padding(.vertical, 2)
                         // 角标用实色底不用玻璃：每格一块 backdrop
                         // 模糊是网格滚动掉帧大户，实色视觉几乎无差
-                        .background(.black.opacity(0.45), in: Capsule())
+                        .background(colorScheme == .dark ? Color.black.opacity(0.45) : Color.white.opacity(0.72), in: Capsule())
                         .padding(5)
                         .allowsHitTesting(false)
                 }
@@ -2134,6 +2135,7 @@ private struct PhotoViewerPage: View, Equatable {
     @State private var livePlaying = false
     /// 手指仍按住：播完循环重播，松手才停（续批六十八）
     @State private var liveHolding = false
+    @State private var liveScale: CGFloat = 1
     /// Live 配对路径只查一次（旧版 computed 每帧 body 都查
     /// 文件系统，捏合/平移时每帧一次 syscall）
     @State private var liveURL: URL?
@@ -2207,6 +2209,7 @@ private struct PhotoViewerPage: View, Equatable {
                         LivePlayerLayerView(player: livePlayer)
                             .frame(width: geo.size.width,
                                    height: geo.size.height)
+                            .scaleEffect(liveScale)
                             .allowsHitTesting(false)
                     }
                 } else if loadFailed {
@@ -2219,9 +2222,9 @@ private struct PhotoViewerPage: View, Equatable {
                     VStack {
                         HStack {
                             Label("LIVE", systemImage: "livephoto")
-                                .font(.caption2.bold())
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(Color.appPrimaryText)
-                                .padding(.horizontal, 9).padding(.vertical, 5)
+                                .padding(.horizontal, 7).padding(.vertical, 3)
                                 .liquidGlass(cornerRadius: 999)
                             Spacer()
                         }
@@ -2306,7 +2309,8 @@ private struct PhotoViewerPage: View, Equatable {
         guard scale <= 1.01, liveURL != nil, !livePlaying else { return }
         // 原生逻辑（续批七十五）：长按识别瞬间先震动，
         // 再开始播放，不等播完
-        Haptics.impact(.medium)
+        Haptics.livePress()
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { liveScale = 1.02 }
         // 音频会话（续批七十四修无声）：Live MOV 有 AAC
         // 音轨（LiveCapture 写入），但会话停在拍摄的
         // playAndRecord/ambient 时播放被静音开关压掉；
@@ -2343,6 +2347,8 @@ private struct PhotoViewerPage: View, Equatable {
     /// player 保留预载不销毁，播放层随 livePlaying
     /// 撤下，静图手势/分页/下滑立即恢复
     private func stopLive() {
+        if livePlaying { Haptics.impact(.light) }
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { liveScale = 1 }
         liveHolding = false
         livePlayer?.pause()
         livePlaying = false

@@ -144,6 +144,7 @@ extension CameraManager {
     func captureLivePhoto() {
         guard isLiveMode, state == .running, !isCapturing,
               !isLiveSynthesizing else { return }
+        Haptics.livePress()
         capturePhoto(wantLive: true)
     }
 

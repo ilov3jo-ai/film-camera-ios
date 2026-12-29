@@ -76,7 +76,7 @@ enum AppTheme {
     /// 黑 0.22 + 白 0.08 描边，原值令牌化
     static let trackBacking = Color.black.opacity(0.22)
     static let trackStroke = Color.white.opacity(0.08)
-    static let trackText = Color.white.opacity(0.9)
+    static let trackText = Color.white.opacity(0.95)
     /// 气泡上下封边（恒黑封死透字，左右透感不变，原值令牌化）
     static func bubbleSeal(_ opacity: Double) -> Color {
         Color.black.opacity(opacity)
@@ -397,7 +397,7 @@ struct LiquidDragBubble: View {
         }
         .frame(width: width, height: height)
         .scaleEffect(x: stretched ? stretchX : 1,
-                     y: stretched ? 1.10 : 1)
+                     y: stretched ? 1.06 : 1)
         .onChange(of: dragging) { _, now in
             withAnimation(.spring(response: 0.35,
                                   dampingFraction: 0.62)) {
@@ -2104,7 +2104,7 @@ struct NativeEditTabBar: View, Equatable {
                 .overlay(Capsule().strokeBorder(
                     AppTheme.trackStroke, lineWidth: 1))
                 .frame(width: width, height: 48)
-            LiquidDragBubble(width: bubbleWidth, height: 38,
+            LiquidDragBubble(width: bubbleWidth, height: 42,
                              dragging: dragging, stretchX: 1.08)
                 .offset(x: (dragX ?? centers[current]) - bubbleWidth / 2)
             HStack(spacing: spacing) {
@@ -2113,7 +2113,7 @@ struct NativeEditTabBar: View, Equatable {
                         .font(.subheadline.bold())
                         .foregroundStyle(i == current
                                          ? AppTheme.accent(colorScheme)
-                                         : Color.appPrimaryText.opacity(0.75))
+                                         : Color.appPrimaryText.opacity(0.85))
                         .lineLimit(1).minimumScaleFactor(0.8)
                         .frame(width: item, height: 40)
                         .accessibilityLabel(tab.label)

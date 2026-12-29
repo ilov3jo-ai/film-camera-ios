@@ -1096,7 +1096,7 @@ struct ContentView: View {
     private func topMenuPanel(_ menu: TopMenu) -> some View {
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
-                Color.clear.frame(height: 62) // 顶栏底 48 + 空隙 14（续批七十四再下移），遮罩硬边不黏按钮
+                Color.clear.frame(height: 66) // 顶栏底 48 + 空隙 14（续批七十四再下移），遮罩硬边不黏按钮
                     .allowsHitTesting(false)
                 AppTheme.scrimMenu
                     .onTapGesture { closeTopMenu() }
@@ -1109,7 +1109,7 @@ struct ContentView: View {
                 .animation(glassSpring, value: menu)
                 .transition(.menuDrop)
                 .simultaneousGesture(swipeDownToDismiss { closeTopMenu() })
-                .padding(.top, 62) // 按钮下方 14pt 空隙（续批七十四），不与按钮连体
+                .padding(.top, 66) // 按钮下方 18pt 空隙（续批七十四），不与按钮连体
                 .frame(maxWidth: .infinity, alignment: menu.alignment)
                 .padding(.horizontal, 16)
         }
@@ -2095,7 +2095,7 @@ struct ContentView: View {
     private var apertureOverlay: some View {
         VStack {
             Spacer()
-            VStack(spacing: 6) {
+            VStack(spacing: 4) {
                 HStack(spacing: 8) {
                     Text("光圈").font(.caption2.bold())
                     Text(apertureLabel(adj.aperture))
@@ -2120,16 +2120,16 @@ struct ContentView: View {
                         scheduleApertureHide(after: 6)
                     }),
                     range: (log2(1.4) ... log2(16.0)))
-                    .frame(width: 220)
+                    .frame(width: 190)
                 HStack {
                     Text("ƒ/1.4").font(.caption2)
                     Spacer()
                     Text("关").font(.caption2)
                 }
                 .foregroundStyle(Color.appPrimaryText)
-                .frame(width: 220)
+                .frame(width: 190)
             }
-            .padding(.vertical, 8).padding(.horizontal, 14)
+            .padding(.vertical, 6).padding(.horizontal, 12)
             .liquidGlassSurface(cornerRadius: GlassRadius.small, interactive: true)
             .padding(.bottom, 79) // 与下方控件统一留 11pt 空隙（续批七十三）
         }
@@ -2197,14 +2197,13 @@ struct ContentView: View {
                 }
             }
             .padding(.horizontal, pad)
-            .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
-            // 文字在气泡上方（续批七十五）：上下不透字，
+                        // 文字在气泡上方（续批七十五）：上下不透字，
             // 气泡玻璃只在字后透感，不折射变形文字
             .zIndex(1)
             // 官方气泡盖文字上方折射放大（续批六十三）：
             // 宽 item+4、高 thumb，拖动横拉 1.16 后半宽
             // 26.7<首档中心 27、纵胀 42.8<轨道 48，不越缘
-            LiquidDragBubble(width: bubbleWidth, height: 38 * capsuleScale,
+            LiquidDragBubble(width: bubbleWidth, height: 42 * capsuleScale,
                              dragging: zoomDragging,
                              stretchX: 1.18)
                 .offset(x: (zoomDragX ?? restX) - bubbleWidth / 2)
@@ -2345,11 +2344,9 @@ struct ContentView: View {
                         }
                     } else if captureMode == .live {
                         // Live 橙圈快门（Fu 构思）：点按即拍 Live 动图
-                        Circle().fill(.white).frame(width: 64, height: 64)
+                        Circle().fill(Color.sunset).frame(width: 64, height: 64)
                             .scaleEffect(shutterPressed ? 0.88 : 1)
-                            .overlay(Circle().strokeBorder(
-                                Color.sunset, lineWidth: 5)
-                                .frame(width: 64, height: 64))
+                            .offset(y: shutterPressed ? 2 : 0)
                     } else {
                         Circle().fill(.white).frame(width: 64, height: 64)
                     }
@@ -2516,12 +2513,11 @@ struct ContentView: View {
                 }
             }
             .padding(pad)
-            .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
-            .zIndex(1)
+                        .zIndex(1)
             // 官方气泡盖文字上方折射放大（续批六十三）：
             // 宽 item、高 40，拖动横拉 1.08 后半宽 37.8<
             // 首档中心 39、纵胀 42.8<轨道 48，不越缘无残影
-            LiquidDragBubble(width: bubbleWidth, height: 38 * capsuleScale,
+            LiquidDragBubble(width: bubbleWidth, height: 42 * capsuleScale,
                              dragging: modeDragging,
                              stretchX: 1.22)
                 .offset(x: (modeDragX ?? centers[current]) - bubbleWidth / 2)
