@@ -1,10 +1,18 @@
-Copyright (c) 2026 Fu. All rights reserved.
+Copyright (c) 2026 Shengli Fu / Lueur (formerly Lumen Film). All rights reserved.
 
-Lumen Film source code, artwork, and bundled assets are proprietary.
-No permission is granted to use, copy, modify, distribute, or create
-derivative works without prior written consent from the copyright holder.
+Source code, interface design, interaction logic, and project configuration
+in this repository are protected by copyright. This repository is public
+only for code hosting and continuous integration; it is not open source and
+grants no license. Without prior written permission, no copying, modification,
+redistribution, App Store submission, or commercial use is allowed.
 
-Reference materials in this repository are for development reference only,
-are not licensed for commercial use, and are not distributed with the app.
-Built-in color presets are style simulations and do not imply affiliation
-with or endorsement by any camera manufacturer.
+Reference materials (refs/, sample images, tools/) are for development
+calibration and research only, are not included in the distributed app,
+and remain the property of their respective owners.
+
+Built-in .cube LUTs and style presets are independently created style
+simulations and do not imply affiliation with or endorsement by any camera,
+lens, or film brand.
+
+Lueur, Lumen Film, and the geometric sunset mark are project brand assets and may
+not be used without permission in confusingly similar products.

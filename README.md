@@ -1,4 +1,6 @@
-# Lumen Film（原生 iOS 胶片相机）
+# Lueur（原生 iOS 胶片相机，原名 Lumen Film）
+
+> © 2026 Shengli Fu，保留所有权利。本仓库公开仅用于代码托管与云端构建，不是开源项目，不授予任何许可；未经书面许可，不得复制、修改、分发或上架。内置风格为独立创作的色彩模拟，与各相机、镜头及胶片品牌无关。详见 LICENSE。
 
 Swift + SwiftUI + AVFoundation + Metal/CoreImage，iOS 17+，为 iPhone 16 Pro 优化。
 实时取景即胶片效果，所见即所得；拍照 HDR + 最高像素（主摄 4800 万）+ 真 Live Photo。
