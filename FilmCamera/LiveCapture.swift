@@ -11,6 +11,31 @@ import VideoToolbox
 
 // MARK: - Live 相机（视频管线防抖 + 滤镜烘片段）
 
+/// Live 代次令牌：每次长按一个独立令牌，看门狗与合成
+/// 回调竞争 claimFinish，先到者负责解锁+交付，后到者
+/// （超时后的迟到回调/完成后的看门狗）直接丢弃，绝不
+/// 解锁或重复交付下一次拍摄。
+private final class LiveCaptureGeneration {
+    let id: Int
+    private let lock = NSLock()
+    private var finished = false
+    init(id: Int) { self.id = id }
+    func claimFinish() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if finished { return false }
+        finished = true
+        return true
+    }
+}
+
+private let liveGenerationLock = NSLock()
+private var liveGenerationCounter = 0
+private func nextLiveGeneration() -> LiveCaptureGeneration {
+    liveGenerationLock.lock(); defer { liveGenerationLock.unlock() }
+    liveGenerationCounter += 1
+    return LiveCaptureGeneration(id: liveGenerationCounter)
+}
+
 extension CameraManager {
     /// ContentView 同步当前滤镜：参数一变立即更新，合成时
     /// 读最新值，绝不缓存旧滤镜（Fu：优化不能把功能优化没）
@@ -147,19 +172,11 @@ extension CameraManager {
         }
         isLiveSynthesizing = true
         isCapturing = true
-        // 看门狗（1.1.0）：合成回调若挂住，10 秒强制解锁，
-        // 绝不锁死模式；静图由超时路径保存
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self, self.isLiveSynthesizing else { return }
-            BootLog.write("live synthesize watchdog unlock")
-            self.liveRingGateLock.lock()
-            self.liveSynthesizingGate = false
-            self.liveRingGateLock.unlock()
-            self.isLiveSynthesizing = false
-            self.isCapturing = false
-            self.onVideoMessage?("Live 合成超时，已解锁")
-        }
-        BootLog.write("live capture begin")
+        // 代次令牌：看门狗改到合成真正开始时才计时
+        // （见下方 1.8 秒取环后），按下到取环的等待不
+        // 吃合成预算；旧代次回调不解锁新拍摄。
+        let generation = nextLiveGeneration()
+        BootLog.write("live capture begin gen=\(generation.id)")
         // 不在按下时关环形门控（GPT 审查 P0）：后 1.5 秒
         // 帧还要进环形缓冲，门控改到快照冻结后、合成前
         onVideoMessage?("Live 合成中，保持稳定…")
@@ -206,7 +223,26 @@ extension CameraManager {
                 }
                 return upright
             }()
-            BootLog.write("live still materialized")
+            BootLog.write("live still materialized gen=\(generation.id)")
+            // 看门狗从合成开始计时 15 秒：超时先 claim
+            // 本代次，解锁并交付静图（只丢片段不丢照片）；
+            // 迟到的合成回调 claim 失败直接丢弃，不解锁
+            // 可能已开始的下一次拍摄、不重复交付。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+                guard let self, generation.claimFinish() else { return }
+                BootLog.write("live synthesize watchdog unlock gen=\(generation.id)")
+                self.liveRingGateLock.lock()
+                self.liveSynthesizingGate = false
+                self.liveRingGateLock.unlock()
+                self.isLiveSynthesizing = false
+                self.isCapturing = false
+                Haptics.doubleLight()
+                self.onVideoMessage?("Live 合成超时，已保存照片")
+                self.deliverLiveCapture(
+                    still: stillCopy, liveURL: nil,
+                    metadata: pressMetadata,
+                    location: pressLocation, angle: pressAngle)
+            }
             self.synthesizeLiveClip(
                 frames: frames, audio: audio, pressTime: pressTime,
                 aspect: self.captureAspect.map {
@@ -214,6 +250,10 @@ extension CameraManager {
                         ? 1 / $0 : $0
                 }, liveContentIdentifier: liveID,
                 location: pressLocation) { url in
+                guard generation.claimFinish() else {
+                    BootLog.write("live stale completion dropped gen=\(generation.id)")
+                    return
+                }
                 self.liveRingGateLock.lock()
                 self.liveSynthesizingGate = false
                 self.liveRingGateLock.unlock()
@@ -223,7 +263,7 @@ extension CameraManager {
                     // 合成真正完成才双震（续批四十），
                     // 成功失败都给收尾反馈
                     Haptics.doubleLight()
-                    BootLog.write("live capture done url=\(url != nil)")
+                    BootLog.write("live capture done gen=\(generation.id) url=\(url != nil)")
                     if url == nil {
                         self.onVideoMessage?("Live 合成失败，已保存照片")
                     }
@@ -293,7 +333,8 @@ extension CameraManager {
         pressTime: Double, aspect: CGFloat?,
         liveContentIdentifier: String, location: CLLocation?,
         completion: @escaping (URL?) -> Void) {
-        BootLog.write("live synthesize begin frames=\(frames.count) audio=\(audio.count)")
+        let synthStart = CACurrentMediaTime()
+        BootLog.write("live synthesize begin t=\(String(format: "%.3f", synthStart)) frames=\(frames.count) audio=\(audio.count)")
         liveFilterLock.lock()
         BootLog.write("live filter stock=\(liveFilterStock?.id ?? "nil") strength=\(liveFilterAdj.strength) original=\(liveFilterAdj.originalMode) lut=\(liveFilterCube != nil)")
         liveFilterLock.unlock()
@@ -458,7 +499,17 @@ extension CameraManager {
             completion(nil); return
         }
         writer.startSession(atSourceTime: .zero)
-        if let metadataAdaptor {
+        // 固定约 3 秒时间轴按下点：音视频/元数据统一
+        // 以 startTime 为 PTS 零点交织喂入（见下）
+        let startTime = pressTime - 1.5
+        var metadataFed = false
+        // still-image-time 元数据在步进到 1.5 秒时才喂，
+        // 与音视频同 PTS 交织，不在开头抢先 append 让
+        // writer 交织判定等其它轨追赶。
+        func feedMetadata() {
+            guard !metadataFed else { return }
+            metadataFed = true
+            guard let metadataAdaptor else { return }
             let timeItem = AVMutableMetadataItem()
             // 无系统常量（quickTimeMetadataStillImageTime
             // 不存在），用 mdta 标识字符串；真机 Live 的
@@ -480,8 +531,7 @@ extension CameraManager {
         }
         // 固定约 3 秒时间轴（续批六十八）：按下前/后各
         // 1.5 秒，首尾缺帧用最近帧垫齐，时长不再随
-        // 环形帧跨度缩水成只动两下
-        let startTime = pressTime - 1.5
+        // 环形帧跨度缩水成只动两下（startTime 见上）
         // 用 adaptor 自己的 pixelBufferPool（续批四十，
         // Apple 文档口径）：自建 pool 属性与 adaptor
         // 声明不一致时 append 可能抛异常
@@ -490,109 +540,26 @@ extension CameraManager {
             BootLog.write("live pixel pool nil")
             writer.cancelWriting(); completion(nil); return
         }
-        var appended = 0
-        // 均匀 30fps 时间轴（续批六十六）：环形帧再稀疏
-        // 也按 1/30 网格取最近一帧（重复帧复用已处理
-        // pixelBuffer 不重算），片段恒定帧率播放，
-        // 不再两帧跳/忽快忽慢。时长以首尾帧真实跨度为准
-        let duration = 3.0
-        let stepCount = Int((duration * 30).rounded())
-        var sourceIndex = 0
-        var uniqueUsed = Set<Int>()
-        var cachedIndex = -1
-        var cachedBuffer: CVPixelBuffer?
-        for step in 0...stepCount {
-          autoreleasepool {
-            let target = startTime + Double(step) / 30.0
-            while sourceIndex + 1 < frames.count,
-                  frames[sourceIndex + 1].time <= target {
-                sourceIndex += 1
-            }
-            // 目标时刻落在两帧之间取更近一帧，稀疏帧
-            // 也不长时间冻在旧帧上
-            if sourceIndex + 1 < frames.count,
-               frames[sourceIndex + 1].time - target
-                < target - frames[sourceIndex].time {
-                sourceIndex += 1
-            }
-            uniqueUsed.insert(sourceIndex)
-            let pixelBuffer: CVPixelBuffer?
-            if sourceIndex == cachedIndex {
-                pixelBuffer = cachedBuffer
-            } else {
-                guard let decoded = CIImage(
-                    data: frames[sourceIndex].data) else { return }
-                let raw = Self.uprightLiveFrame(
-                    decoded, angle: frames[sourceIndex].angle)
-                let ci = croppedToAspect(raw)
-                let processed = FilmProcessor.shared.process(
-                    ci, stock: stock, adj: adj, cubeLUT: cube,
-                    seed: 42 + CGFloat(sourceIndex), preview: false)
-                var buffer: CVPixelBuffer?
-                if let pool {
-                    CVPixelBufferPoolCreatePixelBuffer(
-                        nil, pool, &buffer)
-                }
-                guard let buffer else { return }
-                let placed = processed.transformed(
-                    by: CGAffineTransform(
-                        translationX: -processed.extent.origin.x,
-                        y: -processed.extent.origin.y))
-                FilmProcessor.shared.context.render(
-                    placed, to: buffer,
-                    bounds: CGRect(x: 0, y: 0,
-                                   width: width, height: height),
-                    colorSpace: FilmProcessor.sRGBSpace)
-                // 色彩标记随帧走（续批六十九）：无标记时
-                // 播放器按默认矩阵解 HEVC，滤镜色被洗淡
-                // 看着像没套；与 writer 709 标记对齐
-                CVBufferSetAttachment(
-                    buffer, kCVImageBufferColorPrimariesKey,
-                    kCVImageBufferColorPrimaries_ITU_R_709_2,
-                    .shouldPropagate)
-                CVBufferSetAttachment(
-                    buffer, kCVImageBufferTransferFunctionKey,
-                    kCVImageBufferTransferFunction_ITU_R_709_2,
-                    .shouldPropagate)
-                CVBufferSetAttachment(
-                    buffer, kCVImageBufferYCbCrMatrixKey,
-                    kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-                    .shouldPropagate)
-                cachedIndex = sourceIndex
-                cachedBuffer = buffer
-                pixelBuffer = buffer
-            }
-            guard let pixelBuffer else { return }
-            let pts = CMTime(seconds: Double(step) / 30.0,
-                             preferredTimescale: 600)
-            // 等就绪再 append，宁等不丢（续批六十六）：
-            // 旧版等 1 秒未就绪直接丢帧，编码一慢片段
-            // 就只剩几帧；上限 5 秒防 writer 卡死挂合成，
-            // 未就绪硬 append 抛 ObjC 异常的防线不变
-            var waited = 0
-            while !videoInput.isReadyForMoreMediaData, waited < 40,
-                  writer.status == .writing {
-                Thread.sleep(forTimeInterval: 0.005); waited += 1
-            }
-            if writer.status == .writing,
-               videoInput.isReadyForMoreMediaData {
-                if adaptor.append(pixelBuffer,
-                                  withPresentationTime: pts) {
-                    appended += 1
-                } else {
-                    BootLog.write("live video append failed: \(String(describing: writer.error))")
-                }
-            } else {
-                BootLog.write("live video frame dropped notReady status=\(writer.status.rawValue)")
-            }
-          }
-        }
-        BootLog.write("live video appended=\(appended) sourceFrames=\(frames.count) uniqueUsed=\(uniqueUsed.count) span=\(String(format: "%.2f", frames[frames.count - 1].time - frames[0].time)) duration=3.0")
+        // 音频交织喂入：按 PTS 与视频步进交错 append，
+        // 不再先写完整段视频（PTS 0->3 秒）才写音频
+        // （PTS 0->3 秒）——writer 交织判定会让
+        // videoInput.isReadyForMoreMediaData 长期为假等
+        // 音频追赶，顺序写轨即死等/大量丢帧。每步先喂
+        // PTS <= 当前视频 PTS+0.5 秒前瞻的音频样本。
         var audioAppended = 0
         var audioSkipped = 0
-        if let audioInput {
-            var lastAudioPTS = -1.0
-            for item in audio {
+        var audioIndex = 0
+        var lastAudioPTS = -1.0
+        let sortedAudio = audio.sorted { $0.time < $1.time }
+        func feedAudio(upTo limit: Double) {
+            guard let audioInput else {
+                audioIndex = sortedAudio.count
+                return
+            }
+            while audioIndex < sortedAudio.count {
+                let item = sortedAudio[audioIndex]
+                guard max(0, item.time - startTime) <= limit else { break }
+                audioIndex += 1
                 // timing 条目数只能是 0/1/numSamples（官方
                 // CMSampleBuffer.h），没有按条目数查询的 API：
                 // 先 entryCount=0/arrayToFill=nil 查询实际条目数
@@ -683,21 +650,128 @@ extension CameraManager {
                     audioSkipped += 1
                 }
             }
-            audioInput.markAsFinished()
         }
+        var appended = 0
+        // 均匀 30fps 时间轴（续批六十六）：环形帧再稀疏
+        // 也按 1/30 网格取最近一帧（重复帧复用已处理
+        // pixelBuffer 不重算），片段恒定帧率播放，
+        // 不再两帧跳/忽快忽慢。时长以首尾帧真实跨度为准
+        let duration = 3.0
+        let stepCount = Int((duration * 30).rounded())
+        var sourceIndex = 0
+        var uniqueUsed = Set<Int>()
+        var cachedIndex = -1
+        var cachedBuffer: CVPixelBuffer?
+        for step in 0...stepCount {
+            // 交织：先喂音频（+0.5 秒前瞻）与 1.5 秒
+            // 元数据，再 append 本步视频帧
+            feedAudio(upTo: Double(step) / 30.0 + 0.5)
+            if step >= 45 { feedMetadata() }
+          autoreleasepool {
+            let target = startTime + Double(step) / 30.0
+            while sourceIndex + 1 < frames.count,
+                  frames[sourceIndex + 1].time <= target {
+                sourceIndex += 1
+            }
+            // 目标时刻落在两帧之间取更近一帧，稀疏帧
+            // 也不长时间冻在旧帧上
+            if sourceIndex + 1 < frames.count,
+               frames[sourceIndex + 1].time - target
+                < target - frames[sourceIndex].time {
+                sourceIndex += 1
+            }
+            uniqueUsed.insert(sourceIndex)
+            let pixelBuffer: CVPixelBuffer?
+            if sourceIndex == cachedIndex {
+                pixelBuffer = cachedBuffer
+            } else {
+                guard let decoded = CIImage(
+                    data: frames[sourceIndex].data) else { return }
+                let raw = Self.uprightLiveFrame(
+                    decoded, angle: frames[sourceIndex].angle)
+                let ci = croppedToAspect(raw)
+                let processed = FilmProcessor.shared.process(
+                    ci, stock: stock, adj: adj, cubeLUT: cube,
+                    seed: 42 + CGFloat(sourceIndex), preview: false)
+                var buffer: CVPixelBuffer?
+                if let pool {
+                    CVPixelBufferPoolCreatePixelBuffer(
+                        nil, pool, &buffer)
+                }
+                guard let buffer else { return }
+                let placed = processed.transformed(
+                    by: CGAffineTransform(
+                        translationX: -processed.extent.origin.x,
+                        y: -processed.extent.origin.y))
+                FilmProcessor.shared.context.render(
+                    placed, to: buffer,
+                    bounds: CGRect(x: 0, y: 0,
+                                   width: width, height: height),
+                    colorSpace: FilmProcessor.sRGBSpace)
+                // 色彩标记随帧走（续批六十九）：无标记时
+                // 播放器按默认矩阵解 HEVC，滤镜色被洗淡
+                // 看着像没套；与 writer 709 标记对齐
+                CVBufferSetAttachment(
+                    buffer, kCVImageBufferColorPrimariesKey,
+                    kCVImageBufferColorPrimaries_ITU_R_709_2,
+                    .shouldPropagate)
+                CVBufferSetAttachment(
+                    buffer, kCVImageBufferTransferFunctionKey,
+                    kCVImageBufferTransferFunction_ITU_R_709_2,
+                    .shouldPropagate)
+                CVBufferSetAttachment(
+                    buffer, kCVImageBufferYCbCrMatrixKey,
+                    kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                    .shouldPropagate)
+                cachedIndex = sourceIndex
+                cachedBuffer = buffer
+                pixelBuffer = buffer
+            }
+            guard let pixelBuffer else { return }
+            let pts = CMTime(seconds: Double(step) / 30.0,
+                             preferredTimescale: 600)
+            // 等就绪再 append，宁等不丢（续批六十六）：
+            // 旧版等 1 秒未就绪直接丢帧，编码一慢片段
+            // 就只剩几帧；上限 5 秒防 writer 卡死挂合成，
+            // 未就绪硬 append 抛 ObjC 异常的防线不变
+            var waited = 0
+            while !videoInput.isReadyForMoreMediaData, waited < 40,
+                  writer.status == .writing {
+                Thread.sleep(forTimeInterval: 0.005); waited += 1
+            }
+            if writer.status == .writing,
+               videoInput.isReadyForMoreMediaData {
+                if adaptor.append(pixelBuffer,
+                                  withPresentationTime: pts) {
+                    appended += 1
+                } else {
+                    BootLog.write("live video append failed: \(String(describing: writer.error))")
+                }
+            } else {
+                BootLog.write("live video frame dropped notReady status=\(writer.status.rawValue)")
+            }
+          }
+        }
+        BootLog.write("live video done elapsed=\(String(format: "%.2f", CACurrentMediaTime() - synthStart)) appended=\(appended) sourceFrames=\(frames.count) uniqueUsed=\(uniqueUsed.count) span=\(String(format: "%.2f", frames[frames.count - 1].time - frames[0].time)) duration=3.0")
+        // 收尾喂完剩余音频（PTS 超出视频尾部的样本）与
+        // 元数据（正常已在 1.5 秒喂过，此处兜底）
+        feedAudio(upTo: .infinity)
+        feedMetadata()
+        audioInput?.markAsFinished()
+        BootLog.write("live audio done elapsed=\(String(format: "%.2f", CACurrentMediaTime() - synthStart)) appended=\(audioAppended) skipped=\(audioSkipped) source=\(audio.count)")
         // 视频/元数据在音频写完后才 markAsFinished：
         // 先关视频输入再 append 音频，writer 交织判定
         // 可能不再接受音频样本（无声回归面一并排除）
         videoInput.markAsFinished()
         metadataInput?.markAsFinished()
-        BootLog.write("live audio done appended=\(audioAppended) skipped=\(audioSkipped) source=\(audio.count), finishing writer")
+        BootLog.write("live finishing writer elapsed=\(String(format: "%.2f", CACurrentMediaTime() - synthStart))")
         writer.finishWriting {
             if writer.status == .failed {
                 BootLog.write("live writer failed: \(String(describing: writer.error))")
             }
             let ok = writer.status == .completed && appended >= 60
                 && FileManager.default.fileExists(atPath: url.path)
-            BootLog.write("live synthesize frames=\(appended) audioSource=\(audio.count) audioAppended=\(audioAppended) ok=\(ok)")
+            BootLog.write("live synthesize finish elapsed=\(String(format: "%.2f", CACurrentMediaTime() - synthStart)) frames=\(appended) audioSource=\(audio.count) audioAppended=\(audioAppended) ok=\(ok)")
             if !ok { try? FileManager.default.removeItem(at: url) }
             completion(ok ? url : nil)
         }

@@ -1339,7 +1339,7 @@ struct ContentView: View {
             // 设置齿轮放最后
             settingsTopButton
         }
-        .font(.system(size: 17, weight: .medium))
+        .font(.system(size: 15, weight: .medium))
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 16).padding(.top, 2).padding(.bottom, 2)
         // 防抖图标显隐时其余按钮平滑补位，不跳不留空；
@@ -1362,14 +1362,14 @@ struct ContentView: View {
             VStack(spacing: 1) {
                 ZStack {
                     Image(systemName: "hand.raised.fill")
-                        .font(.system(size: 16, weight: .medium))
+                        .font(.system(size: 15, weight: .medium))
                     if level == .off {
                         Image(systemName: "line.diagonal")
-                            .appIcon(size: 20)
+                            .appIcon(size: 18)
                     }
                 }
                 Text(level.label)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .lineLimit(1)
             }
             .foregroundStyle(level != .off ? Color.sunset : .gray)
@@ -1398,7 +1398,7 @@ struct ContentView: View {
             toggleTopMenu(.videoFormat)
         } label: {
             Text(camera.videoFormat.label)
-                .font(.system(size: 16, weight: .bold))
+                .font(.system(size: 15, weight: .bold))
                 .foregroundStyle(Color.appPrimaryText)
                 .frame(width: 68, height: 44)
                 .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
@@ -1433,7 +1433,7 @@ struct ContentView: View {
                 Image(systemName: camera.flashMode == .off ? "bolt.slash.fill" : "bolt.fill")
                     .foregroundStyle(camera.flashMode == .off ? .gray : Color.sunset)
                 if camera.flashMode == .auto {
-                    Text("A").font(.system(size: 16, weight: .bold))
+                    Text("A").font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.black)
                         .frame(width: 14, height: 14)
                         .background(Color.white, in: Circle())
@@ -1512,9 +1512,9 @@ struct ContentView: View {
             VStack(spacing: 1) {
                 Image(systemName: frontLandscapeActive
                       ? "rectangle.ratio.4.to.3" : "rectangle.dashed")
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: 15, weight: .medium))
                 Text(frontLandscapeActive ? "4:3" : aspect.label)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .lineLimit(1).minimumScaleFactor(0.8)
             }
             .foregroundStyle(frontLandscapeActive ? Color.sunset : Color.appPrimaryText)
@@ -1532,9 +1532,9 @@ struct ContentView: View {
         } label: {
             VStack(spacing: 0) {
                 Text(camera.rawEnabled ? "RAW" : "HEIF")
-                    .font(.system(size: 16, weight: .bold))
+                    .font(.system(size: 15, weight: .bold))
                 Text("\(camera.resolution.rawValue)")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Color.appPrimaryText.opacity(0.75))
             }
             .foregroundStyle(camera.rawEnabled ? Color.sunset : Color.appPrimaryText)
@@ -1552,10 +1552,10 @@ struct ContentView: View {
         } label: {
             ZStack {
                 Text("HDR")
-                    .font(.system(size: 16, weight: .bold))
+                    .font(.system(size: 15, weight: .bold))
                 if !camera.hdrEnabled {
                     Image(systemName: "line.diagonal")
-                        .appIcon(size: 24)
+                        .appIcon(size: 20)
                 }
             }
             .foregroundStyle(camera.hdrEnabled ? Color.sunset : .gray)
@@ -2548,7 +2548,7 @@ struct ContentView: View {
             // 官方气泡盖文字上方折射放大（续批六十三）：
             // 宽 item、高 40，拖动横拉 1.08 后半宽 37.8<
             // 首档中心 39、纵胀 42.8<轨道 48，不越缘无残影
-            LiquidDragBubble(width: bubbleWidth, height: height - 8 * capsuleScale,
+            LiquidDragBubble(width: bubbleWidth, height: 38 * capsuleScale,
                              dragging: modeDragging,
                              stretchX: 1.22)
                 .offset(x: (modeDragX ?? centers[current]) - bubbleWidth / 2)
@@ -3185,21 +3185,40 @@ struct ContentView: View {
         }
     }
 
-    /// 紧凑态胶片预览（续批七十一）：只有风格预览条，
-    /// 末尾即「自定义」按钮；详细调节上拖展开
+    /// 胶片预览（Fu 2026-12-29 定）：「自定义」移到风格名
+    /// 右侧空位（风格名居中、左侧留空对称），原自定义整行
+    /// 收缩删除；滤镜下默认显示模拟强度，小/大卡片同布局
+    /// 不跳位，展开态强度不再重复一份、质感整体上移
     private var compactFilmBody: some View {
-        StyleThumbnailStrip(
-            stock: $stock, adj: adj, cubeCache: cubeCache,
-            baseImage: drawerSnapshot, refreshToken: drawerSnapshotToken,
-            onCustomize: {
-                paletteBackup = (adj.paletteTone, adj.paletteColor,
-                                 adj.paletteIntensity)
-                withAnimation(glassSpring) {
-                    controlExpanded = false
-                    controlShowsPalette = true
+        VStack(spacing: 10) {
+            ZStack(alignment: .topTrailing) {
+                StyleThumbnailStrip(
+                    stock: $stock, adj: adj, cubeCache: cubeCache,
+                    baseImage: drawerSnapshot,
+                    refreshToken: drawerSnapshotToken,
+                    onCustomize: nil,
+                    precache: true).equatable()
+                Button {
+                    paletteBackup = (adj.paletteTone, adj.paletteColor,
+                                     adj.paletteIntensity)
+                    withAnimation(glassSpring) {
+                        controlExpanded = false
+                        controlShowsPalette = true
+                    }
+                    Haptics.impact(.light)
+                } label: {
+                    Text("自定义")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(Color.appPrimaryText)
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 8)
+                        .liquidGlass(cornerRadius: 999, interactive: true)
+                        .contentShape(Capsule())
                 }
-            },
-            precache: true).equatable()
+                .accessibilityLabel("自定义调色板")
+            }
+            AnyView(strengthRow)
+        }
     }
 
     /// 展开态详细调节（续批七十一合并原二级/三级）：
@@ -3209,10 +3228,8 @@ struct ContentView: View {
     /// 各区 AnyView 擦除保泛型嵌套封顶（续批六十二）。
     private var controlPanelBody: some View {
         VStack(alignment: .leading, spacing: 18) {
-            VStack(spacing: 10) {
-                AnyView(strengthRow)
-                TextureControlsView(adj: $adj).equatable()
-            }
+            // 强度已在滤镜下默认显示，展开态只接质感上移
+            TextureControlsView(adj: $adj).equatable()
             AnyView(qualitySection)
             AnyView(aspectSection)
             // 相机介绍整块已删（续批七十三，含图标/标签/

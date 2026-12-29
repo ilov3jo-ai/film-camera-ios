@@ -381,7 +381,7 @@ struct LiquidDragBubble: View {
             // 极淡垫底压上下透字（续批七十三）：玻璃弧面
             // 压文字上下缘折射出鬼影，垫黑 0.10 + 细描边
             // 只压鬼影不盖字，折射放大仍在
-            Capsule().fill(AppTheme.bubbleSeal(dragging ? backingOpacity * 0.6 : backingOpacity))
+            Capsule().fill(AppTheme.bubbleSeal(backingOpacity * 0.6))
                 // 边缘渐变压上下透字（续批七十五）：只在上下缘
                 // 加深、中间透亮，不整面抬不透明度；无色散渐变，
                 // 只留一条白细高光描边保清玻璃
@@ -389,12 +389,12 @@ struct LiquidDragBubble: View {
                 // 上下缘高衬底渐变封死不透字不变形，
                 // 左右保留玻璃透感折射
                 .overlay(Capsule().fill(LinearGradient(
-                    stops: [.init(color: AppTheme.bubbleSeal(0.18), location: 0),
-                            .init(color: AppTheme.bubbleSeal(0.10), location: 0.22),
+                    stops: [.init(color: AppTheme.bubbleSeal(0.06), location: 0),
+                            .init(color: AppTheme.bubbleSeal(0.03), location: 0.22),
                             .init(color: Color.clear, location: 0.38),
                             .init(color: Color.clear, location: 0.62),
-                            .init(color: AppTheme.bubbleSeal(0.10), location: 0.78),
-                            .init(color: AppTheme.bubbleSeal(0.18), location: 1)],
+                            .init(color: AppTheme.bubbleSeal(0.03), location: 0.78),
+                            .init(color: AppTheme.bubbleSeal(0.06), location: 1)],
                     startPoint: .top, endPoint: .bottom)))
                 .overlay(Capsule().strokeBorder(
                     AppTheme.bubbleHighlight, lineWidth: 1))
@@ -1930,6 +1930,7 @@ struct PaletteDotGridView: View, Equatable {
             let stepY = (canvasSize.height - insetY * 2) / CGFloat(rows)
             for row in 0...rows {
                 for col in 0...cols {
+                    if (row == 0 || row == rows) && (col == 0 || col == cols) { continue }
                     let center = CGPoint(x: insetX + CGFloat(col) * stepX,
                                          y: insetY + CGFloat(row) * stepY)
                     let rect = CGRect(x: center.x - 1.75, y: center.y - 1.75,
@@ -2132,7 +2133,7 @@ struct NativeEditTabBar: View, Equatable {
                 .frame(width: width, height: 48)
             LiquidDragBubble(width: bubbleWidth, height: 38,
                              dragging: dragging, stretchX: 1.08,
-                             backingOpacity: 0.06)
+                             backingOpacity: 0.20)
                 .offset(x: (dragX ?? centers[current]) - bubbleWidth / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(tabs.enumerated()), id: \.offset) { i, tab in

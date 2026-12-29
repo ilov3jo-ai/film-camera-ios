@@ -681,18 +681,69 @@ struct AlbumView: View {
         .onChange(of: pickerItems) { _, items in
             if !items.isEmpty { importPicked(items) }
         }
-        // 删除确认挂根视图（非底栏/网格内）：系统 action sheet
-        // 从安全区底部完整升起，不被多选底栏/网格裁切或压住
-        .confirmationDialog(
-            "删除所选 \(selectedPaths.count) 张照片？",
-            isPresented: $showDeleteConfirm, titleVisibility: .visible) {
-            Button("删除（含 Live/RAW 配对）", role: .destructive) {
-                deleteSelected()
+        // 删除确认自定义无箭头卡片（Fu 定）：系统
+        // confirmationDialog 在 iOS 26 渲染成带箭头弹窗
+        // 并盖住多选底栏；改为屏幕中下、底栏上方留
+        // 间距的卡片，不遮底部导出/删除按钮，点外取消
+        .overlay {
+            if showDeleteConfirm {
+                ZStack(alignment: .bottom) {
+                    Color.black.opacity(0.25).ignoresSafeArea()
+                        .onTapGesture { showDeleteConfirm = false }
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("删除所选 \(selectedPaths.count) 张照片？")
+                            .font(.headline)
+                            .foregroundStyle(Color.appPrimaryText)
+                        Text("只删 APP 相册里的副本，系统相册不受影响")
+                            .font(.caption)
+                            .foregroundStyle(Color.appPrimaryText.opacity(0.7))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button(role: .destructive) {
+                            showDeleteConfirm = false
+                            deleteSelected()
+                        } label: {
+                            Text("删除（含 Live/RAW 配对）")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color.red, in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        Button {
+                            showDeleteConfirm = false
+                        } label: {
+                            Text("取消").font(.subheadline.bold())
+                                .foregroundStyle(Color.appPrimaryText)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .liquidGlass(cornerRadius: 999,
+                                             interactive: true)
+                                .contentShape(Capsule())
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: 340)
+                    .background(AppTheme.panelBacking,
+                                in: RoundedRectangle(
+                                    cornerRadius: GlassRadius.small,
+                                    style: .continuous))
+                    .overlay(RoundedRectangle(
+                        cornerRadius: GlassRadius.small,
+                        style: .continuous)
+                        .strokeBorder(AppTheme.stroke,
+                                      lineWidth: 1))
+                    .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
+                    .padding(.horizontal, 20)
+                    // 底栏高约 72（含上下边距），卡片底边
+                    // 再抬 24 间距，完整露在底栏上方
+                    .padding(.bottom, 96)
+                    .transition(.scale(scale: 0.92, anchor: .bottom)
+                        .combined(with: .opacity))
+                }
             }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("只删 APP 相册里的副本，系统相册不受影响")
         }
+        .animation(.tapSelect, value: showDeleteConfirm)
         .onChange(of: viewing?.id) { _, newID in
             if newID == nil { Task { await load() } }
         }
