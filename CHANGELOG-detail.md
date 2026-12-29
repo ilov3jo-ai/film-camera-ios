@@ -570,3 +570,41 @@
 11. 相册保存/编辑按钮改小（AlbumManager）：headline→subheadline.bold，内边距收至与顶栏 40 高统一量级。
 12. 编辑选滤镜预览不生效真根因（EditView）：scheduleRender 跳过条件 &&/|| 优先级错误致清晰帧后换 stock 被吞；加括号修正+点选 force 强制重绘（含已选同款）。
 - 自检：13 Swift 花括号全配平；check_luts exit 0，14 条既有警告。未上传未打包。上传清单：FilmCamera/AlbumManager.swift、CameraView.swift、EditView.swift、GlassComponents.swift、TextureRefiner.swift + CHANGELOG-detail.md。
+
+## 续批七十五（2026-12-29 界面收口，未测试未打包未上传）
+1. 图标定版（Assets.xcassets/AppIcon.appiconset）：浅色暖米白/深色深黑几何落日 1024 满幅方角替换 AppIcon-1024/AppIcon-dark-1024，Contents.json 深色 luminosity 配置核对正确。
+2. 按钮对称等比例（GlassComponents/CameraView/AlbumManager）：新增 ButtonSize 令牌（36 视觉/44 热区/44 底栏编辑/52 主操作上限，快门原生单独）；顶栏格式钮 48×44 收至 44×44 与同排等大；相册大图页三圆钮图标统一 16（原 16/17/16），视觉 40/热区 44 左右一致。审计确认：顶栏其余 44 等大、底栏四圆 56 对称、模式三档等宽、编辑取消/保存 68×38 对称标题居中、相册顶栏 38 对称——已合规不生硬改；视频格式 68 宽为文字必需保留。
+3. 深浅配色+日落橙（GlassComponents）：sunset #FF8C3C 只用于选中/主操作/强调；新增 sunsetOnLight 压深版，编辑底栏选中字浅色用压深、深色用本色保对比。
+4. 玻璃减噪防透字（GlassComponents）：LiquidDragBubble 衬底保留（批次74值不动）+ 上下边缘渐变压透字、中间透亮，白细高光 0.08→0.14；代码内无 AngularGradient 色散层可降；旧系统 tint 实心 0.22→0.14。iOS26 原生玻璃路径不动。
+5. 手势收口（CameraView）：onDisappear 补清理 Live 长按任务/AE-AF 任务/快门与看原图残留（原只停水平仪+倒计时）。审计确认已合规不改：快门显式 PressReportingButtonStyle 覆盖根 TapPress、胶片抽屉下滑只绑抓手+顶栏、模式胶囊按下弹簧/拖动禁动画跟手/松手吸附切换、六点面板批次74闩锁不动。
+6. 打包清理核实（project.pbxproj）：Resources 仅 Assets.xcassets+LUTs，refs/（约24.2MB）、tools/（约61KB）、根目录样张（约1.5MB）本就不在 App Target，未进安装包，本批无包体收益不夸大；仓库文件保留。LUTs 约12.6MB 为运行时必需不动。
+7. 不加新功能、不恢复 4K120、不降画质、不改 LUT、不动批次74十二条逻辑。
+- 自检：见交付报告。未测试未打包未上传，Fu 测批次74后有问题合并改。上传清单（待 Fu 指示）：FilmCamera/GlassComponents.swift、CameraView.swift、AlbumManager.swift、Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png、AppIcon-dark-1024.png + CHANGELOG-detail.md。
+
+续批七十五合并（界面收口 + Fu 批次74验收反馈，2026-12-29，未测试未打包）：
+1. 图标定版深浅两版、按钮对称审计、日落橙规范、玻璃减噪、手势收口（收口批）。
+2. 油润高频保留 0.75→0.84、半径系数 0.0011→0.0009，边缘接近原生不过锐。
+3. 相册多选勾圈：选中橙底白勾白边，未选中白底细边；导出按钮改“导出”，删除/导出等宽等高统一。
+4. Live 原生逻辑：长按开始先震动、播一次不循环、播完/松手停回封面；音频会话预载即切 playback，播放时强制 unmute/volume=1/音轨启用并记 BootLog 诊断。
+5. 气泡上下封边高衬底渐变、左右透感，文字层在气泡上方不透字不变形；编辑底栏气泡衬底归零选中橙字清晰；变焦胶囊放大一档（档宽46→52、轨道48→54、字14→15）。
+6. 编辑滤镜预览根因：渲染中选滤镜记 pending，旧帧被 generation 丢弃后 pending 冲刷不带 force 被同参数跳过吞掉；现 pending 带 force 且清快照冲刷。
+
+续批七十五追加（相册信息面板，2026-12-29，未测试未打包）：
+1. 信息面板挤压保存/编辑（AlbumManager PhotoViewerView）：chrome 与信息卡由 Group 改 ZStack 叠层，玻璃容器不再纵向排布挤压；信息卡打开时保存/编辑淡出不可点（占位保留、位置固定底部），关闭恢复，toast 同步隐藏；顶栏返回/信息/删除/计数保持。
+2. 信息面板顶部相机名截断（AlbumManager infoOverlay）：顶部不再显示相机/滤镜名，标题固定「照片信息」+ 关闭钮不截断不重叠；机型·滤镜移入下方「风格」行完整换行，设备行原有换行保留。
+3. 面板透底花字（AlbumManager infoOverlay）：玻璃下加 appBackground 0.86 衬底（浅色灰白/深色黑），深浅模式文字都清晰，玻璃高光保留。
+
+续批七十五追加（配色系统化统一，2026-12-29，未测试未打包未上传）：
+1. 设计令牌 AppTheme（GlassComponents）：面板背板基色浅色暖灰白 #F7F4EE/深色深灰黑 #121214、弹窗背板统一浓度 0.86、大玻璃弱垫 0.10、描边浅黑雾 0.12/深白雾 0.16、主/次/弱文字三档、日落橙选中深色本色 #FF8C3C/浅色压深版、橙底黑字 onAccent、取景轨道背板/描边/字色、气泡封边、遮罩三档、玻璃阴影，全部一处定义。
+2. 弹窗背板统一：照片信息面板（原 appBackground 0.86）、删除确认弹窗（原 appPanel 浅 0.88/深 0.72）、减弱透明度回退面（原 appBackground 0.96）改同一 AppTheme.panelBacking 同浓度；appPanel 定义对齐同值，编辑页渐变随之统一。抽屉/菜单/编辑面板大玻璃弱垫改同色系 panelBaseDark 0.10（保折射不盖死，浅色面仍 0 防发灰），恒深色面不靠 trait 解析防浅色外观垫变白。
+3. 按钮/控件统一：选中段与主按钮橙底文字全改 onAccent（Glass/Camera/Album/Edit/AppState 共 20 处）、分段未选底/编辑轨道/HDR 标签改 fill 令牌、编辑轨道描边/删除弹窗描边/编辑分割线改 stroke 令牌、变焦模式轨道改 track 令牌、抽屉抓手改 fill 令牌、菜单/抽屉/引导遮罩改 scrim 令牌、气泡封边改 bubbleSeal 令牌（值不变）。
+4. 未动：照片/滤镜/调色板内容色、红色删除与录制点、快门白环、勾圈橙底白勾、布局手势功能与批次74/75已修逻辑。深浅对比：浅背板配近黑字、深背板配白字、日落橙浅色压深版再压一档至对比 4.58:1、深色本色 8.08:1（令牌值核算）。
+- 自检：13 Swift 花括号全配平（FilmFilterEngine 圆括号差为既有字符串内容）；AppTheme 引用 57 处分布 6 文件。未构建未上传，待 Fu 指示测试打包。上传清单：FilmCamera/GlassComponents.swift、CameraView.swift、AlbumManager.swift、EditView.swift、AppState.swift、FilmCameraApp.swift + CHANGELOG-detail.md（与批次75其余改动合并去重）。
+
+续批七十五追加（Live 无声音根因，2026-12-29，未测试未打包未上传）：
+1. 根因一（主）：ensureLiveAudioInput 只在麦克风已授权时挂输入+音频输出，进 Live 从不请求权限。续批二十删照片档 Live 死代码时连麦克风挂载/权限请求一并删除；未录过视频或重装后权限未定者，环形缓冲恒无音频样本，合成 MOV 无音轨，APP 内与导出系统相册都无声（最早原生 Live 有声音、现版无声与此吻合）。修：setLiveMode(true) 时 notDetermined 即 requestAccess，授权回来 prepareLiveAudio 独立事务补挂；denied/restricted 明示 toast「麦克风权限未开启，Live 无声」不静默。
+2. 根因二：冷启动直进 Live 时 configure 只挂录制音频不挂 Live 麦克风，恒无声；改 queueLiveMode 时 ensureLiveAudioInput。
+3. 根因三：相册播放把 AVAudioSession 切 .playback 后回 Live，采集会话已运行不自动切回，麦克风样本静音/不来；ensureLiveAudioInput 挂齐后显式切 playAndRecord/videoRecording 并激活。
+4. 合成写入加固（LiveCapture）：音频 timing entries=1 时 duration 改整段 numSamples/采样率（旧版恒单样本时长，整段压成 1/48000 秒，AAC 可能丢弃）；视频/元数据 markAsFinished 移到音频 append 之后，排除 writer 交织不再接受音频；BootLog 记录 audioSource/audioAppended/audioSkipped，真机无声可定位是无样本还是没写进。
+5. 导出配对 MOV 为同一合成文件（AlbumManager/PhotoSaver pairedVideo 原样透传），音轨写入后导出自动带声，不另转码。
+- 自检：13 Swift 花括号配平。未构建未上传，待 Fu 指示。上传清单追加：FilmCamera/VideoRecorder.swift、CameraControl.swift、LiveCapture.swift + CHANGELOG-detail.md。
