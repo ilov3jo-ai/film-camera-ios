@@ -44,6 +44,11 @@ struct EditView: View {
     /// 渲染流水线：单飞 + 待渲染合并（见 scheduleRender）
     @State private var renderInFlight = false
     @State private var renderPending = false
+    /// 待渲染是否强制（续批七十五根因修复）：渲染中选
+    /// 滤镜记 pending，旧帧完成被 generation 丢弃后，
+    /// 若 pending 冲刷不带 force，会被同参数跳过吞掉
+    /// （快照在渲染启动时已记为新参数），预览永不变
+    @State private var renderPendingForce = false
     @State private var renderGeneration = 0
     /// 上次已启动渲染的参数快照：同参数不重复渲染
     /// （松手冲刷/onAppear 与 onChange 重复触发时直接跳过）
@@ -299,7 +304,7 @@ struct EditView: View {
                         if isSaving {
                             ProgressView().tint(.black)
                         } else {
-                            Text("保存").font(.footnote.bold()).foregroundStyle(.black)
+                            Text("保存").font(.footnote.bold()).foregroundStyle(AppTheme.onAccent)
                                 .lineLimit(1)
                         }
                     }
@@ -544,11 +549,11 @@ struct EditView: View {
             paramRow("饱和", value: $adj.saturation, range: 0...2,
                      format: { String(format: "%.2f", $0) },
                      resetValue: 1)
-            Divider().overlay(Color.appFill.opacity(0.15)).padding(.vertical, 3)
+            Divider().overlay(AppTheme.stroke).padding(.vertical, 3)
             paramRow("Halation", value: $adj.halation, range: 0...1, format: percent, resetValue: 0.12)
             paramRow("暗角", value: $adj.vignette, range: 0...1, format: percent, resetValue: stock.vignette)
             paramRow("漏光", value: $adj.lightLeak, range: 0...1, format: percent, resetValue: 0)
-            Divider().overlay(Color.appFill.opacity(0.15)).padding(.vertical, 3)
+            Divider().overlay(AppTheme.stroke).padding(.vertical, 3)
             Button {
                 let keepAperture = adj.aperture
                 adj = FilmAdjustments()
@@ -636,6 +641,7 @@ struct EditView: View {
         renderGeneration += 1
         if renderInFlight {
             renderPending = true
+            if force { renderPendingForce = true }
             return
         }
         startRender(adj: currentAdj, lutID: lutID, fast: fast)
@@ -692,7 +698,13 @@ struct EditView: View {
                 if renderPending {
                     renderPending = false
                     pendingClearRender = false
-                    scheduleRender()
+                    let pendingForce = renderPendingForce
+                    renderPendingForce = false
+                    // 旧帧已被丢弃，快照不能算已渲染：
+                    // 清快照 + 带 force 冲刷，选滤镜必出图
+                    lastRenderStockID = nil
+                    lastRenderAdj = nil
+                    scheduleRender(force: pendingForce)
                 } else if pendingClearRender {
                     pendingClearRender = false
                     scheduleRender(clearOnly: true)

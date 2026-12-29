@@ -799,7 +799,7 @@ struct AlbumView: View {
         } label: {
             Label("删除", systemImage: "trash")
                 .font(.headline).foregroundStyle(.red)
-                .frame(width: 104, height: 50)
+                .frame(maxWidth: .infinity).frame(height: 50)
                 .liquidGlass(cornerRadius: 999, interactive: true)
         }
         .disabled(isExportingBatch || selectedPaths.isEmpty)
@@ -813,15 +813,15 @@ struct AlbumView: View {
                     HStack(spacing: 8) {
                         ProgressView().tint(.black)
                         Text("正在导出 \(exportDone)/\(exportTotal)…")
-                            .font(.headline).foregroundStyle(.black)
+                            .font(.headline).foregroundStyle(AppTheme.onAccent)
                             .lineLimit(1)
                     }
                 } else {
                     Label(selectedPaths.isEmpty
-                          ? "导出到系统相册"
-                          : "导出到系统相册（\(selectedPaths.count) 张）",
+                          ? "导出"
+                          : "导出（\(selectedPaths.count)）",
                           systemImage: "square.and.arrow.down")
-                        .font(.headline).foregroundStyle(.black)
+                        .font(.headline).foregroundStyle(AppTheme.onAccent)
                         .lineLimit(1).minimumScaleFactor(0.8)
                 }
             }
@@ -1350,13 +1350,14 @@ private struct AlbumThumbnailView: View, Equatable {
                     ZStack {
                         if isSelected {
                             Circle().fill(Color.sunset)
+                                .overlay(Circle().strokeBorder(Color.white.opacity(0.9), lineWidth: 1.5))
                             Image(systemName: "checkmark")
                                 .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(.black)
+                                .foregroundStyle(.white)
                         } else {
-                            Circle().strokeBorder(Color.appPrimaryText.opacity(0.9),
-                                                  lineWidth: 1.5)
-                                .background(Circle().fill(.black.opacity(0.25)))
+                            Circle().fill(Color.white.opacity(0.88))
+                                .overlay(Circle().strokeBorder(Color.black.opacity(0.28),
+                                                              lineWidth: 1.2))
                         }
                     }
                     .frame(width: 24, height: 24)
@@ -1538,7 +1539,11 @@ private struct PhotoViewerView: View {
             // 删除确认挂下方根视图走系统呈现，恒在最上完整可见
             // 玻璃容器只包 chrome+信息卡（续批六十五），
             // 不再套整个看图页/分页图，排除吃手势嫌疑
-            Group {
+            // ZStack 叠层（续批七十五追加）：旧 Group 在
+            // GlassEffectContainer 内被纵向排布，信息卡打开
+            // 把保存/编辑挤到照片中间；叠层后 chrome 位置
+            // 固定底部，信息卡只盖在其上
+            ZStack {
                 chrome.zIndex(2)
                 if showInfo {
                     infoOverlay.zIndex(3)
@@ -1596,14 +1601,14 @@ private struct PhotoViewerView: View {
                     }
                     .padding(16)
                     .frame(width: 264)
-                    .background(Color.appPanel,
+                    .background(AppTheme.panelBacking,
                                 in: RoundedRectangle(
                                     cornerRadius: GlassRadius.small,
                                     style: .continuous))
                     .overlay(RoundedRectangle(
                         cornerRadius: GlassRadius.small,
                         style: .continuous)
-                        .strokeBorder(Color.appPrimaryText.opacity(0.12),
+                        .strokeBorder(AppTheme.stroke,
                                       lineWidth: 1))
                     .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
                 }
@@ -1788,7 +1793,7 @@ private struct PhotoViewerView: View {
     }
 
     /// 信息卡（统一版式，照片/Live/视频同一套行序，左右滑
-    /// 对比时不跳版）：滤镜名置顶 + 类型徽标行（LIVE/RAW/
+    /// 对比时不跳版）：「照片信息」标题 + 类型徽标行（LIVE/RAW/
     /// HDR/视频），下方固定行 类型/文件/尺寸/时间/参数/设备/
     /// 位置/动态，缺项写「未记录」占位；下滑或点关闭收起。
     private var infoOverlay: some View {
@@ -1796,19 +1801,15 @@ private struct PhotoViewerView: View {
             Spacer().allowsHitTesting(false)
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    // 加载中不误报「滤镜未记录」；原生照片的
-                    // 「原生」判定在 PhotoInfo.fillPhoto（9/10）
-                    HStack(spacing: 6) {
-                        Image(systemName: "camera.filters")
-                        Text(infoFilterLabel)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false,
-                                       vertical: true)
-                    }
-                    .font(.headline)
-                    .foregroundStyle(Color.appPrimaryText)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .layoutPriority(1)
+                    // 顶部不再显示相机/滤镜名（续批七十五追加
+                    // Fu 定：长名截断只剩一字、图标重叠）；
+                    // 标题固定「照片信息」，机型·滤镜移入下方
+                    // 「风格」行完整换行显示
+                    Text("照片信息")
+                        .font(.headline)
+                        .foregroundStyle(Color.appPrimaryText)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .layoutPriority(1)
                     Spacer(minLength: 8)
                     Button {
                         showInfo = false
@@ -1847,6 +1848,7 @@ private struct PhotoViewerView: View {
                         }
                         Spacer(minLength: 0)
                     }
+                    infoRow("风格", infoFilterLabel)
                     infoRow("类型", info.kindText)
                     infoRow("文件", info.fileName)
                     infoRow("尺寸", info.sizeText)
@@ -1861,6 +1863,12 @@ private struct PhotoViewerView: View {
                 }
             }
             .padding(18)
+            // 加深衬底（续批七十五追加）：纯玻璃透底过重、
+            // 文字区花；玻璃下垫 appBackground 高不透明度
+            // （浅色灰白/深色黑），深浅都清晰，玻璃高光保留
+            .background(AppTheme.panelBacking,
+                        in: RoundedRectangle(cornerRadius: GlassRadius.large,
+                                             style: .continuous))
             .liquidGlass(cornerRadius: GlassRadius.large)
             .padding(.horizontal, 14)
             .padding(.bottom, 14)
@@ -1882,7 +1890,7 @@ private struct PhotoViewerView: View {
             .foregroundStyle(Color.appPrimaryText)
             .padding(.horizontal, 9).padding(.vertical, 5)
             // 信息卡本身已是玻璃，徽标用实色底免 glass-on-glass（续批四十八）
-            .background(Color.appFill.opacity(0.18), in: Capsule())
+            .background(AppTheme.fill.opacity(0.18), in: Capsule())
             .accessibilityLabel(title)
     }
 
@@ -1918,7 +1926,7 @@ private struct PhotoViewerView: View {
                     if showInfo { showInfo = false } else { openInfo() }
                 } label: {
                     Image(systemName: "info.circle")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(Color.appPrimaryText)
                         .frame(width: 40, height: 40)
                         .liquidGlass(cornerRadius: 999, interactive: true)
@@ -1956,7 +1964,7 @@ private struct PhotoViewerView: View {
                 }
             }
             Spacer().allowsHitTesting(false)
-            if let toast {
+            if let toast, !showInfo {
                 Text(toast)
                     .font(.footnote).foregroundStyle(Color.appPrimaryText)
                     .lineLimit(2).multilineTextAlignment(.center)
@@ -1989,7 +1997,7 @@ private struct PhotoViewerView: View {
                     if let currentURL { onEdit(currentURL) }
                 } label: {
                     Label("编辑", systemImage: "slider.horizontal.3")
-                        .font(.subheadline.bold()).foregroundStyle(.black)
+                        .font(.subheadline.bold()).foregroundStyle(AppTheme.onAccent)
                         .padding(.horizontal, 20).padding(.vertical, 9)
                         .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
                         .contentShape(Capsule())
@@ -1997,7 +2005,12 @@ private struct PhotoViewerView: View {
                 .disabled(currentURL == nil)
                 .accessibilityLabel("编辑这张照片")
             }
-            .opacity(dismissOffset > 8 ? 0.25 : 1)
+            // 信息卡打开时保存/编辑淡出不可点（续批七十五
+            // 追加），占位保留位置固定底部不被面板挤压；
+            // 关闭面板恢复。顶栏返回/信息/删除/计数不变
+            .opacity(showInfo ? 0 : (dismissOffset > 8 ? 0.25 : 1))
+            .allowsHitTesting(!showInfo)
+            .accessibilityHidden(showInfo)
         }
         .padding(.horizontal, 18).padding(.vertical, 14)
     }
@@ -2210,17 +2223,9 @@ private struct PhotoViewerPage: View, Equatable {
             for: .AVPlayerItemDidPlayToEndTime)) { note in
             if let item = note.object as? AVPlayerItem,
                item === livePlayer?.currentItem {
-                if liveHolding, let livePlayer {
-                    // 按住不松循环播（续批六十八）
-                    livePlayer.seek(to: .zero, toleranceBefore: .zero,
-                                    toleranceAfter: .zero) { _ in
-                        if liveHolding {
-                            livePlayer.playImmediately(atRate: 1)
-                        }
-                    }
-                } else {
-                    stopLive()
-                }
+                // 原生逻辑（续批七十五）：长按一次只播一次，
+                // 播完停回封面，绝不循环
+                stopLive()
             }
         }
     }
@@ -2229,6 +2234,9 @@ private struct PhotoViewerPage: View, Equatable {
     /// 缓冲拉满、不等缓冲策略，长按即刻出帧
     private func prepareLivePlayer() {
         guard livePlayer == nil, let liveURL else { return }
+        try? AVAudioSession.sharedInstance().setCategory(
+            .playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
         let item = AVPlayerItem(url: liveURL)
         item.preferredForwardBufferDuration = 3
         // 预载轨道/时长（续批六十九）：长按时现解析
@@ -2245,6 +2253,9 @@ private struct PhotoViewerPage: View, Equatable {
 
     private func startLive() {
         guard scale <= 1.01, liveURL != nil, !livePlaying else { return }
+        // 原生逻辑（续批七十五）：长按识别瞬间先震动，
+        // 再开始播放，不等播完
+        Haptics.impact(.medium)
         // 音频会话（续批七十四修无声）：Live MOV 有 AAC
         // 音轨（LiveCapture 写入），但会话停在拍摄的
         // playAndRecord/ambient 时播放被静音开关压掉；
@@ -2254,6 +2265,14 @@ private struct PhotoViewerPage: View, Equatable {
         try? AVAudioSession.sharedInstance().setActive(true)
         prepareLivePlayer()
         guard let livePlayer else { return }
+        livePlayer.isMuted = false
+        livePlayer.volume = 1
+        // 音轨存在性/启用诊断（续批七十五修无声）
+        let audioTracks = livePlayer.currentItem?.tracks.filter {
+            $0.assetTrack?.mediaType == .audio
+        } ?? []
+        audioTracks.forEach { $0.isEnabled = true }
+        BootLog.write("live play audioTracks=\(audioTracks.count) muted=\(livePlayer.isMuted) volume=\(livePlayer.volume) category=\(AVAudioSession.sharedInstance().category.rawValue)")
         // 已播过才回 0 秒（容差 0 精确回首帧），
         // 预载停在 0 秒时直接播不 seek
         livePlaying = true
@@ -2267,7 +2286,6 @@ private struct PhotoViewerPage: View, Equatable {
         } else {
             livePlayer.playImmediately(atRate: 1)
         }
-        Haptics.impact(.light)
     }
 
     /// 停播回静图并回 0 秒待下次长按（续批六十六）：

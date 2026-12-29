@@ -412,14 +412,14 @@ extension FilmProcessor {
         guard let kernel = Self.oilyFreqKernel else { return img }
         let low = img.clampedToExtent()
             .applyingFilter("CIGaussianBlur", parameters: [
-                kCIInputRadiusKey: max(1.0, maxSide * 0.0011)])
+                kCIInputRadiusKey: max(1.0, maxSide * 0.0009)])
             .cropped(to: extent)
-        // 高频保留 0.75（续批七十四）：0.62 真机偏糊，
+        // 高频保留 0.84（续批七十五）：0.75 边缘仍软，
         // 抬回保文字/纹理，半径同步收小只卸锐化过冲
         guard let out = kernel.apply(
             extent: extent,
             roiCallback: { _, rect in rect },
-            arguments: [img, low, Float(0.75)]) else { return img }
+            arguments: [img, low, Float(0.84)]) else { return img }
         return out.cropped(to: extent)
     }
 

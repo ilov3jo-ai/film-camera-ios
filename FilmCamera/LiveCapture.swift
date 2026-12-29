@@ -575,9 +575,9 @@ extension CameraManager {
             }
           }
         }
-        videoInput.markAsFinished()
-        metadataInput?.markAsFinished()
         BootLog.write("live video appended=\(appended) sourceFrames=\(frames.count) uniqueUsed=\(uniqueUsed.count) span=\(String(format: "%.2f", frames[frames.count - 1].time - frames[0].time)) duration=3.0")
+        var audioAppended = 0
+        var audioSkipped = 0
         if let audioInput {
             var lastAudioPTS = -1.0
             for item in audio {
@@ -620,7 +620,9 @@ extension CameraManager {
                 let basePTS = max(0, item.time - startTime)
                 // 与上一段音频尾部重叠也跳过，writer 对
                 // 音频时间重叠报错/异常
-                guard basePTS >= lastAudioPTS else { continue }
+                guard basePTS >= lastAudioPTS else {
+                    audioSkipped += 1; continue
+                }
                 let shift = basePTS
                     - timings[0].presentationTimeStamp.seconds
                 for i in timings.indices {
@@ -631,8 +633,14 @@ extension CameraManager {
                     // duration/decode 归一（续批四十）：
                     // 源样本 duration 可能 invalid，带进
                     // CreateCopy 后 append 抛异常
+                    // entries=1 时一条 timing 代表整段
+                    // numSamples，duration 须为整段时长；
+                    // 旧版恒写单样本时长，整段被压成
+                    // 1/48000 秒，AAC 编码器丢弃/静音
+                    // （续批四十归一引入的无声回归面）
                     timings[i].duration = CMTime(
-                        seconds: 1.0
+                        seconds: Double(entriesNeeded == 1
+                            ? numSamples : 1)
                             / max(liveAudioSampleRate, 8000),
                         preferredTimescale: 600)
                     timings[i].decodeTimeStamp = .invalid
@@ -656,20 +664,28 @@ extension CameraManager {
                 if writer.status == .writing,
                    audioInput.isReadyForMoreMediaData,
                    audioInput.append(copy) {
+                    audioAppended += 1
                     lastAudioPTS = basePTS + Double(numSamples)
                         / max(liveAudioSampleRate, 8000)
+                } else {
+                    audioSkipped += 1
                 }
             }
             audioInput.markAsFinished()
         }
-        BootLog.write("live audio done, finishing writer")
+        // 视频/元数据在音频写完后才 markAsFinished：
+        // 先关视频输入再 append 音频，writer 交织判定
+        // 可能不再接受音频样本（无声回归面一并排除）
+        videoInput.markAsFinished()
+        metadataInput?.markAsFinished()
+        BootLog.write("live audio done appended=\(audioAppended) skipped=\(audioSkipped) source=\(audio.count), finishing writer")
         writer.finishWriting {
             if writer.status == .failed {
                 BootLog.write("live writer failed: \(String(describing: writer.error))")
             }
             let ok = writer.status == .completed && appended >= 60
                 && FileManager.default.fileExists(atPath: url.path)
-            BootLog.write("live synthesize frames=\(appended) audio=\(audio.count) ok=\(ok)")
+            BootLog.write("live synthesize frames=\(appended) audioSource=\(audio.count) audioAppended=\(audioAppended) ok=\(ok)")
             if !ok { try? FileManager.default.removeItem(at: url) }
             completion(ok ? url : nil)
         }

@@ -22,7 +22,41 @@ extension CameraManager {
     /// 进入默认 4K30 SDR（滤镜按 sRGB 烘，HLG 会洗色），
     /// videoOutput 给全尺寸帧供静图/环形缓冲。
     func setLiveMode(_ enabled: Bool) {
+        // Live 声音根因（续批七十五）：ensureLiveAudioInput
+        // 只在已授权时挂麦克风，进 Live 从不请求权限——
+        // 续批二十删照片档 Live 死代码时连麦克风权限请求
+        // 一并删掉，未录过视频/重装后权限未定者 Live
+        // 永远静音合成（导出系统相册同样无声）。进 Live
+        // 即请求，授权回来补挂输入+音频输出。
+        if enabled {
+            switch AVCaptureDevice.authorizationStatus(for: .audio) {
+            case .notDetermined:
+                AVCaptureDevice.requestAccess(for: .audio) {
+                    [weak self] granted in
+                    BootLog.write("liveAudio permission granted=\(granted)")
+                    if granted { self?.prepareLiveAudio() }
+                }
+            case .denied, .restricted:
+                BootLog.write("liveAudio permission denied, silent")
+                onVideoMessage?("麦克风权限未开启，Live 无声")
+            default:
+                break
+            }
+        }
         setPipelineMode(video: enabled, live: enabled)
+    }
+
+    /// 首次授权后补挂 Live 麦克风（独立事务，授权弹窗
+    /// 回来时管线已建好）；仍在 Live 档才挂，失败静默。
+    func prepareLiveAudio() {
+        sessionQueue.async {
+            guard self.queueVideoMode, self.queueLiveMode,
+                  self.isConfigured else { return }
+            self.session.beginConfiguration()
+            self.ensureLiveAudioInput()
+            self.session.commitConfiguration()
+            BootLog.write("liveAudio prepared after grant outputs=\(self.session.outputs.map { String(describing: type(of: $0)) })")
+        }
     }
 
     func setPipelineMode(video: Bool, live: Bool) {
@@ -227,7 +261,14 @@ extension CameraManager {
             session.addOutput(audioOutput)
         }
         audioOutput.setSampleBufferDelegate(self, queue: liveQueue)
-        BootLog.write("liveAudio ready")
+        // 相册播放把会话切到 .playback 后回 Live 拍摄：
+        // 采集会话已在运行不会自动切回，麦克风样本会
+        // 静音/不来。挂齐后显式切 playAndRecord 激活。
+        try? AVAudioSession.sharedInstance().setCategory(
+            .playAndRecord, mode: .videoRecording,
+            options: [.defaultToSpeaker])
+        try? AVAudioSession.sharedInstance().setActive(true)
+        BootLog.write("liveAudio ready category=\(AVAudioSession.sharedInstance().category.rawValue)")
     }
 
     /// 纯视频录音配置（调用方已 beginConfiguration，会话

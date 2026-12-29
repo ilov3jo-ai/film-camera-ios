@@ -146,10 +146,12 @@ extension Color {
         dynamic(light: UIColor(red: 0.95, green: 0.95, blue: 0.97, alpha: 1),
                 dark: .black)
     }
-    /// 面板/菜单底（原 Color.black.opacity(0.72)）：浅色白雾 / 深色黑雾
+    /// 面板/菜单底：与 AppTheme.panelBacking 同令牌同浓度
+    /// （续批七十五配色统一：浅色暖灰白/深色深灰黑 0.86，
+    /// 不再浅 0.88 深 0.72 两套）
     static var appPanel: Color {
-        dynamic(light: UIColor(white: 1, alpha: 0.88),
-                dark: UIColor(white: 0, alpha: 0.72))
+        dynamic(light: UIColor(red: 247/255, green: 244/255, blue: 238/255, alpha: 0.86),
+                dark: UIColor(red: 18/255, green: 18/255, blue: 20/255, alpha: 0.86))
     }
     /// 主文字（原 .white）：浅色近黑 / 深色白
     static var appPrimaryText: Color {

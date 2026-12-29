@@ -15,8 +15,91 @@ import CoreLocation
 // 液态玻璃与通用 UI 组件（续批三十自 ContentView 纯结构拆分，逻辑不变）
 
 extension Color {
-    /// 落日橙黄：与 App 图标落日同色（RGB 255,140,60），全界面统一选中色
+    /// 落日橙黄：与 App 图标落日同色（#FF8C3C），全界面统一选中色。
+    /// 只用于选中/主操作/关键强调，不铺满；深色面恒用此亮度。
     static let sunset = Color(red: 255 / 255, green: 140 / 255, blue: 60 / 255)
+    /// 浅色面上的落日橙（续批七十五）：同色相压深保对比，
+    /// 浅底小字/图标不发飘；深色面仍用 sunset 本色。
+    static let sunsetOnLight = Color(red: 190 / 255, green: 74 / 255, blue: 14 / 255) // 对浅背板对比 4.58:1
+}
+
+
+/// 配色设计令牌（续批七十五追加，Fu 要求系统化统一）：
+/// 所有弹窗/打开面板/菜单/抽屉/信息面板/气泡衬底/同类按钮
+/// 共用同一套背板色、描边、文字与选中色，不再各处硬编码。
+/// 深浅两套同色系：浅色暖灰白、深色深灰黑（与图标底色同族），
+/// 文字对比：浅底近黑字、深底白字；日落橙深色本色、浅色压深。
+/// 浓度分两档同色：panelBacking 强档给弹窗/信息卡（文字密集，
+/// 防透底花字）；glassPad 弱档给大抽屉/菜单玻璃下垫（保折射，
+/// 续批二十四玻璃下垫不透明底会盖死折射的教训不重犯）。
+enum AppTheme {
+    private static func dynamic(light: UIColor, dark: UIColor) -> Color {
+        Color(uiColor: UIColor { trait in
+            trait.userInterfaceStyle == .dark ? dark : light
+        })
+    }
+    /// 面板背板基色（不透明，浓度由 panelBackingOpacity 乘）：
+    /// 浅色暖灰白 #F7F4EE / 深色深灰黑 #121214
+    static var panelBase: Color {
+        dynamic(light: UIColor(red: 247/255, green: 244/255, blue: 238/255, alpha: 1),
+                dark: UIColor(red: 18/255, green: 18/255, blue: 20/255, alpha: 1))
+    }
+    /// 弹窗/信息面板背板统一浓度（删除确认/照片信息/减弱透明度
+    /// 回退面同值，不再一处 0.72 一处 0.86）
+    static let panelBackingOpacity: Double = 0.86
+    /// 弹窗/信息面板玻璃背板（同令牌同浓度）
+    static var panelBacking: Color { panelBase.opacity(panelBackingOpacity) }
+    /// 深色背板基色（恒深色拍摄面弱垫专用，不靠 trait 解析，
+    /// 浅色外观下抽屉/菜单垫仍是深色保白字，原黑垫同义）
+    static let panelBaseDark = Color(red: 18/255, green: 18/255, blue: 20/255)
+    /// 大玻璃面弱垫浓度（抽屉/菜单/编辑面板，保折射）：
+    /// 深色面/拍摄恒深色 0.10，浅色面 0（免发灰发脏，原值不变）
+    static let glassPadOpacity: Double = 0.10
+    /// 玻璃描边（浅色黑雾/深色白雾，同一浓度）
+    static var stroke: Color {
+        dynamic(light: UIColor(white: 0, alpha: 0.12),
+                dark: UIColor(white: 1, alpha: 0.16))
+    }
+    /// 弱填充（分段未选底/标签底/轨道内衬，alpha 调用方乘）
+    static var fill: Color { Color.appFill }
+    /// 主文字 / 次文字 / 弱文字（同一主色三档浓度）
+    static var textPrimary: Color { Color.appPrimaryText }
+    static var textSecondary: Color { Color.appPrimaryText.opacity(0.62) }
+    static var textTertiary: Color { Color.appPrimaryText.opacity(0.45) }
+    /// 选中色：深色日落橙本色 #FF8C3C，浅色压深版保对比
+    static func accent(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.sunset : Color.sunsetOnLight
+    }
+    /// 落日橙实底上的文字（选中段/主按钮恒黑字，深浅一致）
+    static let onAccent = Color.black
+    /// 取景面轨道背板（变焦/模式胶囊，恒深底白字不随外观）：
+    /// 黑 0.22 + 白 0.08 描边，原值令牌化
+    static let trackBacking = Color.black.opacity(0.22)
+    static let trackStroke = Color.white.opacity(0.08)
+    static let trackText = Color.white.opacity(0.9)
+    /// 气泡上下封边（恒黑封死透字，左右透感不变，原值令牌化）
+    static func bubbleSeal(_ opacity: Double) -> Color {
+        Color.black.opacity(opacity)
+    }
+    static let bubbleHighlight = Color.white.opacity(0.14)
+    /// 遮罩三档：菜单轻压暗 / 抽屉压暗 / 引导强压暗（原值令牌化）
+    static let scrimMenu = Color.black.opacity(0.18)
+    static let scrimPanel = Color.black.opacity(0.25)
+    static let scrimStrong = Color.black.opacity(0.55)
+    /// 玻璃阴影（旧系统降级面统一）
+    static let glassShadow = Color.black.opacity(0.22)
+}
+
+/// 按钮尺寸令牌（续批七十五界面收口）：同页同类等大等距，
+/// 左右对称、中心居中；无按钮处不加框。分级为参考不生硬：
+/// 顶栏/相册图标 36 视觉档（热区扩 44）、底栏/编辑 44 档、
+/// 主操作胶囊 52 高上限；快门原生大尺寸单独一档不动。
+enum ButtonSize {
+    static let compact: CGFloat = 36
+    static let regular: CGFloat = 44
+    static let primary: CGFloat = 52
+    /// 图标按钮统一热区（视觉可小于热区，左右必须一致）
+    static let hit: CGFloat = 44
 }
 
 // MARK: - 统一点选过渡动画（选中态/菜单/预设共用一套手感）
@@ -202,7 +285,7 @@ struct LiquidGlassModifier: ViewModifier {
     func body(content: Content) -> some View {
         if reduceTransparency {
             content
-                .background(Color.appBackground.opacity(0.96),
+                .background(AppTheme.panelBacking,
                             in: RoundedRectangle(cornerRadius: cornerRadius,
                                                  style: .continuous))
                 .background((tint ?? Color.clear)
@@ -212,7 +295,7 @@ struct LiquidGlassModifier: ViewModifier {
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius,
                                      style: .continuous)
-                        .strokeBorder(Color.appFill.opacity(0.25),
+                        .strokeBorder(AppTheme.stroke,
                                       lineWidth: 1))
         } else if #available(iOS 26.0, *) {
             // regular 大玻璃：面板/菜单/按钮统一；tint 只染
@@ -225,17 +308,17 @@ struct LiquidGlassModifier: ViewModifier {
                 .background(.ultraThinMaterial,
                             in: RoundedRectangle(cornerRadius: cornerRadius,
                                                  style: .continuous))
-                .background((tint ?? Color.clear).opacity(tint == nil ? 0 : 0.22),
+                .background((tint ?? Color.clear).opacity(tint == nil ? 0 : 0.14),
                             in: RoundedRectangle(cornerRadius: cornerRadius,
                                                  style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .strokeBorder(
-                            LinearGradient(colors: [Color.appFill.opacity(0.28), Color.appFill.opacity(0.05),
-                                                    Color.appFill.opacity(0.14)],
+                            LinearGradient(colors: [AppTheme.stroke, AppTheme.stroke.opacity(0.35),
+                                                    AppTheme.stroke.opacity(0.7)],
                                            startPoint: .topLeading, endPoint: .bottomTrailing),
                             lineWidth: 1))
-                .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
+                .shadow(color: AppTheme.glassShadow, radius: 10, y: 4)
         }
     }
 }
@@ -292,9 +375,23 @@ struct LiquidDragBubble: View {
             // 极淡垫底压上下透字（续批七十三）：玻璃弧面
             // 压文字上下缘折射出鬼影，垫黑 0.10 + 细描边
             // 只压鬼影不盖字，折射放大仍在
-            Capsule().fill(Color.black.opacity(dragging ? backingOpacity * 0.6 : backingOpacity))
+            Capsule().fill(AppTheme.bubbleSeal(dragging ? backingOpacity * 0.6 : backingOpacity))
+                // 边缘渐变压上下透字（续批七十五）：只在上下缘
+                // 加深、中间透亮，不整面抬不透明度；无色散渐变，
+                // 只留一条白细高光描边保清玻璃
+                // 上下封边（续批七十五，Fu 观察系统逻辑）：
+                // 上下缘高衬底渐变封死不透字不变形，
+                // 左右保留玻璃透感折射
+                .overlay(Capsule().fill(LinearGradient(
+                    stops: [.init(color: AppTheme.bubbleSeal(0.42), location: 0),
+                            .init(color: AppTheme.bubbleSeal(0.30), location: 0.22),
+                            .init(color: Color.clear, location: 0.38),
+                            .init(color: Color.clear, location: 0.62),
+                            .init(color: AppTheme.bubbleSeal(0.30), location: 0.78),
+                            .init(color: AppTheme.bubbleSeal(0.42), location: 1)],
+                    startPoint: .top, endPoint: .bottom)))
                 .overlay(Capsule().strokeBorder(
-                    Color.white.opacity(0.08), lineWidth: 1))
+                    AppTheme.bubbleHighlight, lineWidth: 1))
             Group {
             if reduceTransparency {
                 Capsule().fill(Color.white.opacity(dragging ? 0.26 : 0.16))
@@ -351,13 +448,13 @@ struct LiquidGlassSurface<Content: View>: View {
     /// 暗垫：拍摄面恒深色/深色外观保留极轻 0.10 保白字；
     /// 编辑面板浅色外观取消黑垫（0），免白底面板发灰发脏。
     private var padOpacity: Double {
-        (forceDark || colorScheme == .dark) ? 0.10 : 0
+        (forceDark || colorScheme == .dark) ? AppTheme.glassPadOpacity : 0
     }
     var body: some View {
         content
             .environment(\.colorScheme,
                          forceDark ? .dark : colorScheme)
-            .background(Color.black.opacity(padOpacity),
+            .background(AppTheme.panelBaseDark.opacity(padOpacity),
                         in: RoundedRectangle(cornerRadius: cornerRadius,
                                              style: .continuous))
             .liquidGlass(cornerRadius: cornerRadius,
@@ -554,7 +651,7 @@ struct MarkControlsView: View, Equatable {
         } label: {
             Text(title)
                 .font(.footnote.bold())
-                .foregroundStyle(selected ? .black : primaryText.opacity(0.85))
+                .foregroundStyle(selected ? AppTheme.onAccent : primaryText.opacity(0.85))
                 .lineLimit(1).minimumScaleFactor(0.8)
                 .padding(.horizontal, 11).padding(.vertical, 7)
                 .liquidGlass(cornerRadius: 999, interactive: true, tint: selected ? Color.sunset : nil)
@@ -1508,7 +1605,7 @@ struct CameraSampleSheet: View {
                             .font(.system(size: 13, weight: .semibold))
                         Text(mode.rawValue).font(.subheadline.bold())
                     }
-                    .foregroundStyle(selected ? .black : Color.appPrimaryText)
+                    .foregroundStyle(selected ? AppTheme.onAccent : Color.appPrimaryText)
                     .frame(maxWidth: .infinity).padding(.vertical, 9)
                     .liquidGlass(cornerRadius: 999, interactive: true,
                                         tint: selected ? Color.sunset : nil)
@@ -1551,7 +1648,7 @@ struct CameraSampleSheet: View {
                                     .font(.subheadline.bold())
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(selected ? .black : Color.appPrimaryText)
+                            .foregroundStyle(selected ? AppTheme.onAccent : Color.appPrimaryText)
                             .padding(.horizontal, 14).padding(.vertical, 9)
                             // 长按不出现框中框（续批四十）：
                             // 横滑条按钮不用 interactive 玻璃
@@ -1590,7 +1687,7 @@ struct CameraSampleSheet: View {
                     if styles.isEmpty {
                         // 导入 LUT：无内置风格条，显示当前导入名占位
                         Text(stock.name)
-                            .font(.subheadline.bold()).foregroundStyle(.black)
+                            .font(.subheadline.bold()).foregroundStyle(AppTheme.onAccent)
                             .padding(.horizontal, 14).padding(.vertical, 9)
                             .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
                     }
@@ -1614,7 +1711,7 @@ struct CameraSampleSheet: View {
                                     .font(.subheadline.bold())
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(selected ? .black : Color.appPrimaryText)
+                            .foregroundStyle(selected ? AppTheme.onAccent : Color.appPrimaryText)
                             .padding(.horizontal, 14).padding(.vertical, 9)
                             .liquidGlass(cornerRadius: 999, interactive: true,
                                         tint: selected ? Color.sunset : nil)
@@ -1998,6 +2095,7 @@ struct PalettePadView: View, Equatable {
 /// 液态玻璃胶囊底栏，选中项上方黄色小三角 + 高亮（参考原生截图）。
 /// 编辑页整体收缩：图标/文字/内边距一并缩小，高度让给图片。
 struct NativeEditTabBar: View, Equatable {
+    @Environment(\.colorScheme) private var colorScheme
     @Binding var selection: EditPanelTab
     @State private var dragX: CGFloat?
     @State private var dragging = false
@@ -2022,20 +2120,20 @@ struct NativeEditTabBar: View, Equatable {
             // 轨道透明玻璃（续批七十四）：旧黑 0.22 实底
             // 在浅色编辑页成不透明灰胶囊；改极淡填充+
             // 气泡透明液态玻璃，选中橙字清晰
-            Capsule().fill(Color.appFill.opacity(0.10))
+            Capsule().fill(AppTheme.fill.opacity(0.10))
                 .overlay(Capsule().strokeBorder(
-                    Color.appPrimaryText.opacity(0.12), lineWidth: 1))
+                    AppTheme.stroke, lineWidth: 1))
                 .frame(width: width, height: 48)
-            LiquidDragBubble(width: bubbleWidth, height: 34,
+            LiquidDragBubble(width: bubbleWidth, height: 38,
                              dragging: dragging, stretchX: 1.08,
-                             backingOpacity: 0.06)
+                             backingOpacity: 0.0)
                 .offset(x: (dragX ?? centers[current]) - bubbleWidth / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(tabs.enumerated()), id: \.offset) { i, tab in
                     Text(tab.label)
                         .font(.subheadline.bold())
                         .foregroundStyle(i == current
-                                         ? Color.sunset
+                                         ? AppTheme.accent(colorScheme)
                                          : Color.appPrimaryText.opacity(0.75))
                         .lineLimit(1).minimumScaleFactor(0.8)
                         .frame(width: item, height: 40)

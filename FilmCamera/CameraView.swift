@@ -234,7 +234,13 @@ struct ContentView: View {
                     showToast("机身发热，已降低预览负载并放慢连拍")
                 }
             }
-            .onDisappear { levelMonitor.stop(); cancelCountdown() }
+            .onDisappear {
+                levelMonitor.stop(); cancelCountdown()
+                livePressTask?.cancel(); livePressTask = nil
+                livePressTriggered = false
+                aeAfLockTask?.cancel(); aeAfLockTask = nil
+                shutterPressed = false; holdOriginal = false
+            }
     }
 
     /// 段 2：拍摄偏好 -> 相机（镜像/声音/Live/HDR/RAW/像素）
@@ -718,7 +724,7 @@ struct ContentView: View {
             ("gearshape", "设置", "顶栏齿轮里有网格、水平仪、直方图、斑马纹、镜像前置等，都会记住"),
         ]
         return ZStack(alignment: .center) {
-            Color.black.opacity(0.55).ignoresSafeArea()
+            AppTheme.scrimStrong.ignoresSafeArea()
             VStack(spacing: 18) {
                 HStack {
                     Spacer()
@@ -755,7 +761,7 @@ struct ContentView: View {
                     } else { finishGuide() }
                 } label: {
                     Text(guidePage < pages.count - 1 ? "下一步" : "开始拍摄")
-                        .font(.headline).foregroundStyle(.black)
+                        .font(.headline).foregroundStyle(AppTheme.onAccent)
                         .frame(maxWidth: .infinity)
                         .frame(height: 50)
                         // 实色主按钮 + 全胶囊热区（续批四十：
@@ -1098,7 +1104,7 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 Color.clear.frame(height: 62) // 顶栏底 48 + 空隙 14（续批七十四再下移），遮罩硬边不黏按钮
                     .allowsHitTesting(false)
-                Color.black.opacity(0.18)
+                AppTheme.scrimMenu
                     .onTapGesture { closeTopMenu() }
             }
             topMenuCard(menu)
@@ -1532,7 +1538,7 @@ struct ContentView: View {
                     .foregroundStyle(Color.appPrimaryText.opacity(0.75))
             }
             .foregroundStyle(camera.rawEnabled ? Color.sunset : Color.appPrimaryText)
-            .frame(width: 48, height: 44)
+            .frame(width: ButtonSize.regular, height: ButtonSize.regular)
             .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
             .contentShape(Rectangle())
         }
@@ -1626,13 +1632,13 @@ struct ContentView: View {
         } label: {
             Text(title)
                 .font(.subheadline.bold())
-                .foregroundStyle(selected ? .black : Color.appPrimaryText.opacity(0.85))
+                .foregroundStyle(selected ? AppTheme.onAccent : Color.appPrimaryText.opacity(0.85))
                 .lineLimit(1).minimumScaleFactor(0.8)
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 8).padding(.vertical, 9)
                 // 菜单卡已是玻璃，分段用实色底免 glass-on-glass；
                 // 选中落日橙底黑字，未选淡底（续批四十八）
-                .background(selected ? tint : Color.appFill.opacity(0.14),
+                .background(selected ? tint : AppTheme.fill.opacity(0.14),
                             in: RoundedRectangle(cornerRadius: GlassRadius.control,
                                                  style: .continuous))
                 .contentShape(RoundedRectangle(cornerRadius: GlassRadius.control, style: .continuous))
@@ -1767,7 +1773,7 @@ struct ContentView: View {
                     if camera.aeAfLocked {
                         Text("AE/AF 锁定")
                             .font(.caption2.bold())
-                            .foregroundStyle(.black)
+                            .foregroundStyle(AppTheme.onAccent)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(Color.sunset, in: Capsule())
@@ -2156,9 +2162,9 @@ struct ContentView: View {
         // 间距 2、气泡 42×40 近正圆；现档宽 46、间距 8
         // （同底部导航段间距观感），气泡约 52×38 椭圆，
         // 不与模式气泡同长
-        let item: CGFloat = 46 * capsuleScale
-        let trackHeight: CGFloat = 48 * capsuleScale
-        let thumbHeight: CGFloat = 40 * capsuleScale
+        let item: CGFloat = 52 * capsuleScale
+        let trackHeight: CGFloat = 54 * capsuleScale
+        let thumbHeight: CGFloat = 46 * capsuleScale
         let spacing: CGFloat = 8, pad: CGFloat = 8
         let step = item + spacing
         let width = item * CGFloat(stops.count) + spacing * CGFloat(stops.count - 1) + pad * 2
@@ -2179,15 +2185,15 @@ struct ContentView: View {
         return ZStack(alignment: .leading) {
             // 轨道半透明实色不套玻璃（续批六十三）：气泡是
             // 唯一玻璃层，防轨道+气泡双高光/融合糊边
-            Capsule().fill(Color.black.opacity(0.22))
+            Capsule().fill(AppTheme.trackBacking)
                 .overlay(Capsule().strokeBorder(
-                    Color.white.opacity(0.08), lineWidth: 1))
+                    AppTheme.trackStroke, lineWidth: 1))
                 .frame(width: width, height: trackHeight)
             HStack(spacing: spacing) {
                 ForEach(Array(stops.enumerated()), id: \.offset) { i, stop in
                     Text(stop == 0.5 ? ".5" : stop == 1 ? "1×" : "\(Int(stop))")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(i == activeIndex ? Color.sunset : Color.white.opacity(0.9))
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(i == activeIndex ? Color.sunset : AppTheme.trackText)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                         .frame(width: item, height: thumbHeight)
@@ -2195,10 +2201,13 @@ struct ContentView: View {
             }
             .padding(.horizontal, pad)
             .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+            // 文字在气泡上方（续批七十五）：上下不透字，
+            // 气泡玻璃只在字后透感，不折射变形文字
+            .zIndex(1)
             // 官方气泡盖文字上方折射放大（续批六十三）：
             // 宽 item+4、高 thumb，拖动横拉 1.16 后半宽
             // 26.7<首档中心 27、纵胀 42.8<轨道 48，不越缘
-            LiquidDragBubble(width: bubbleWidth, height: 30 * capsuleScale,
+            LiquidDragBubble(width: bubbleWidth, height: 36 * capsuleScale,
                              dragging: zoomDragging,
                              stretchX: 1.18)
                 .offset(x: (zoomDragX ?? restX) - bubbleWidth / 2)
@@ -2517,16 +2526,16 @@ struct ContentView: View {
         return ZStack(alignment: .leading) {
             // 轨道半透明实色不套玻璃（续批六十三）：气泡是
             // 唯一玻璃层，防双高光；锁定态整胶囊降透明度
-            Capsule().fill(Color.black.opacity(0.22))
+            Capsule().fill(AppTheme.trackBacking)
                 .overlay(Capsule().strokeBorder(
-                    Color.white.opacity(0.08), lineWidth: 1))
+                    AppTheme.trackStroke, lineWidth: 1))
                 .frame(width: width, height: height + pad * 2)
             HStack(spacing: spacing) {
                 ForEach(Array(modes.enumerated()), id: \.offset) { i, mode in
                     Text(mode.rawValue)
                         .font(.subheadline.bold())
                         .foregroundStyle(i == activeIndex
-                                         ? Color.sunset : Color.white.opacity(0.9))
+                                         ? Color.sunset : AppTheme.trackText)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                         .frame(width: item, height: height)
@@ -2534,6 +2543,7 @@ struct ContentView: View {
             }
             .padding(pad)
             .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+            .zIndex(1)
             // 官方气泡盖文字上方折射放大（续批六十三）：
             // 宽 item、高 40，拖动横拉 1.08 后半宽 37.8<
             // 首档中心 39、纵胀 42.8<轨道 48，不越缘无残影
@@ -2699,7 +2709,7 @@ struct ContentView: View {
                 // 下滑关闭只绑抓手+顶栏区（续批三十二），
                 // 抽屉内滚动看风格不再误触发收起
                 VStack(spacing: 14) {
-                    Capsule().fill(Color.appFill.opacity(0.35)).frame(width: 44, height: 5)
+                    Capsule().fill(AppTheme.fill.opacity(0.35)).frame(width: 44, height: 5)
                     AnyView(filmDrawerHeader)
                 }
                 .contentShape(Rectangle())
@@ -2718,7 +2728,7 @@ struct ContentView: View {
             .glassMorphID("filmDrawer", in: glassNamespace)
             .padding(.horizontal, 10).padding(.bottom, 8)
         }
-        .background(Color.black.opacity(0.25).ignoresSafeArea()
+        .background(AppTheme.scrimPanel.ignoresSafeArea()
             .onTapGesture { closeFilmDrawer() })
     }
 
@@ -2746,7 +2756,7 @@ struct ContentView: View {
                 closeFilmDrawer()
                 showToast("\(stock.cameraName) · \(stock.name)")
             } label: {
-                Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
+                Text("完成").font(.subheadline.bold()).foregroundStyle(AppTheme.onAccent)
                     .padding(.horizontal, 18).padding(.vertical, 8)
                     .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
             }
@@ -2870,14 +2880,14 @@ struct ContentView: View {
         }
         // 遮罩只压暗+拦住背后取景点按，不带点外关闭
         // （续批七十二：关闭只走明确下拉或 X 按钮）
-        .background(Color.black.opacity(0.25).ignoresSafeArea())
+        .background(AppTheme.scrimPanel.ignoresSafeArea())
     }
 
     /// 六点面板内容（原生/油润按内容高、胶片放进滚动区共用一份）
     private var controlPanelContent: some View {
         VStack(spacing: 10) {
                 // 拖拽把手：上拉展开详细调节，下拉收回紧凑/关闭
-                Capsule().fill(Color.appFill.opacity(0.35)).frame(width: 44, height: 5)
+                Capsule().fill(AppTheme.fill.opacity(0.35)).frame(width: 44, height: 5)
                     .frame(maxWidth: .infinity).frame(height: 30)
                     .contentShape(Rectangle())
                     .highPriorityGesture(DragGesture(minimumDistance: 8)
@@ -2996,7 +3006,7 @@ struct ContentView: View {
                 Image(systemName: icon).font(.system(size: 13, weight: .semibold))
                 Text(title).font(.subheadline.bold())
             }
-            .foregroundStyle(selected ? .black : Color.appPrimaryText)
+            .foregroundStyle(selected ? AppTheme.onAccent : Color.appPrimaryText)
             .frame(maxWidth: .infinity).padding(.vertical, 10)
             .liquidGlass(cornerRadius: 999, interactive: true,
                                         tint: selected ? Color.sunset : nil)
@@ -3163,7 +3173,7 @@ struct ContentView: View {
                     Haptics.impact(.light)
                 } label: {
                     Text("完成").font(.subheadline.bold())
-                        .foregroundStyle(.black)
+                        .foregroundStyle(AppTheme.onAccent)
                         .padding(.horizontal, 18).padding(.vertical, 8)
                         .liquidGlass(cornerRadius: 999, interactive: true,
                                      tint: Color.sunset)
@@ -3383,7 +3393,7 @@ struct ContentView: View {
                     } label: {
                         Text(option.label)
                             .font(.headline)
-                            .foregroundStyle(selected ? .black : Color.appPrimaryText)
+                            .foregroundStyle(selected ? AppTheme.onAccent : Color.appPrimaryText)
                             .frame(maxWidth: .infinity).padding(.vertical, 16)
                             .liquidGlass(cornerRadius: GlassRadius.control, interactive: true, tint: selected ? Color.sunset : nil)
                             .overlay(RoundedRectangle(cornerRadius: 16,
@@ -3484,13 +3494,13 @@ struct ContentView: View {
                                 if cameraHasFavorite(cameraItem.id) {
                                     Image(systemName: "star.fill")
                                         .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(selected ? .black : Color.sunset)
+                                        .foregroundStyle(selected ? AppTheme.onAccent : Color.sunset)
                                 }
                                 Text(cameraItem.name)
                                     .font(.subheadline.bold())
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(selected ? .black : Color.appPrimaryText)
+                            .foregroundStyle(selected ? AppTheme.onAccent : Color.appPrimaryText)
                             .padding(.horizontal, 14).padding(.vertical, 9)
                             // 长按不出现框中框（续批四十）：
                             // 横滑条不用 interactive 玻璃触摸

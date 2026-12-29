@@ -579,7 +579,7 @@ struct SettingsView: View {
                             .foregroundStyle(primaryText)
                         Spacer()
                         Button { dismiss() } label: {
-                            Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
+                            Text("完成").font(.subheadline.bold()).foregroundStyle(AppTheme.onAccent)
                                 .padding(.horizontal, 18).padding(.vertical, 8)
                                 .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
                         }
@@ -714,7 +714,7 @@ struct SettingsView: View {
                             Text(mode.label).font(.subheadline.bold())
                                 .lineLimit(1).minimumScaleFactor(0.8)
                         }
-                        .foregroundStyle(selected ? .black : primaryText)
+                        .foregroundStyle(selected ? AppTheme.onAccent : primaryText)
                         .frame(maxWidth: .infinity).padding(.vertical, 10)
                         .liquidGlass(cornerRadius: 999, interactive: true, tint: selected ? Color.sunset : nil)
                         .contentShape(Capsule())
@@ -823,7 +823,7 @@ struct SettingsView: View {
             buttonRow("版本更新", "arrow.down.circle") {
                 withAnimation(.pageSpring) { showVersionNotes = true }
             }
-            Text("Lumen Film 是一款胶片模拟相机：诺基亚 808、哈苏 X2D、iPhone 5s、理光 GR、富士经典、华为 P9 徕卡，自然不锐化、油润直出，支持 RAW 双存与导入 LUT。")
+            Text("Lumen Film 是一款胶片模拟相机：诺基亚 808、哈苏 X2D、iPhone 5s、理光 GR、富士经典、华为 P9 徕卡，自然不锐化、油润直出，支持 RAW 双存与导入 LUT。\n\n© 2026 Fu · Lumen Film，保留所有权利。")
                 .font(.caption2).foregroundStyle(primaryText.opacity(0.5))
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -927,7 +927,7 @@ struct VersionNotesView: View {
                     }
                     Spacer()
                     Button { dismiss() } label: {
-                        Text("完成").font(.subheadline.bold()).foregroundStyle(.black)
+                        Text("完成").font(.subheadline.bold()).foregroundStyle(AppTheme.onAccent)
                             .padding(.horizontal, 18).padding(.vertical, 8)
                             .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
                     }

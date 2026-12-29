@@ -874,7 +874,11 @@ final class CameraManager: NSObject, ObservableObject {
                                    format: queueVideoFormat)
             let result = applyVideoFormat(queueVideoFormat,
                                           hdrAllowed: !queueLiveMode)
-            if !queueLiveMode {
+            if queueLiveMode {
+                // 冷启动直进 Live 也挂麦克风（旧版只挂录制
+                // 音频，Live 冷启动恒无声）
+                ensureLiveAudioInput()
+            } else {
                 ensureRecordingAudioInput(reason: "configure")
             }
             applyConnectionSettings()
