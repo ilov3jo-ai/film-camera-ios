@@ -1481,7 +1481,9 @@ private struct PhotoViewerView: View {
 
     var body: some View {
         ZStack {
-            Color.black.opacity(1 - min(dismissOffset / 420, 0.45))
+            // 大图页跟随浅/深（续批七十四）：浅色灰白底、
+            // 深色黑底（appBackground 动态色），下滑渐淡
+            Color.appBackground.opacity(1 - min(dismissOffset / 420, 0.45))
                 .ignoresSafeArea()
             // 自定义横向分页（续批四十一）：旧 ScrollView
             // 分页 + 页内 simultaneous DragGesture/长按/
@@ -1551,10 +1553,7 @@ private struct PhotoViewerView: View {
                     .onTapGesture { showDeleteConfirm = false }
                     .zIndex(4)
                 VStack(alignment: .trailing, spacing: 0) {
-                    Image(systemName: "triangle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color.appPanel)
-                        .padding(.trailing, 56)
+                    // 无箭头（续批七十四 Fu 定）
                     VStack(alignment: .leading, spacing: 10) {
                         Text("删除这张照片？")
                             .font(.headline)
@@ -1975,11 +1974,11 @@ private struct PhotoViewerView: View {
                             ProgressView().tint(Color.appPrimaryText)
                         } else {
                             Label("保存", systemImage: "square.and.arrow.down")
-                                .font(.headline).foregroundStyle(Color.appPrimaryText)
+                                .font(.subheadline.bold()).foregroundStyle(Color.appPrimaryText)
                                 .lineLimit(1).minimumScaleFactor(0.8).fixedSize(horizontal: true, vertical: false)
                         }
                     }
-                    .padding(.horizontal, 22).padding(.vertical, 13)
+                    .padding(.horizontal, 16).padding(.vertical, 9)
                     .liquidGlass(cornerRadius: 999, interactive: true)
                     .contentShape(Capsule())
                 }
@@ -1990,8 +1989,8 @@ private struct PhotoViewerView: View {
                     if let currentURL { onEdit(currentURL) }
                 } label: {
                     Label("编辑", systemImage: "slider.horizontal.3")
-                        .font(.headline).foregroundStyle(.black)
-                        .padding(.horizontal, 30).padding(.vertical, 13)
+                        .font(.subheadline.bold()).foregroundStyle(.black)
+                        .padding(.horizontal, 20).padding(.vertical, 9)
                         .liquidGlass(cornerRadius: 999, interactive: true, tint: Color.sunset)
                         .contentShape(Capsule())
                 }
@@ -2127,6 +2126,14 @@ private struct PhotoViewerPage: View, Equatable {
                             onPressingChanged: { pressing in
                                 if !pressing { stopLive() }
                             })
+                        // 松手兜底停播（续批七十四）：长按识别后
+                        // 手指微移/父级手势接管时 onPressingChanged
+                        // 可能不报 false，拖动结束必停，防松手循环
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 0)
+                                .onEnded { _ in
+                                    if livePlaying { stopLive() }
+                                })
                     // Live 播放层盖在静图上但不吃手势：下滑关闭/
                     // 横滑分页/松手停止全部穿透到静图手势
                     if livePlaying, let livePlayer {
@@ -2229,6 +2236,8 @@ private struct PhotoViewerPage: View, Equatable {
         item.asset.loadValuesAsynchronously(
             forKeys: ["tracks", "duration", "playable"]) {}
         let player = AVPlayer(playerItem: item)
+        player.volume = 1
+        player.isMuted = false
         player.automaticallyWaitsToMinimizeStalling = false
         player.actionAtItemEnd = .pause
         livePlayer = player
@@ -2236,6 +2245,13 @@ private struct PhotoViewerPage: View, Equatable {
 
     private func startLive() {
         guard scale <= 1.01, liveURL != nil, !livePlaying else { return }
+        // 音频会话（续批七十四修无声）：Live MOV 有 AAC
+        // 音轨（LiveCapture 写入），但会话停在拍摄的
+        // playAndRecord/ambient 时播放被静音开关压掉；
+        // 播放前切 playback 并激活，同系统相册行为
+        try? AVAudioSession.sharedInstance().setCategory(
+            .playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
         prepareLivePlayer()
         guard let livePlayer else { return }
         // 已播过才回 0 秒（容差 0 精确回首帧），

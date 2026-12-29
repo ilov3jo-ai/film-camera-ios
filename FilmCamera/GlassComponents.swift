@@ -278,6 +278,8 @@ struct LiquidDragBubble: View {
     var dragging: Bool
     /// 横向拉伸倍率（模式档宽、拉伸小；变焦档窄、拉伸大）
     var stretchX: CGFloat = 1.12
+    /// 衬底不透明度（编辑底栏浅色面传低值保透明玻璃）
+    var backingOpacity: CGFloat = 0.20
     @Environment(\.accessibilityReduceTransparency)
     private var reduceTransparency
     /// 内部拉伸态（续批六十五）：由 onChange 独立弹簧驱动，
@@ -290,7 +292,7 @@ struct LiquidDragBubble: View {
             // 极淡垫底压上下透字（续批七十三）：玻璃弧面
             // 压文字上下缘折射出鬼影，垫黑 0.10 + 细描边
             // 只压鬼影不盖字，折射放大仍在
-            Capsule().fill(Color.black.opacity(dragging ? 0.06 : 0.10))
+            Capsule().fill(Color.black.opacity(dragging ? backingOpacity * 0.6 : backingOpacity))
                 .overlay(Capsule().strokeBorder(
                     Color.white.opacity(0.08), lineWidth: 1))
             Group {
@@ -801,14 +803,13 @@ struct TextureControlsView: View, Equatable {
             adj.grain = 0
             adj.grainEnabled = false
         case .softSkin:
-            if adj.softSkinIntensity < 0.05 { adj.softSkinIntensity = 0.35 }
+            // 点击只切换查看，不自动设强度（续批七十四）：
+            // 调整过才亮橙，没调不亮
             adj.textureIntensity = adj.softSkinIntensity
         case .glow:
-            if adj.glowIntensity < 0.05 { adj.glowIntensity = 0.35 }
             adj.textureIntensity = adj.glowIntensity
         case .grain:
-            adj.grainEnabled = true
-            if adj.grain < 0.05 { adj.grain = 0.5 }
+            adj.grainEnabled = adj.grain > 0.01
             adj.grainSize = 0.3 + 0.5 * adj.grain
         }
         adj.texture = style
@@ -831,6 +832,9 @@ struct TextureControlsView: View, Equatable {
                     .foregroundStyle(isActive(style) ? .black : Color.appPrimaryText)
                     .frame(maxWidth: .infinity)
                     .frame(height: 44)
+                    .background(adj.texture == style && !isActive(style)
+                                ? Color.appFill.opacity(0.18) : Color.clear,
+                                in: Capsule())
                     .liquidGlass(cornerRadius: 999, interactive: true,
                                     tint: isActive(style) ? Color.sunset : nil)
                     .contentShape(Capsule())
@@ -1211,7 +1215,7 @@ struct StyleThumbnailStrip: View, Equatable {
                         if selected {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: compact ? 15 : 17, weight: .bold))
-                                .foregroundStyle(.black, Color.appPrimaryText)
+                                .foregroundStyle(.white, Color.sunset) // 橙底白勾（续批七十四），浅色模式不再黑底黑勾
                                 .offset(x: 5, y: -5)
                                 .transition(.scale(scale: 0.5).combined(with: .opacity))
                         }
@@ -2015,12 +2019,16 @@ struct NativeEditTabBar: View, Equatable {
         let current = tabs.firstIndex(of: selection) ?? 0
         let bubbleWidth = item - 8
         return ZStack(alignment: .leading) {
-            Capsule().fill(Color.black.opacity(0.22))
+            // 轨道透明玻璃（续批七十四）：旧黑 0.22 实底
+            // 在浅色编辑页成不透明灰胶囊；改极淡填充+
+            // 气泡透明液态玻璃，选中橙字清晰
+            Capsule().fill(Color.appFill.opacity(0.10))
                 .overlay(Capsule().strokeBorder(
-                    Color.white.opacity(0.08), lineWidth: 1))
+                    Color.appPrimaryText.opacity(0.12), lineWidth: 1))
                 .frame(width: width, height: 48)
-            LiquidDragBubble(width: bubbleWidth, height: 36,
-                             dragging: dragging, stretchX: 1.08)
+            LiquidDragBubble(width: bubbleWidth, height: 34,
+                             dragging: dragging, stretchX: 1.08,
+                             backingOpacity: 0.06)
                 .offset(x: (dragX ?? centers[current]) - bubbleWidth / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(tabs.enumerated()), id: \.offset) { i, tab in

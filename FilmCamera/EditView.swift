@@ -259,7 +259,8 @@ struct EditView: View {
         if adj.originalMode { adj.originalMode = false }
         if adj.strength < 0.05 { adj.strength = stock.defaultStrength }
         if wasOriginal { adj.applyStockDefaults(stock) }
-        scheduleRender()
+        // 点选强制重绘（含已选同款，续批七十四）
+        scheduleRender(force: true)
     }
 
     // MARK: 顶栏（取消玻璃胶囊 / 面板名 / 完成黄色胶囊，原生式）
@@ -614,17 +615,21 @@ struct EditView: View {
     /// 两段渲染（续批七十三修选滤镜卡）：非放大态先用
     /// 720 小图出快帧让点选立刻有反应，快帧落地后再自动
     /// 补 1400 清晰帧；放大看细节/滑杆松手直接清晰档。
-    private func scheduleRender(clearOnly: Bool = false) {
+    private func scheduleRender(clearOnly: Bool = false,
+                                force: Bool = false) {
         let currentAdj = adj
         let lutID = cubeLUT?.id
         let fast = !clearOnly && !editZoomed
-        if !renderInFlight,
+        // 括号修正（续批七十四修选滤镜预览不生效）：
+        // 旧条件 &&/|| 优先级使「清晰帧已渲染+请求快帧」
+        // 无条件跳过，换 stock 也被吞，预览纹丝不动
+        if !force, !renderInFlight,
            lastRenderStockID == stock.id,
            lastRenderAdj == currentAdj,
            lastRenderLUTID == lutID,
            lastRenderZoomed == editZoomed,
-           lastRenderInteractive == fast
-               || (!lastRenderInteractive && fast),
+           (lastRenderInteractive == fast
+               || (!lastRenderInteractive && fast)),
            previewImage != nil {
             return
         }

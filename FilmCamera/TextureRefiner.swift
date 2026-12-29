@@ -412,13 +412,14 @@ extension FilmProcessor {
         guard let kernel = Self.oilyFreqKernel else { return img }
         let low = img.clampedToExtent()
             .applyingFilter("CIGaussianBlur", parameters: [
-                kCIInputRadiusKey: max(1.0, maxSide * 0.0016)])
+                kCIInputRadiusKey: max(1.0, maxSide * 0.0011)])
             .cropped(to: extent)
-        // 高频保留 0.62：锐化过冲削近四成，细纹理仍在
+        // 高频保留 0.75（续批七十四）：0.62 真机偏糊，
+        // 抬回保文字/纹理，半径同步收小只卸锐化过冲
         guard let out = kernel.apply(
             extent: extent,
             roiCallback: { _, rect in rect },
-            arguments: [img, low, Float(0.62)]) else { return img }
+            arguments: [img, low, Float(0.75)]) else { return img }
         return out.cropped(to: extent)
     }
 
@@ -433,8 +434,8 @@ extension FilmProcessor {
             "inputPoint0": CIVector(x: 0, y: 0),
             "inputPoint1": CIVector(x: 0.25, y: 0.26),
             "inputPoint2": CIVector(x: 0.5, y: 0.515),
-            "inputPoint3": CIVector(x: 0.75, y: 0.74),
-            "inputPoint4": CIVector(x: 1, y: 0.97)])
+            "inputPoint3": CIVector(x: 0.75, y: 0.72),
+            "inputPoint4": CIVector(x: 1, y: 0.94)])
         // 色彩分离：饱和只微收 0.98（旧 0.96，少压肤色/
         // 衣物色分离）、对比 1.015（旧 1.02，少手机 HDR
         // 大反差）；不移色相，肤色保持中性自然

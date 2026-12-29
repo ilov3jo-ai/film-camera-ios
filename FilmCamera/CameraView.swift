@@ -41,6 +41,9 @@ struct ContentView: View {
     @State private var paletteBackup: (tone: Double, color: Double, intensity: Double)?
     /// 把手下拉收回闩锁：一次拖动只收回一次，不连关
     @State private var panelCollapseLatched = false
+    /// 最近一次展开->紧凑收回时刻：同次拖动的 onEnded
+    /// （把手+面板 simultaneous 双路）不得连带关闭
+    @State private var panelCollapsedAt = Date.distantPast
     /// 顶栏二级菜单（一次只开一个，见 TopMenu）
     @State private var topMenu: TopMenu?
     /// 拍摄模式（视频=原始录制；照片=胶片；Live=防抖滤镜相机）
@@ -1093,7 +1096,7 @@ struct ContentView: View {
     private func topMenuPanel(_ menu: TopMenu) -> some View {
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
-                Color.clear.frame(height: 59) // 顶栏底 48 + 空隙 11，遮罩硬边不黏按钮
+                Color.clear.frame(height: 62) // 顶栏底 48 + 空隙 14（续批七十四再下移），遮罩硬边不黏按钮
                     .allowsHitTesting(false)
                 Color.black.opacity(0.18)
                     .onTapGesture { closeTopMenu() }
@@ -1106,7 +1109,7 @@ struct ContentView: View {
                 .animation(glassSpring, value: menu)
                 .transition(.menuDrop)
                 .simultaneousGesture(swipeDownToDismiss { closeTopMenu() })
-                .padding(.top, 59) // 按钮下方统一 11pt 空隙（续批七十三），不与按钮连体
+                .padding(.top, 62) // 按钮下方 14pt 空隙（续批七十四），不与按钮连体
                 .frame(maxWidth: .infinity, alignment: menu.alignment)
                 .padding(.horizontal, 16)
         }
@@ -2195,7 +2198,7 @@ struct ContentView: View {
             // 官方气泡盖文字上方折射放大（续批六十三）：
             // 宽 item+4、高 thumb，拖动横拉 1.16 后半宽
             // 26.7<首档中心 27、纵胀 42.8<轨道 48，不越缘
-            LiquidDragBubble(width: bubbleWidth, height: 34 * capsuleScale,
+            LiquidDragBubble(width: bubbleWidth, height: 30 * capsuleScale,
                              dragging: zoomDragging,
                              stretchX: 1.18)
                 .offset(x: (zoomDragX ?? restX) - bubbleWidth / 2)
@@ -2534,7 +2537,7 @@ struct ContentView: View {
             // 官方气泡盖文字上方折射放大（续批六十三）：
             // 宽 item、高 40，拖动横拉 1.08 后半宽 37.8<
             // 首档中心 39、纵胀 42.8<轨道 48，不越缘无残影
-            LiquidDragBubble(width: bubbleWidth, height: height - 4 * capsuleScale,
+            LiquidDragBubble(width: bubbleWidth, height: height - 8 * capsuleScale,
                              dragging: modeDragging,
                              stretchX: 1.22)
                 .offset(x: (modeDragX ?? centers[current]) - bubbleWidth / 2)
@@ -2859,6 +2862,7 @@ struct ContentView: View {
                         > abs(value.translation.width) * 1.2 {
                     withAnimation(glassSpring) { controlExpanded = true }
                 } else if !controlExpanded
+                    && Date().timeIntervalSince(panelCollapsedAt) > 0.8
                     && isDeliberatePanelDismiss(value) {
                     closeControlPanel()
                 }
@@ -2885,6 +2889,7 @@ struct ContentView: View {
                                   isDeliberatePanelCollapse(value)
                             else { return }
                             panelCollapseLatched = true
+                            panelCollapsedAt = Date()
                             withAnimation(glassSpring) {
                                 controlExpanded = false
                             }
@@ -2901,10 +2906,12 @@ struct ContentView: View {
                                 }
                             } else if controlExpanded
                                         && isDeliberatePanelCollapse(value) {
+                                panelCollapsedAt = Date()
                                 withAnimation(glassSpring) {
                                     controlExpanded = false
                                 }
                             } else if !controlExpanded
+                                        && Date().timeIntervalSince(panelCollapsedAt) > 0.8
                                         && isDeliberatePanelDismiss(value) {
                                 closeControlPanel()
                             }
@@ -3829,7 +3836,16 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
         static func hdrHighlightBoost(_ image: CIImage,
                                       overallEV: Double,
                                       highlightEV: Double) -> CIImage {
-            let base = overallEV == 0 ? image : image.applyingFilter(
+            // 提亮前先高光软肩（续批七十四）：0.75 以上慢收口，
+            // 强光主体不被 EDR 提亮顶成死白；中间调不动
+            let shouldered = image.applyingFilter(
+                "CIToneCurve", parameters: [
+                    "inputPoint0": CIVector(x: 0, y: 0),
+                    "inputPoint1": CIVector(x: 0.25, y: 0.25),
+                    "inputPoint2": CIVector(x: 0.5, y: 0.5),
+                    "inputPoint3": CIVector(x: 0.75, y: 0.72),
+                    "inputPoint4": CIVector(x: 1, y: 0.92)])
+            let base = overallEV == 0 ? shouldered : shouldered.applyingFilter(
                 "CIExposureAdjust", parameters: [kCIInputEVKey: overallEV])
             let luminance = base.applyingFilter(
                 "CIColorMatrix", parameters: [
@@ -3934,10 +3950,13 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
                 // 整体再 +0.18EV + 更强高光，贴近视频 HLG 亮度。
                 processed = Self.hdrHighlightBoost(
                     processed,
+                    // 续批七十四降档：旧 0.18/0.85 与 0.05/0.55
+                    // 强光预览成片同曝；降至约三分之一，
+                    // 亮堂保留、高光不冲白
                     overallEV: snap.rawPreview || snap.brightPreview
-                        ? 0.18 : 0.05,
+                        ? 0.06 : 0.0,
                     highlightEV: snap.rawPreview || snap.brightPreview
-                        ? 0.85 : 0.55)
+                        ? 0.30 : 0.18)
             }
             guard processed.extent.width > 0, processed.extent.height > 0,
                   processed.extent.width.isFinite, processed.extent.height.isFinite
