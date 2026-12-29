@@ -555,3 +555,18 @@
 14. 相册编辑选滤镜预览不生效（EditView/GlassComponents）：原片/油润态 strength=0 未恢复是根因；选滤镜统一入口关原片、强度近零恢复机型默认、点已选同一款也回调生效。
 15. 编辑整体卡顿（EditView/GlassComponents）：选滤镜两段渲染先 720 快帧后自动补 1400 清晰；缩略图底图改小图、生成降 utility 优先级、预览图变化不再重建整条缩略图。
 - 上传清单：FilmCamera/AlbumManager.swift、AppState.swift、CameraControl.swift、CameraTypes.swift、CameraView.swift、EditView.swift、GlassComponents.swift、LiveCapture.swift、TextureRefiner.swift + CHANGELOG-detail.md + docs/oily-raw-roadmap.md。
+
+## 续批七十四（2026-12-29 真机十二条，未构建未上传）
+1. 预览/成片过曝（CameraView/TextureRefiner）：原生/油润/Live 预览 HDR 提亮统一降档（0.05/0.55→0/0.18、Live/raw 0.18/0.85→0.06/0.30），提亮前加高光软肩（0.75→0.72、1→0.92）；油润成片影调高光收口加强（0.75→0.72、1→0.94，中间调不动不回暗三成）；原生保持直通无成片处理。测光高光保护未接入（无现成直方图曝光闭环，低风险接入点不存在，留专项）。
+2. 油润偏糊（TextureRefiner）：频率分离高频保留 0.62→0.75，半径系数 0.0016→0.0011。
+3. 浅色选中勾（GlassComponents）：checkmark.circle.fill 改橙底白勾。
+4. 二三级菜单拖小误关（CameraView）：收回时刻闩锁 0.8 秒内把手与面板双路 onEnded 均不得连带关闭，一次拖动只收一层。
+5. 底部气泡透字（GlassComponents/CameraView）：气泡衬底 0.10→0.20，模式气泡高再收 4、变焦 34→30。
+6. 相册 Live 松手循环+无声（AlbumManager）：加 DragGesture onEnded 松手兜底停播；播放前切 AVAudioSession playback/moviePlayback 并激活，player volume=1 非静音（MOV 音轨 LiveCapture 已写入 AAC）。
+7. 质感选中规则（GlassComponents）：点击只切换查看不自动设默认强度，调整过才亮橙、拖回零取消、当前查看淡底、标准全清。
+8. 编辑底栏透明（GlassComponents）：轨道改极淡填充，气泡衬底可调、编辑栏传 0.06 保透明液态玻璃，选中橙字。
+9. 删除弹窗去箭头+浅色大图（AlbumManager）：删 triangle 箭头；大图背景改 appBackground 动态色浅色灰白/深色黑，弹窗 appPanel 动态色随之。
+10. 顶栏弹窗下移（CameraView）：空隙 11→14（59→62）。
+11. 相册保存/编辑按钮改小（AlbumManager）：headline→subheadline.bold，内边距收至与顶栏 40 高统一量级。
+12. 编辑选滤镜预览不生效真根因（EditView）：scheduleRender 跳过条件 &&/|| 优先级错误致清晰帧后换 stock 被吞；加括号修正+点选 force 强制重绘（含已选同款）。
+- 自检：13 Swift 花括号全配平；check_luts exit 0，14 条既有警告。未上传未打包。上传清单：FilmCamera/AlbumManager.swift、CameraView.swift、EditView.swift、GlassComponents.swift、TextureRefiner.swift + CHANGELOG-detail.md。
