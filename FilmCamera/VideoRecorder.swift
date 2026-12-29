@@ -18,9 +18,11 @@ extension CameraManager {
         setPipelineMode(video: enabled, live: false)
     }
 
-    /// Live 相机模式开关：视频管线（防抖真生效）+ 滤镜烘片段。
-    /// 进入默认 4K30 SDR（滤镜按 sRGB 烘，HLG 会洗色），
-    /// videoOutput 给全尺寸帧供静图/环形缓冲。
+    /// Live 相机模式开关（系统 Live 第一步）：照片管线变体，
+    /// isVideoMode=false、isLiveMode=true。静图与带声音片段
+    /// 由 AVCapturePhotoOutput 一次拍出，静图走现有滤镜
+    /// 直存，片段原样保存（滤镜烘片段第二步）。手动环形
+    /// 缓冲合成代码保留在 LiveCapture 作回退，未启用。
     func setLiveMode(_ enabled: Bool) {
         // Live 声音根因（续批七十五）：ensureLiveAudioInput
         // 只在已授权时挂麦克风，进 Live 从不请求权限——
@@ -43,19 +45,21 @@ extension CameraManager {
                 break
             }
         }
-        setPipelineMode(video: enabled, live: enabled)
+        setPipelineMode(video: false, live: enabled)
     }
 
     /// 首次授权后补挂 Live 麦克风（独立事务，授权弹窗
     /// 回来时管线已建好）；仍在 Live 档才挂，失败静默。
     func prepareLiveAudio() {
         sessionQueue.async {
-            guard self.queueVideoMode, self.queueLiveMode,
-                  self.isConfigured else { return }
-            self.session.beginConfiguration()
-            self.ensureLiveAudioInput()
-            self.session.commitConfiguration()
-            BootLog.write("liveAudio prepared after grant outputs=\(self.session.outputs.map { String(describing: type(of: $0)) })")
+            guard self.queueLiveMode, self.isConfigured else { return }
+            // 授权回来补挂麦克风并重新探针开启系统 Live
+            // （reconcile 自带事务：挂麦/探针/启用一并定版）
+            self.captureConfigVerified = false
+            let liveOK = self.reconcilePhotoFeatures(
+                reason: "liveAudioGranted", notify: true,
+                forceSearch: false)
+            BootLog.write("liveAudio prepared after grant liveOK=\(liveOK) outputs=\(self.session.outputs.map { String(describing: type(of: $0)) })")
         }
     }
 
@@ -73,8 +77,7 @@ extension CameraManager {
         videoPipelineReady = false
         isVideoMode = video
         isLiveMode = live
-        if !video && torchOn { setTorch(false) }
-        if live { videoFormat = .uhd30 }
+        if !video && !live && torchOn { setTorch(false) }
         BootLog.write("setPipelineMode video=\(video) live=\(live)")
         let format = live ? VideoFormatOption.uhd30 : videoFormat
         sessionQueue.async {
@@ -90,7 +93,7 @@ extension CameraManager {
                 // 并触发异步准备，configure 完成时按
                 // queueVideoMode 一并挂 movie 输出并发布就绪
                 BootLog.write("setPipelineMode deferred notConfigured video=\(video) live=\(live) gen=\(generation)")
-                if video {
+                if video || live {
                     DispatchQueue.main.async { self.start() }
                 }
                 return
@@ -122,15 +125,14 @@ extension CameraManager {
                 }
                 self.photoOutput.maxPhotoQualityPrioritization = .quality
             }
-            // Live 全尺寸帧（静图 4K）；照片/视频预览小帧省管线。
-            // 顺序硬约束：先关 automatically 再改 delivers。
-            // 纯视频已卸下 videoOutput：卸下的输出不再触碰其
-            // 配置（与 applyVideoFormat 写 videoSettings 同类
-            // 隐患，真机打开视频即闪退嫌疑），回照片/Live
-            // 重新挂上时本行自然补设。
+            // 系统 Live 静图由 photoOutput 出，预览恒小帧省
+            // 管线（手动环形缓冲已停喂）。顺序硬约束：先关
+            // automatically 再改 delivers。纯视频已卸下
+            // videoOutput：卸下的输出不再触碰其配置，回
+            // 照片/Live 重新挂上时本行自然补设。
             if self.session.outputs.contains(self.videoOutput) {
                 self.videoOutput.automaticallyConfiguresOutputBufferDimensions = false
-                self.videoOutput.deliversPreviewSizedOutputBuffers = !live
+                self.videoOutput.deliversPreviewSizedOutputBuffers = true
             }
             let targetPreset: AVCaptureSession.Preset =
                 video ? .inputPriority : .photo
@@ -151,7 +153,7 @@ extension CameraManager {
                 }
                 DispatchQueue.main.async {
                     self.onVideoMessage?(live
-                        ? self.liveStabilization == .off ? "Live 相机 · 点按照片长按 Live" : "Live 相机 · 防抖开 · 点按照片长按 Live"
+                        ? self.liveStabilization == .off ? "Live 相机 · 点按拍 Live" : "Live 相机 · 防抖开 · 点按拍 Live"
                         : !result.supported
                         ? "当前镜头不支持 \(format.label)，请换档位或镜头"
                         : result.hdr
@@ -165,18 +167,15 @@ extension CameraManager {
                 // 退视频回拍照：预览帧回 32BGRA（HLG 10-bit
                 // 只在视频 HDR 期间用，拍照管线按 sRGB BGRA）
                 self.setPreviewPixelFormat(kCVPixelFormatType_32BGRA)
-                self.reconcileRecordOutputs(video: false, live: false,
+                self.reconcileRecordOutputs(video: false, live: live,
                                             format: format)
-                if let audioInput = self.audioInput {
-                    self.session.removeInput(audioInput)
-                    self.audioInput = nil
-                }
-                if self.session.outputs.contains(self.audioOutput) {
-                    self.session.removeOutput(self.audioOutput)
-                }
-                if let device = self.device {
-                    // 退视频必重申像素档（视频 format 已冲掉
-                    // maxPhotoDimensions）并同步 actualPhotoTier
+                // 麦克风去留由 commit 后 reconcile 定版：
+                // Live 只挂麦克风输入（系统录音），照片摘除；
+                // audioOutput（手动环形缓冲）一并在那里卸下
+                if wasVideoPipeline, let device = self.device {
+                    // 退纯视频必重申像素档（视频 format 已冲掉
+                    // maxPhotoDimensions）；照片<->Live 同管线
+                    // 不重申，reconcile 按档位不符自愈
                     self.applyPhotoTier(device: device,
                                         reason: "exitVideoMode")
                     self.refreshCapabilities(device: device)
@@ -213,17 +212,62 @@ extension CameraManager {
             self.applyExposureBiasToDevice(force: true)
             if video {
                 self.publishPhotoFeatureState()
-            } else if wasVideoPipeline {
-                // 点击路径收敛：不强制搜索（wantLive 恒
-                // false 时 reconcile 走快速定版，见其内注释）
-                self.reconcilePhotoFeatures(reason: "exitVideoMode",
-                                             notify: true, forceSearch: false)
+            } else {
+                // 照片/Live 恒 reconcile 定版：进 Live 探针
+                // 开启系统 Live+挂麦，进照片关 Live+摘麦；
+                // wasVideoPipeline 仅日志区分来源
+                let liveOK = self.reconcilePhotoFeatures(
+                    reason: live ? "enterLiveMode"
+                        : wasVideoPipeline ? "exitVideoMode"
+                        : "enterPhotoMode",
+                    notify: true, forceSearch: false)
+                if live {
+                    DispatchQueue.main.async {
+                        self.onVideoMessage?(liveOK
+                            ? "Live 相机 · 点按拍 Live"
+                            : "当前配置不支持系统 Live，点按只拍照片")
+                    }
+                }
             }
             self.updateMaxPhotoText()
         }
     }
 
-    /// Live 环形缓冲声音：已授权才挂麦克风输入，未授权静音合成不崩。
+    /// 系统 Live 声音：只挂麦克风输入，录音由系统
+    /// photoOutput 完成，不挂 audioOutput（手动环形
+    /// 缓冲已停用）。调用方已 beginConfiguration。
+    /// 未授权不挂：片段无声，进 Live 时已明示。
+    func ensureSystemLiveAudioInput() {
+        if session.outputs.contains(audioOutput) {
+            session.removeOutput(audioOutput)
+        }
+        if let audioInput, !session.inputs.contains(audioInput) {
+            self.audioInput = nil
+        }
+        guard AVCaptureDevice.authorizationStatus(for: .audio)
+                == .authorized else {
+            BootLog.write("systemLiveAudio skip unauthorized")
+            return
+        }
+        if audioInput == nil {
+            guard let mic = AVCaptureDevice.default(for: .audio),
+                  let input = try? AVCaptureDeviceInput(device: mic),
+                  session.canAddInput(input) else {
+                BootLog.write("systemLiveAudio no mic/canAdd=false, silent")
+                return
+            }
+            session.addInput(input)
+            audioInput = input
+        }
+        try? AVAudioSession.sharedInstance().setCategory(
+            .playAndRecord, mode: .videoRecording,
+            options: [.defaultToSpeaker])
+        try? AVAudioSession.sharedInstance().setActive(true)
+        BootLog.write("systemLiveAudio ready input=\(audioInput != nil)")
+    }
+
+    /// Live 环形缓冲声音（手动合成回退保留，当前未启用）：
+    /// 已授权才挂麦克风输入，未授权静音合成不崩。
     /// 调用方已 beginConfiguration。audioOutput 挂不上时
     /// 连输入一起撤，提交的恒是合法音频配置。
     func ensureLiveAudioInput() {

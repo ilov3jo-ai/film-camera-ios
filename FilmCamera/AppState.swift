@@ -100,6 +100,8 @@ enum Haptics {
         UIImpactFeedbackGenerator(style: .medium)
     static let heavyGenerator =
         UIImpactFeedbackGenerator(style: .heavy)
+    static let notificationGenerator =
+        UINotificationFeedbackGenerator()
     static func impact(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
         guard enabled else { return }
         guard Thread.isMainThread else {
@@ -116,23 +118,27 @@ enum Haptics {
         generator.prepare()
         generator.impactOccurred(intensity: 1.0)
     }
-    /// Live 快门按下震（续批四十一）：重震+通知双路，
-    /// 中震在真机被吞的反馈后改重震，确保手感明确；
-    /// 进入 Live 模式时已 prime 预热（见 CameraView）
+    /// Live 快门按下震：重震+通知双路同发。旧版只发
+    /// heavy impact 且 prepare 后立刻 impact，引擎冷启动
+    /// 时首震被吞（Fu 真机无震）；现通知路常驻 generator
+    /// 并行兜底，进 Live 已 prime 预热（见 CameraView）。
     static func livePress() {
         guard enabled else { return }
         guard Thread.isMainThread else {
             DispatchQueue.main.async { livePress() }
             return
         }
-        heavyGenerator.prepare()
         heavyGenerator.impactOccurred(intensity: 1.0)
+        notificationGenerator.notificationOccurred(.success)
+        heavyGenerator.prepare()
+        notificationGenerator.prepare()
     }
     static func primeLive() {
         guard enabled else { return }
         if Thread.isMainThread {
             heavyGenerator.prepare()
             mediumGenerator.prepare()
+            notificationGenerator.prepare()
         } else {
             DispatchQueue.main.async { primeLive() }
         }
@@ -145,18 +151,24 @@ enum Haptics {
             DispatchQueue.main.async { doubleLight() }
             return
         }
-        heavyGenerator.prepare()
         heavyGenerator.impactOccurred(intensity: 1.0)
+        notificationGenerator.notificationOccurred(.success)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            mediumGenerator.prepare()
             mediumGenerator.impactOccurred(intensity: 1.0)
-            UINotificationFeedbackGenerator()
-                .notificationOccurred(.success)
+            notificationGenerator.notificationOccurred(.success)
+            heavyGenerator.prepare()
+            mediumGenerator.prepare()
+            notificationGenerator.prepare()
         }
     }
     static func success() {
         guard enabled else { return }
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { success() }
+            return
+        }
+        notificationGenerator.notificationOccurred(.success)
+        notificationGenerator.prepare()
     }
 }
 

@@ -152,8 +152,6 @@ struct ContentView: View {
     /// 倒计时剩余秒数（nil=未在倒计时）
     @State private var countdownRemaining: Int?
     @State private var countdownTask: Task<Void, Never>?
-    @State private var livePressTask: Task<Void, Never>?
-    @State private var livePressTriggered = false
     /// 快门按下态（续批四十九）：touch down 内圆下沉+震动，
     /// 不等松手触发；AE/AF 长按锁定计时任务
     @State private var shutterPressed = false
@@ -220,8 +218,6 @@ struct ContentView: View {
                     loadLatestAlbumThumbnail()
                 case .background, .inactive:
                     cancelCountdown()
-                    livePressTask?.cancel(); livePressTask = nil
-                    livePressTriggered = false
                     aeAfLockTask?.cancel(); aeAfLockTask = nil
                     shutterPressed = false
                     holdOriginal = false
@@ -236,8 +232,6 @@ struct ContentView: View {
             }
             .onDisappear {
                 levelMonitor.stop(); cancelCountdown()
-                livePressTask?.cancel(); livePressTask = nil
-                livePressTriggered = false
                 aeAfLockTask?.cancel(); aeAfLockTask = nil
                 shutterPressed = false; holdOriginal = false
             }
@@ -1264,7 +1258,7 @@ struct ContentView: View {
         menuCard(.videoFormat,
                  title: captureMode == .live ? "Live 格式" : "视频格式",
                  note: captureMode == .live
-                    ? "滤镜烘入片段；点按照片，长按 Live；防抖在顶栏手动开"
+                    ? "点按即拍 Live 动图；防抖在顶栏手动开"
                     : "原生相机录制，不套滤镜、不要防抖") {
             VStack(alignment: .leading, spacing: 10) {
                 menuSegments {
@@ -1299,7 +1293,7 @@ struct ContentView: View {
                 // 帧率之间（Fu 定版），默认关手动开
                 Spacer()
                 if camera.isLiveSynthesizing {
-                    Text("合成中").font(.caption.bold())
+                    Text("Live中").font(.caption.bold())
                         .foregroundStyle(Color.sunset)
                         .transition(.opacity)
                 }
@@ -1339,7 +1333,7 @@ struct ContentView: View {
             // 设置齿轮放最后
             settingsTopButton
         }
-        .font(.system(size: 15, weight: .medium))
+        .font(.system(size: 14, weight: .semibold))
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 16).padding(.top, 2).padding(.bottom, 2)
         // 防抖图标显隐时其余按钮平滑补位，不跳不留空；
@@ -1362,14 +1356,14 @@ struct ContentView: View {
             VStack(spacing: 1) {
                 ZStack {
                     Image(systemName: "hand.raised.fill")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.system(size: 14, weight: .semibold))
                     if level == .off {
                         Image(systemName: "line.diagonal")
                             .appIcon(size: 18)
                     }
                 }
                 Text(level.label)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .lineLimit(1)
             }
             .foregroundStyle(level != .off ? Color.sunset : .gray)
@@ -1398,7 +1392,7 @@ struct ContentView: View {
             toggleTopMenu(.videoFormat)
         } label: {
             Text(camera.videoFormat.label)
-                .font(.system(size: 15, weight: .bold))
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(Color.appPrimaryText)
                 .frame(width: 68, height: 44)
                 .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
@@ -1417,7 +1411,10 @@ struct ContentView: View {
             Haptics.impact(.light)
         } label: {
             Image(systemName: "gearshape.fill")
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(Color.appPrimaryText.opacity(0.85))
+                .frame(width: 36, height: 36)
+                .liquidGlass(cornerRadius: 999, interactive: true)
                 .frame(width: 44, height: 44)
                 .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
             .contentShape(Rectangle())
@@ -1433,7 +1430,7 @@ struct ContentView: View {
                 Image(systemName: camera.flashMode == .off ? "bolt.slash.fill" : "bolt.fill")
                     .foregroundStyle(camera.flashMode == .off ? .gray : Color.sunset)
                 if camera.flashMode == .auto {
-                    Text("A").font(.system(size: 10, weight: .bold))
+                    Text("A").font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.black)
                         .frame(width: 14, height: 14)
                         .background(Color.white, in: Circle())
@@ -1512,9 +1509,9 @@ struct ContentView: View {
             VStack(spacing: 1) {
                 Image(systemName: frontLandscapeActive
                       ? "rectangle.ratio.4.to.3" : "rectangle.dashed")
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 14, weight: .semibold))
                 Text(frontLandscapeActive ? "4:3" : aspect.label)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .lineLimit(1).minimumScaleFactor(0.8)
             }
             .foregroundStyle(frontLandscapeActive ? Color.sunset : Color.appPrimaryText)
@@ -1532,9 +1529,9 @@ struct ContentView: View {
         } label: {
             VStack(spacing: 0) {
                 Text(camera.rawEnabled ? "RAW" : "HEIF")
-                    .font(.system(size: 15, weight: .bold))
+                    .font(.system(size: 14, weight: .semibold))
                 Text("\(camera.resolution.rawValue)")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Color.appPrimaryText.opacity(0.75))
             }
             .foregroundStyle(camera.rawEnabled ? Color.sunset : Color.appPrimaryText)
@@ -1552,10 +1549,10 @@ struct ContentView: View {
         } label: {
             ZStack {
                 Text("HDR")
-                    .font(.system(size: 15, weight: .bold))
+                    .font(.system(size: 14, weight: .semibold))
                 if !camera.hdrEnabled {
                     Image(systemName: "line.diagonal")
-                        .appIcon(size: 20)
+                        .appIcon(size: 18)
                 }
             }
             .foregroundStyle(camera.hdrEnabled ? Color.sunset : .gray)
@@ -2318,7 +2315,9 @@ struct ContentView: View {
             // 大快门：照片=白圆，视频=红圆录制键（录制中变方块）
             Button {
                 if captureMode == .live {
-                    // 点按/长按由下方手势区分，Button 本身不触发
+                    // 点按即拍 Live（Fu 定版）：松手触发，
+                    // 按下动效/震动由下方 PressReporting 保留
+                    camera.captureLivePhoto()
                 } else if captureMode == .video {
                     camera.toggleRecording()
                 } else if countdownRemaining != nil {
@@ -2345,7 +2344,7 @@ struct ContentView: View {
                             Circle().fill(.red).frame(width: 64, height: 64)
                         }
                     } else if captureMode == .live {
-                        // Live 橙圈快门（Fu 构思）：点按照片长按 Live
+                        // Live 橙圈快门（Fu 构思）：点按即拍 Live 动图
                         Circle().fill(.white).frame(width: 64, height: 64)
                             .scaleEffect(shutterPressed ? 0.88 : 1)
                             .overlay(Circle().strokeBorder(
@@ -2370,7 +2369,7 @@ struct ContentView: View {
             .accessibilityLabel(captureMode == .video
                                 ? (camera.isRecording ? "停止录制" : "开始录制")
                                 : captureMode == .live
-                                ? "Live 快门，点按照片长按 Live" : "快门")
+                                ? "Live 快门，点按拍 Live 动图" : "快门")
             .buttonStyle(PressReportingButtonStyle { pressed in
                 // 续批四十九：照片/视频 touch down 即下沉+震动
                 if captureMode != .live {
@@ -2379,36 +2378,10 @@ struct ContentView: View {
                     return
                 }
                 shutterPressed = pressed
-                // Live 震动新策略（Fu 定版）：touch down
-                // 即震一下，不等长按判定、不依赖手势成功；
-                // 长按触发合成后定时双震收尾
-                if pressed {
-                    // 按下即震（续批四十）：先预热再震，且
-                    // 不被 isCapturing/旧任务守卫挡掉——
-                    // 合成中再按也要有反馈；双震改由合成
-                    // 真正完成时触发（LiveCapture），不再
-                    // 定时 1.6 秒猜（崩溃/慢合成时对不上）
-                    Haptics.livePress()
-                    guard livePressTask == nil,
-                          !camera.isCapturing else { return }
-                    livePressTriggered = false
-                    livePressTask = Task {
-                        try? await Task.sleep(
-                            nanoseconds: 400_000_000)
-                        guard !Task.isCancelled else { return }
-                        await MainActor.run {
-                            livePressTriggered = true
-                            camera.captureLivePhoto()
-                        }
-                    }
-                } else {
-                    livePressTask?.cancel()
-                    livePressTask = nil
-                    if !livePressTriggered, !camera.isCapturing {
-                        camera.captureLiveStill()
-                    }
-                    livePressTriggered = false
-                }
+                // Live 点按（Fu 定版）：touch down 内圆下沉
+                // 动效原样保留+按下即震，松手 Button action
+                // 触发系统 Live；双震挂 movie 回调完成
+                if pressed { Haptics.livePress() }
             })
             Spacer()
             // 六点按钮：胶片/质感面板。视频模式原始录制不套滤镜，隐藏此钮占位
@@ -2589,7 +2562,7 @@ struct ContentView: View {
                 // 录制/合成拦截与提示走 switchMode 原逻辑
                 if modes.indices.contains(idx), modes[idx] != captureMode {
                     if isLocked {
-                        showToast(camera.isRecording ? "录制中，先停止录制再切换" : "合成中，请稍候再切换")
+                        showToast(camera.isRecording ? "录制中，先停止录制再切换" : "Live拍摄中，请稍候再切换")
                     } else { switchMode(modes[idx]) }
                 }
             })
@@ -2601,7 +2574,7 @@ struct ContentView: View {
     private func switchMode(_ mode: CaptureMode) {
         guard mode != captureMode else { return }
         guard !camera.isRecording, !camera.isLiveSynthesizing else {
-            showToast(camera.isRecording ? "录制中，先停止录制再切换" : "合成中，请稍候再切换")
+            showToast(camera.isRecording ? "录制中，先停止录制再切换" : "Live拍摄中，请稍候再切换")
             return
         }
         cancelCountdown()   // 切模式取消未完成的定时，视频不生效
@@ -3413,11 +3386,9 @@ struct ContentView: View {
                             .font(.headline)
                             .foregroundStyle(selected ? AppTheme.onAccent : Color.appPrimaryText)
                             .frame(maxWidth: .infinity).frame(height: ButtonSize.regular)
+                            // 单层：只留液态玻璃胶囊，去掉半径16
+                            // 矩形描边 overlay（与胶囊缘错位成双层遮罩）
                             .liquidGlass(cornerRadius: GlassRadius.capsule, interactive: true, tint: selected ? Color.sunset : nil)
-                            .overlay(RoundedRectangle(cornerRadius: 16,
-                                                      style: .continuous)
-                                .strokeBorder(selected ? Color.sunset
-                                              : Color.appFill.opacity(0.2), lineWidth: 1))
                             .scaleEffect(selected ? 1.03 : 1)
                     }
                     .animation(.tapSelect, value: selected)

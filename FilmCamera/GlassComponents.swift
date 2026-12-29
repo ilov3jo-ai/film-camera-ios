@@ -367,8 +367,6 @@ struct LiquidDragBubble: View {
     var dragging: Bool
     /// 横向拉伸倍率（模式档宽、拉伸小；变焦档窄、拉伸大）
     var stretchX: CGFloat = 1.12
-    /// 衬底不透明度（编辑底栏浅色面传低值保透明玻璃）
-    var backingOpacity: CGFloat = 0.20
     @Environment(\.accessibilityReduceTransparency)
     private var reduceTransparency
     /// 内部拉伸态（续批六十五）：由 onChange 独立弹簧驱动，
@@ -378,47 +376,22 @@ struct LiquidDragBubble: View {
     @State private var stretched = false
     var body: some View {
         ZStack {
-            // 极淡垫底压上下透字（续批七十三）：玻璃弧面
-            // 压文字上下缘折射出鬼影，垫黑 0.10 + 细描边
-            // 只压鬼影不盖字，折射放大仍在
-            Capsule().fill(AppTheme.bubbleSeal(backingOpacity * 0.6))
-                // 边缘渐变压上下透字（续批七十五）：只在上下缘
-                // 加深、中间透亮，不整面抬不透明度；无色散渐变，
-                // 只留一条白细高光描边保清玻璃
-                // 上下封边（续批七十五，Fu 观察系统逻辑）：
-                // 上下缘高衬底渐变封死不透字不变形，
-                // 左右保留玻璃透感折射
-                .overlay(Capsule().fill(LinearGradient(
-                    stops: [.init(color: AppTheme.bubbleSeal(0.06), location: 0),
-                            .init(color: AppTheme.bubbleSeal(0.03), location: 0.22),
-                            .init(color: Color.clear, location: 0.38),
-                            .init(color: Color.clear, location: 0.62),
-                            .init(color: AppTheme.bubbleSeal(0.03), location: 0.78),
-                            .init(color: AppTheme.bubbleSeal(0.06), location: 1)],
-                    startPoint: .top, endPoint: .bottom)))
-                .overlay(Capsule().strokeBorder(
-                    AppTheme.bubbleHighlight, lineWidth: 1))
             Group {
             if reduceTransparency {
-                Capsule().fill(Color.white.opacity(dragging ? 0.26 : 0.16))
+                Capsule().fill(Color.white.opacity(0.16))
                     .overlay(Capsule().strokeBorder(
                         Color.white.opacity(0.35), lineWidth: 1))
             } else if #available(iOS 26.0, *) {
-                // 静止 regular 弱折射（续批六十八）：旧版恒
-                // clear interactive，放着不动也强折射文字；
-                // 只有拖动才切 clear interactive 放大折射
+                // 三导航同一组件同材质：静止与拖动恒
+                // clear interactive 透明玻璃，不切 regular
+                // 毛玻璃（编辑导航静止发雾根源），无黑垫底/
+                // 封边渐变层，文字在气泡上方不被盖
                 Color.clear
-                    .glassEffect(dragging ? .clear.interactive() : .regular,
-                                 in: Capsule())
+                    .glassEffect(.clear.interactive(), in: Capsule())
             } else {
-                Capsule().fill(.ultraThinMaterial)
+                Capsule().fill(Color.white.opacity(0.10))
                     .overlay(Capsule().strokeBorder(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.35),
-                                     Color.white.opacity(0.08)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing),
-                        lineWidth: 1))
+                        Color.white.opacity(0.35), lineWidth: 1))
             }
             }
         }
@@ -1032,23 +1005,23 @@ struct RotateFrameIcon: View {
     var body: some View {
         let color = active ? Color.sunset : Color.white
         ZStack {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(color, lineWidth: 1.8)
-                .frame(width: 20, height: 15)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(color, lineWidth: 1.6)
+                .frame(width: 17, height: 13)
             VStack(spacing: 1) {
-                Circle().fill(color).frame(width: 5, height: 5)
-                Capsule().fill(color).frame(width: 10, height: 4)
+                Circle().fill(color).frame(width: 4, height: 4)
+                Capsule().fill(color).frame(width: 8, height: 3)
             }
             Image(systemName: "arrow.turn.up.right")
-                .font(.system(size: 16, weight: .bold))
+                .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(color)
-                .offset(x: 13, y: -11)
+                .offset(x: 10, y: -8)
             Image(systemName: "arrow.turn.down.left")
-                .font(.system(size: 16, weight: .bold))
+                .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(color)
-                .offset(x: -13, y: 11)
+                .offset(x: -10, y: 8)
         }
-        .frame(width: 32, height: 32)
+        .frame(width: 28, height: 28)
     }
 }
 
@@ -2132,8 +2105,7 @@ struct NativeEditTabBar: View, Equatable {
                     AppTheme.trackStroke, lineWidth: 1))
                 .frame(width: width, height: 48)
             LiquidDragBubble(width: bubbleWidth, height: 38,
-                             dragging: dragging, stretchX: 1.08,
-                             backingOpacity: 0.20)
+                             dragging: dragging, stretchX: 1.08)
                 .offset(x: (dragX ?? centers[current]) - bubbleWidth / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(tabs.enumerated()), id: \.offset) { i, tab in

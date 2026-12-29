@@ -129,7 +129,7 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var errorMessage: String?
     /// 视频模式（原始相机录制，不套胶片/颗粒）；录制状态与时长
     @Published var isVideoMode = false
-    /// Live 相机模式（视频管线防抖+滤镜烘片段，Fu 定版）
+    /// Live 相机模式（系统 Live：静图滤镜+片段原样，Fu 定版）
     @Published var isLiveMode = false
     @Published var isLiveSynthesizing = false
     @Published var isRecording = false
@@ -223,7 +223,7 @@ final class CameraManager: NSObject, ObservableObject {
     static let hlgColorSpace = CGColorSpace(
         name: CGColorSpace.itur_2100_HLG) ?? FilmProcessor.sRGBSpace
     var queueVideoMode = false
-    /// Live 模式是视频管线的子集：queueVideoMode=true 且本标记 true
+    /// Live 模式是照片管线变体：queueVideoMode=false 且本标记 true；纯视频 queueVideoMode=true 且本标记 false
     var queueLiveMode = false
     var queueVideoFormat: VideoFormatOption = .hd30
     var queueOriginalMode = false
@@ -1155,7 +1155,9 @@ final class CameraManager: NSObject, ObservableObject {
     /// portrait 保护补边缘；无 portrait 时不单独成掩膜。
     /// 续批二十从旧 Live 探针抽出保留——删探针不能删深度。
     func configureDepthDelivery() {
-        let wantDepth = apertureValue < 15.9
+        // 系统 Live 第一步与深度交付互斥让位：Live 档恒关，
+        // 回照片档按光圈恢复（预览虚化不受影响）
+        let wantDepth = apertureValue < 15.9 && !queueLiveMode
         photoOutput.isDepthDataDeliveryEnabled =
             wantDepth && photoOutput.isDepthDataDeliverySupported
         photoOutput.isPortraitEffectsMatteDeliveryEnabled =
@@ -1170,14 +1172,12 @@ final class CameraManager: NSObject, ObservableObject {
             : []
     }
 
-    /// 照片配置定版（会话队列调用，自带 begin/commit）：
-    /// 照片档 Live 已取消（Fu 定版），续批二十删最高 54 次
-    /// Live 探针搜索/麦克风挂载/防抖重申死代码。这里只做
-    /// 仍需要的定版：像素档 format（档位变化或 forceSearch
-    /// 时应用，达不到逐档回退并以 actualPhotoTier 明示）、
-    /// ProRAW 同步、质量优先、Live 恒关、深度交付、连接
-    /// 方向、照片防抖恒关。返回值恒 false（照片不拍 Live，
-    /// 调用方 expectingLive 随之恒 false）。
+    /// 照片/Live 配置定版（会话队列调用，自带 begin/commit）：
+    /// 照片档不拍 Live（Fu 定版）；Live 档是照片管线变体，
+    /// 在此最终配置下探针 isLivePhotoCaptureSupported，
+    /// 支持才开启系统 Live 并挂麦克风输入，不支持明示
+    /// 只拍静图（不降像素档冒充）。Live 档 RAW/深度让位。
+    /// 返回 Live 是否已开启（照片档恒 false）。
     @discardableResult
     func reconcilePhotoFeatures(reason: String, notify: Bool,
                                         forceSearch: Bool) -> Bool {
@@ -1194,13 +1194,26 @@ final class CameraManager: NSObject, ObservableObject {
         if session.sessionPreset != .photo {
             session.sessionPreset = .photo
         }
-        // 照片档不用麦克风：摘掉视频/Live 残留音频输入不亮橙点
-        if let audioInput {
-            session.removeInput(audioInput)
-            self.audioInput = nil
+        // 改 format/像素前先关 Live：开启状态下重配会翻转
+        // 支持性，探针必须在最终配置定版后做（见下方）
+        photoOutput.isLivePhotoCaptureEnabled = false
+        if queueLiveMode {
+            // 系统 Live 只挂麦克风输入（录音系统完成）
+            ensureSystemLiveAudioInput()
+        } else {
+            // 照片档不用麦克风：摘残留音频输入/输出不亮橙点
+            if let audioInput {
+                session.removeInput(audioInput)
+                self.audioInput = nil
+            }
+            if session.outputs.contains(audioOutput) {
+                session.removeOutput(audioOutput)
+            }
         }
         if photoOutput.isAppleProRAWSupported {
-            photoOutput.isAppleProRAWEnabled = queueRawEnabled
+            // Live 与 ProRAW 互斥：Live 档关，回照片按偏好恢复
+            photoOutput.isAppleProRAWEnabled =
+                queueRawEnabled && !queueLiveMode
         }
         // 像素档应用：切档/强制刷新/实际档与偏好（按镜头
         // 上限钳制后）不符/maxPhotoDimensions 已被冲掉
@@ -1216,10 +1229,26 @@ final class CameraManager: NSObject, ObservableObject {
                            reason: "reconcile:\(reason)")
         }
         photoOutput.maxPhotoQualityPrioritization = .quality
-        photoOutput.isLivePhotoCaptureEnabled = false
         configureDepthDelivery()
         applyConnectionSettings()
-        applyStabilization(.off, notify: false, quiet: true)
+        // 防抖先定版再探针：Live 预览连接按所选等级，
+        // photoLive 连接恒 off（片段防抖系统管）；照片恒关
+        applyStabilization(effectiveStabilization,
+                           notify: false, quiet: true)
+        var liveEnabled = false
+        if queueLiveMode {
+            if !photoOutput.isLivePhotoCaptureSupported {
+                // .quality 质量优先可能翻转支持性：降一档
+                // balanced 再探，支持才保留降档，不支持恢复
+                photoOutput.maxPhotoQualityPrioritization = .balanced
+                if !photoOutput.isLivePhotoCaptureSupported {
+                    photoOutput.maxPhotoQualityPrioritization = .quality
+                }
+            }
+            liveEnabled = photoOutput.isLivePhotoCaptureSupported
+            photoOutput.isLivePhotoCaptureEnabled = liveEnabled
+            BootLog.write("systemLive probe supported=\(liveEnabled) enabled=\(photoOutput.isLivePhotoCaptureEnabled) quality=\(photoOutput.maxPhotoQualityPrioritization.rawValue) tier=\(actualPhotoTier.label) maxPhoto=\(photoOutput.maxPhotoDimensions.width)x\(photoOutput.maxPhotoDimensions.height) mic=\(audioInput != nil) device=\(currentDevice.deviceType.rawValue)")
+        }
         session.commitConfiguration()
         DispatchQueue.main.async {
             self.liveStabilizationUnavailable = false
@@ -1227,8 +1256,8 @@ final class CameraManager: NSObject, ObservableObject {
         publishPhotoFeatureState()
         applyExposureBiasToDevice()
         captureConfigVerified = true
-        BootLog.write("reconcile end reason=\(reason) tier=\(actualPhotoTier.label) depth=\(photoOutput.isDepthDataDeliveryEnabled) matte=\(photoOutput.isPortraitEffectsMatteDeliveryEnabled) semantic=\(photoOutput.enabledSemanticSegmentationMatteTypes.count)")
-        return false
+        BootLog.write("reconcile end reason=\(reason) liveMode=\(queueLiveMode) liveEnabled=\(liveEnabled) tier=\(actualPhotoTier.label) depth=\(photoOutput.isDepthDataDeliveryEnabled) matte=\(photoOutput.isPortraitEffectsMatteDeliveryEnabled) semantic=\(photoOutput.enabledSemanticSegmentationMatteTypes.count)")
+        return liveEnabled
     }
 
     func publishPhotoFeatureState() {
@@ -1355,8 +1384,19 @@ final class CameraManager: NSObject, ObservableObject {
         sessionQueue.async {
             self.queueLiveStabilization = level
             guard self.isConfigured, self.queueLiveMode else { return }
+            // 防抖改动可能翻转系统 Live 支持性：reconcile
+            // 内先定版防抖再重新探针开启，不假装仍支持
+            self.captureConfigVerified = false
+            let liveOK = self.reconcilePhotoFeatures(
+                reason: "setLiveStabilization", notify: true,
+                forceSearch: false)
             self.applyStabilization(self.effectiveStabilization,
                                     notify: true, confirm: true)
+            if !liveOK {
+                DispatchQueue.main.async {
+                    self.onVideoMessage?("当前防抖档不支持系统 Live，点按只拍照片")
+                }
+            }
         }
     }
 
@@ -1529,6 +1569,11 @@ final class CameraManager: NSObject, ObservableObject {
         session.addInput(newInput)
         device = newDevice
         currentPosition = newPosition
+        // 换镜头改 format 前先关系统 Live，commit 后
+        // reconcile 在新镜头最终配置下重新探针开启
+        if session.outputs.contains(photoOutput) {
+            photoOutput.isLivePhotoCaptureEnabled = false
+        }
         // 纯视频 photoOutput 已卸下：不跑拍照 format 探针
         // （会写卸下输出的 maxPhotoDimensions 并读 Live
         // 支持，且随后 applyVideoFormat 立刻覆盖 format，
@@ -2120,16 +2165,21 @@ final class CameraManager: NSObject, ObservableObject {
 
     // MARK: 拍照
 
-    func capturePhoto() {
+    /// wantLive=true 仅 Live 档点按：系统一次拍静图+带
+    /// 声音片段；照片档 wantLive=false 只拍静图
+    func capturePhoto(wantLive: Bool = false) {
         guard !isCapturing, !isSwitchingResolution, !isVideoMode else { return }
+        guard !wantLive || isLiveMode else { return }
         if isInterrupted {
             errorMessage = "相机被系统打断，恢复后即可拍摄"
             return
         }
         guard thermalCaptureGate() else { return }
         isCapturing = true
-        let wantRaw = rawEnabled && rawSupported
-        let wantLive = false   // 照片档不拍 Live（Fu 定版）
+        // 系统 Live 在飞锁：复用合成锁挡模式切换，movie
+        // 回调/完成/超时/失败各路径统一解锁（见下方）
+        if wantLive { isLiveSynthesizing = true }
+        let wantRaw = rawEnabled && rawSupported && !isLiveMode
         // Live 录音会把自播咔嚓声录进去（Fu 真机反馈）：Live
         // 开时不播快门声，环境声照常录；非 Live 照常咔嚓。
         if shutterSound && !wantLive { AudioServicesPlaySystemSound(1108) }
@@ -2152,6 +2202,7 @@ final class CameraManager: NSObject, ObservableObject {
                   self.photoOutput.connection(with: .video)?.isActive == true else {
                 DispatchQueue.main.async {
                     self.isCapturing = false
+                    self.isLiveSynthesizing = false
                     self.errorMessage = "相机尚未就绪，请稍后再试"
                 }
                 return
@@ -2165,7 +2216,9 @@ final class CameraManager: NSObject, ObservableObject {
             // （旧版每张 begin/commit+探针，高频点按卡顿面）；
             // 未定版（切档/换镜头/切模式后首张）才 reconcile
             let liveReady = self.captureConfigVerified
-                ? false
+                ? wantLive
+                    && self.photoOutput.isLivePhotoCaptureSupported
+                    && self.photoOutput.isLivePhotoCaptureEnabled
                 : self.reconcilePhotoFeatures(
                     reason: "capturePhoto", notify: false,
                     forceSearch: false)
@@ -2241,7 +2294,7 @@ final class CameraManager: NSObject, ObservableObject {
             }
             // 光圈景深：ƒ<16 且输出层已开交付时 settings 同步开；
             // 不嵌入深度数据（只取来虚化，不进文件）
-            let wantDepth = self.apertureValue < 15.9
+            let wantDepth = self.apertureValue < 15.9 && !self.queueLiveMode
             settings.isDepthDataDeliveryEnabled =
                 wantDepth && self.photoOutput.isDepthDataDeliveryEnabled
             settings.embedsDepthDataInPhoto = false
@@ -2293,6 +2346,7 @@ final class CameraManager: NSObject, ObservableObject {
                     self.pendingFreshCaptureAngle = nil
                     DispatchQueue.main.async {
                         self.isCapturing = false
+                        self.isLiveSynthesizing = false
                         self.errorMessage = "拍照超时，请重试"
                     }
                 }
@@ -2340,6 +2394,7 @@ final class CameraManager: NSObject, ObservableObject {
         expectingLive = false; expectingRaw = false
         DispatchQueue.main.async {
             self.isCapturing = false
+            self.isLiveSynthesizing = false
             self.lastCaptureInfo = String(format: "成片 %d×%d\(capture.isRAW ? " · RAW" : "")",
                                           Int(still.size.width), Int(still.size.height))
             self.onCapture?(capture)
@@ -2460,10 +2515,8 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
             lastPreviewCallbackTime = frameTime
             onFrame?(image)
         }
-        if snap.liveMode {
-            appendLiveRingFrame(image, time: frameTime,
-                                angle: queueCaptureRotationAngle)
-        }
+        // 系统 Live 不再喂手动环形缓冲（合成代码保留作
+        // 回退，恢复需切回旧管线）；预览帧照常供取景
     }
 }
 
@@ -2489,6 +2542,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                 pendingStill = nil; pendingRawData = nil; pendingLiveURL = nil
                 DispatchQueue.main.async {
                     self.isCapturing = false
+                    self.isLiveSynthesizing = false
                     self.errorMessage = "拍照失败：\(error.localizedDescription)"
                 }
                 return
@@ -2506,6 +2560,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                 pendingRawData = nil; pendingLiveURL = nil
                 DispatchQueue.main.async {
                     self.isCapturing = false
+                    self.isLiveSynthesizing = false
                     self.errorMessage = "拍照失败，请重试"
                 }
             }
@@ -2530,6 +2585,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             pendingRawData = nil; pendingLiveURL = nil
             DispatchQueue.main.async {
                 self.isCapturing = false
+                self.isLiveSynthesizing = false
                 self.errorMessage = "照片解码失败，请重试"
             }
             return
@@ -2707,8 +2763,16 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         guard resolvedSettings.uniqueID == currentCaptureID else { return }
         if error == nil {
             pendingLiveURL = outputFileURL
+            // 双震挂 movie 回调完成（Fu 定版）：片段真正
+            // 落盘才震，不定时猜；静图交付震动照常
+            Haptics.doubleLight()
+            BootLog.write("systemLive movie done duration=\(duration.seconds) displayTime=\(photoDisplayTime.seconds)")
         } else {
             expectingLive = false
+            BootLog.write("systemLive movie error: \(String(describing: error))")
+            DispatchQueue.main.async {
+                self.onVideoMessage?("Live 片段失败，已保存照片")
+            }
         }
         finishIfReady()
     }

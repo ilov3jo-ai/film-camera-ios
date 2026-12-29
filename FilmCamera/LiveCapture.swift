@@ -137,8 +137,19 @@ extension CameraManager {
         }
     }
 
-    /// Live 点按照片：取最新全尺寸帧走现有直存管线套滤镜
-    func captureLiveStill() {
+    /// Live 点按即拍 Live 动图（Fu 定版，不用长按）：
+    /// 系统一次拍静图+带声音片段，静图走现有滤镜直存，
+    /// 片段原样保存。快门动效/按下震动在 CameraView
+    /// 原样保留，双震挂 movie 回调（CameraControl）。
+    func captureLivePhoto() {
+        guard isLiveMode, state == .running, !isCapturing,
+              !isLiveSynthesizing else { return }
+        capturePhoto(wantLive: true)
+    }
+
+    /// 手动合成回退（保留未启用）：点按取最新帧直存。
+    /// 恢复需切回旧视频管线+环形缓冲喂帧，勿直接调用。
+    func captureLiveStillManualFallback() {
         guard isLiveMode, state == .running, !isCapturing,
               !isLiveSynthesizing else { return }
         frameLock.lock(); let frame = lastFrame; frameLock.unlock()
@@ -153,10 +164,9 @@ extension CameraManager {
             liveURL: nil, angle: angle)
     }
 
-    /// Live 长按：定格静图，等后 1.5 秒进环形缓冲后合成
-    /// 前后各 1.5 秒片段（滤镜逐帧烘入）。合成失败只丢
-    /// 片段、静图照常保存，绝不丢照片。
-    func captureLivePhoto() {
+    /// 手动合成回退（保留未启用）：定格静图，等后 1.5 秒
+    /// 进环形缓冲后合成前后各 1.5 秒片段（滤镜逐帧烘入）。
+    func captureLivePhotoManualFallback() {
         guard isLiveMode, state == .running, !isCapturing,
               !isLiveSynthesizing else { return }
         if isInterrupted {
