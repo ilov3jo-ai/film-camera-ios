@@ -714,7 +714,7 @@ struct SettingsView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: mode.icon)
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.system(size: 16, weight: .semibold))
                             Text(mode.label).font(.subheadline.bold())
                                 .lineLimit(1).minimumScaleFactor(0.8)
                         }

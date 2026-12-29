@@ -737,7 +737,7 @@ struct ContentView: View {
                 Image(systemName: pages[guidePage].0)
                     .font(.system(size: AppIcon.large, weight: .medium))
                     .foregroundStyle(Color.sunset)
-                    .frame(height: 54)
+                    .frame(height: 48)
                 Text(pages[guidePage].1).font(.title3.bold()).foregroundStyle(Color.appPrimaryText)
                     .id("guideTitle-\(guidePage)")
                     .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -763,7 +763,7 @@ struct ContentView: View {
                     Text(guidePage < pages.count - 1 ? "下一步" : "开始拍摄")
                         .font(.headline).foregroundStyle(AppTheme.onAccent)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 50)
+                        .frame(height: 48)
                         // 实色主按钮 + 全胶囊热区（续批四十：
                         // 玻璃 tint 套玻璃卡 + 整卡下滑手势
                         // 时确认键真机点不动）
@@ -1362,14 +1362,14 @@ struct ContentView: View {
             VStack(spacing: 1) {
                 ZStack {
                     Image(systemName: "hand.raised.fill")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.system(size: 16, weight: .medium))
                     if level == .off {
                         Image(systemName: "line.diagonal")
                             .appIcon(size: 20)
                     }
                 }
                 Text(level.label)
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .lineLimit(1)
             }
             .foregroundStyle(level != .off ? Color.sunset : .gray)
@@ -1398,7 +1398,7 @@ struct ContentView: View {
             toggleTopMenu(.videoFormat)
         } label: {
             Text(camera.videoFormat.label)
-                .font(.system(size: 12, weight: .bold))
+                .font(.system(size: 16, weight: .bold))
                 .foregroundStyle(Color.appPrimaryText)
                 .frame(width: 68, height: 44)
                 .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
@@ -1433,7 +1433,7 @@ struct ContentView: View {
                 Image(systemName: camera.flashMode == .off ? "bolt.slash.fill" : "bolt.fill")
                     .foregroundStyle(camera.flashMode == .off ? .gray : Color.sunset)
                 if camera.flashMode == .auto {
-                    Text("A").font(.system(size: 9, weight: .bold))
+                    Text("A").font(.system(size: 16, weight: .bold))
                         .foregroundStyle(.black)
                         .frame(width: 14, height: 14)
                         .background(Color.white, in: Circle())
@@ -1512,9 +1512,9 @@ struct ContentView: View {
             VStack(spacing: 1) {
                 Image(systemName: frontLandscapeActive
                       ? "rectangle.ratio.4.to.3" : "rectangle.dashed")
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 16, weight: .medium))
                 Text(frontLandscapeActive ? "4:3" : aspect.label)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .lineLimit(1).minimumScaleFactor(0.8)
             }
             .foregroundStyle(frontLandscapeActive ? Color.sunset : Color.appPrimaryText)
@@ -1532,9 +1532,9 @@ struct ContentView: View {
         } label: {
             VStack(spacing: 0) {
                 Text(camera.rawEnabled ? "RAW" : "HEIF")
-                    .font(.system(size: 12, weight: .bold))
+                    .font(.system(size: 16, weight: .bold))
                 Text("\(camera.resolution.rawValue)")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(Color.appPrimaryText.opacity(0.75))
             }
             .foregroundStyle(camera.rawEnabled ? Color.sunset : Color.appPrimaryText)
@@ -1552,7 +1552,7 @@ struct ContentView: View {
         } label: {
             ZStack {
                 Text("HDR")
-                    .font(.system(size: 12, weight: .bold))
+                    .font(.system(size: 16, weight: .bold))
                 if !camera.hdrEnabled {
                     Image(systemName: "line.diagonal")
                         .appIcon(size: 24)
@@ -1639,9 +1639,9 @@ struct ContentView: View {
                 // 菜单卡已是玻璃，分段用实色底免 glass-on-glass；
                 // 选中落日橙底黑字，未选淡底（续批四十八）
                 .background(selected ? tint : AppTheme.fill.opacity(0.14),
-                            in: RoundedRectangle(cornerRadius: GlassRadius.control,
+                            in: RoundedRectangle(cornerRadius: GlassRadius.capsule,
                                                  style: .continuous))
-                .contentShape(RoundedRectangle(cornerRadius: GlassRadius.control, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: GlassRadius.capsule, style: .continuous))
                 .scaleEffect(selected ? 1 : 0.98)
         }
         .animation(.tapSelect, value: selected)
@@ -2192,7 +2192,7 @@ struct ContentView: View {
             HStack(spacing: spacing) {
                 ForEach(Array(stops.enumerated()), id: \.offset) { i, stop in
                     Text(stop == 0.5 ? ".5" : stop == 1 ? "1×" : "\(Int(stop))")
-                        .font(.system(size: 15, weight: .bold))
+                        .font(.system(size: 16, weight: .bold))
                         .foregroundStyle(i == activeIndex ? Color.sunset : AppTheme.trackText)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
@@ -2295,7 +2295,7 @@ struct ContentView: View {
                 Group {
                     if adj.aperture < 15.9 {
                         Text(apertureLabel(adj.aperture))
-                            .font(.system(size: 15, weight: .bold)
+                            .font(.system(size: 16, weight: .bold)
                                 .monospacedDigit())
                     } else {
                         Image(systemName: "camera.aperture")
@@ -2339,10 +2339,10 @@ struct ContentView: View {
                         .frame(width: 76, height: 76)
                     if captureMode == .video {
                         if camera.isRecording {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .fill(.red).frame(width: 32, height: 32)
                         } else {
-                            Circle().fill(.red).frame(width: 62, height: 62)
+                            Circle().fill(.red).frame(width: 64, height: 64)
                         }
                     } else if captureMode == .live {
                         // Live 橙圈快门（Fu 构思）：点按照片长按 Live
@@ -3004,7 +3004,7 @@ struct ContentView: View {
             applyPreset(title)
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: icon).font(.system(size: 13, weight: .semibold))
+                Image(systemName: icon).font(.system(size: 16, weight: .semibold))
                 Text(title).font(.subheadline.bold())
             }
             .foregroundStyle(selected ? AppTheme.onAccent : Color.appPrimaryText)
@@ -3122,7 +3122,7 @@ struct ContentView: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "photo.on.rectangle.angled")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 16, weight: .semibold))
                     Text("样片").font(.subheadline.bold())
                         .lineLimit(1).minimumScaleFactor(0.8)
                 }
@@ -3135,7 +3135,7 @@ struct ContentView: View {
 
             Button { closeControlPanel() } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .bold))
+                    .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(Color.appPrimaryText)
                     .frame(width: ButtonSize.compact, height: ButtonSize.compact)
                     .liquidGlass(cornerRadius: 999, interactive: true)
@@ -3271,7 +3271,7 @@ struct ContentView: View {
                         .accessibilityLabel("删除 \(name)")
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8)
-                    .liquidGlass(cornerRadius: GlassRadius.control, interactive: true)
+                    .liquidGlass(cornerRadius: GlassRadius.capsule, interactive: true)
                 }
             }
         }
@@ -3396,7 +3396,7 @@ struct ContentView: View {
                             .font(.headline)
                             .foregroundStyle(selected ? AppTheme.onAccent : Color.appPrimaryText)
                             .frame(maxWidth: .infinity).frame(height: ButtonSize.regular)
-                            .liquidGlass(cornerRadius: GlassRadius.control, interactive: true, tint: selected ? Color.sunset : nil)
+                            .liquidGlass(cornerRadius: GlassRadius.capsule, interactive: true, tint: selected ? Color.sunset : nil)
                             .overlay(RoundedRectangle(cornerRadius: 16,
                                                       style: .continuous)
                                 .strokeBorder(selected ? Color.sunset
@@ -3491,10 +3491,10 @@ struct ContentView: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "camera.fill")
-                                    .font(.system(size: 13, weight: .medium))
+                                    .font(.system(size: 16, weight: .medium))
                                 if cameraHasFavorite(cameraItem.id) {
                                     Image(systemName: "star.fill")
-                                        .font(.system(size: 10, weight: .bold))
+                                        .font(.system(size: 16, weight: .bold))
                                         .foregroundStyle(selected ? AppTheme.onAccent : Color.sunset)
                                 }
                                 Text(cameraItem.name)

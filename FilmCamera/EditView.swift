@@ -981,7 +981,7 @@ private struct EditStrengthRow: View, Equatable {
                 Haptics.impact(.light)
             } label: {
                 Image(systemName: "arrow.counterclockwise")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(abs(adj.strength - defaultStrength) < 0.01
                                      ? Color.appPrimaryText.opacity(0.3)
                                      : Color.appPrimaryText.opacity(0.75))
@@ -1031,7 +1031,7 @@ private struct EditParamRow: View, Equatable {
                     Haptics.impact(.light)
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(abs(value - resetValue) < 0.01
                                          ? Color.appPrimaryText.opacity(0.3)
                                          : Color.appPrimaryText.opacity(0.75))

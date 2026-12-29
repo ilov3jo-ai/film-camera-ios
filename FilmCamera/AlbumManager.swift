@@ -734,7 +734,7 @@ struct AlbumView: View {
                     Text(allSelected ? "取消全选" : "全选")
                         .font(.footnote.bold()).foregroundStyle(Color.appPrimaryText)
                         .lineLimit(1)
-                        .frame(width: 76, height: 38)
+                        .frame(width: ButtonSize.capsuleWidth, height: ButtonSize.capsuleHeight)
                         .liquidGlass(cornerRadius: 999, interactive: true)
                 }
                 .disabled(isExportingBatch || items.isEmpty)
@@ -1335,7 +1335,7 @@ private struct AlbumThumbnailView: View, Equatable {
             .overlay(alignment: .bottomLeading) {
                 if hasRaw || hasLive {
                     Text(hasRaw && hasLive ? "RAW · LIVE" : hasRaw ? "RAW" : "LIVE")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 16, weight: .bold))
                         .foregroundStyle(Color.appPrimaryText)
                         .padding(.horizontal, 6).padding(.vertical, 3)
                         // 角标用实色底不用玻璃：每格一块 backdrop
@@ -1352,7 +1352,7 @@ private struct AlbumThumbnailView: View, Equatable {
                             Circle().fill(Color.sunset)
                                 .overlay(Circle().strokeBorder(Color.white.opacity(0.9), lineWidth: 1.5))
                             Image(systemName: "checkmark")
-                                .font(.system(size: 12, weight: .bold))
+                                .font(.system(size: 16, weight: .bold))
                                 .foregroundStyle(.white)
                         } else {
                             Circle().fill(Color.white.opacity(0.88))

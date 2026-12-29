@@ -389,12 +389,12 @@ struct LiquidDragBubble: View {
                 // 上下缘高衬底渐变封死不透字不变形，
                 // 左右保留玻璃透感折射
                 .overlay(Capsule().fill(LinearGradient(
-                    stops: [.init(color: AppTheme.bubbleSeal(0.42), location: 0),
-                            .init(color: AppTheme.bubbleSeal(0.30), location: 0.22),
+                    stops: [.init(color: AppTheme.bubbleSeal(0.18), location: 0),
+                            .init(color: AppTheme.bubbleSeal(0.10), location: 0.22),
                             .init(color: Color.clear, location: 0.38),
                             .init(color: Color.clear, location: 0.62),
-                            .init(color: AppTheme.bubbleSeal(0.30), location: 0.78),
-                            .init(color: AppTheme.bubbleSeal(0.42), location: 1)],
+                            .init(color: AppTheme.bubbleSeal(0.10), location: 0.78),
+                            .init(color: AppTheme.bubbleSeal(0.18), location: 1)],
                     startPoint: .top, endPoint: .bottom)))
                 .overlay(Capsule().strokeBorder(
                     AppTheme.bubbleHighlight, lineWidth: 1))
@@ -691,14 +691,14 @@ struct MarkPreviewOverlay: View, Equatable {
                        spacing: 2) {
                     if adj.markStyle.uiShowsWatermark {
                         Text("Lueur")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(Color.appPrimaryText.opacity(0.88))
                             .shadow(color: .black.opacity(0.45), radius: 3)
                     }
                     if adj.markStyle.uiShowsDate {
                         Text(adj.customDateText.isEmpty
                              ? defaultDateStampText() : adj.customDateText)
-                            .font(.system(size: 15, weight: .bold, design: .monospaced))
+                            .font(.system(size: 16, weight: .bold, design: .monospaced))
                             .foregroundStyle(Color(red: 1.0, green: 0.55, blue: 0.1))
                             .shadow(color: Color(red: 1, green: 0.3, blue: 0).opacity(0.8),
                                     radius: 4)
@@ -766,7 +766,7 @@ struct HistogramOverlayHost: View {
         HistogramBarsView(bins: store.bins).equatable()
             .frame(width: 118, height: 44)
             .padding(8)
-            .liquidGlass(cornerRadius: GlassRadius.control)
+            .liquidGlass(cornerRadius: GlassRadius.capsule)
     }
 }
 
@@ -982,7 +982,7 @@ struct TextureControlsView: View, Equatable {
                         Haptics.impact(.light)
                     } label: {
                         Image(systemName: "arrow.counterclockwise")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(abs(currentValue - defaultValue) < 0.01
                                              ? Color.appPrimaryText.opacity(0.3)
                                              : Color.appPrimaryText.opacity(0.75))
@@ -1032,7 +1032,7 @@ struct RotateFrameIcon: View {
     var body: some View {
         let color = active ? Color.sunset : Color.white
         ZStack {
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(color, lineWidth: 1.8)
                 .frame(width: 20, height: 15)
             VStack(spacing: 1) {
@@ -1040,15 +1040,15 @@ struct RotateFrameIcon: View {
                 Capsule().fill(color).frame(width: 10, height: 4)
             }
             Image(systemName: "arrow.turn.up.right")
-                .font(.system(size: 9, weight: .bold))
+                .font(.system(size: 16, weight: .bold))
                 .foregroundStyle(color)
                 .offset(x: 13, y: -11)
             Image(systemName: "arrow.turn.down.left")
-                .font(.system(size: 9, weight: .bold))
+                .font(.system(size: 16, weight: .bold))
                 .foregroundStyle(color)
                 .offset(x: -13, y: 11)
         }
-        .frame(width: 34, height: 34)
+        .frame(width: 32, height: 32)
     }
 }
 
@@ -1343,7 +1343,7 @@ struct StyleThumbnailStrip: View, Equatable {
             // 再长按取消收藏星标消失；不占点按热区、不挡缩略图
             if isFavorite {
                 Image(systemName: "star.fill")
-                    .font(.system(size: 12, weight: .bold))
+                    .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(Color.sunset)
                     .frame(width: 24, height: 24)
                     .background(.black.opacity(0.45), in: Circle())
@@ -1587,7 +1587,7 @@ struct CameraSampleSheet: View {
             Spacer(minLength: 8)
             Button { dismiss() } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .bold))
+                    .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(Color.appPrimaryText)
                     .frame(width: ButtonSize.compact, height: ButtonSize.compact)
                     .liquidGlass(cornerRadius: 999, interactive: true)
@@ -1608,7 +1608,7 @@ struct CameraSampleSheet: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: mode.icon)
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 16, weight: .semibold))
                         Text(mode.rawValue).font(.subheadline.bold())
                     }
                     .foregroundStyle(selected ? AppTheme.onAccent : Color.appPrimaryText)
@@ -1649,7 +1649,7 @@ struct CameraSampleSheet: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "camera.fill")
-                                    .font(.system(size: 13, weight: .medium))
+                                    .font(.system(size: 16, weight: .medium))
                                 Text(cameraItem.name)
                                     .font(.subheadline.bold())
                                     .lineLimit(1)
@@ -1709,7 +1709,7 @@ struct CameraSampleSheet: View {
                             HStack(spacing: 5) {
                                 if selected {
                                     Image(systemName: "checkmark")
-                                        .font(.system(size: 11, weight: .bold))
+                                        .font(.system(size: 16, weight: .bold))
                                         .transition(.scale(scale: 0.4)
                                             .combined(with: .opacity))
                                 }
@@ -1923,9 +1923,9 @@ struct CameraSampleSheet: View {
 struct PaletteDotGridView: View, Equatable {
     var body: some View {
         Canvas { context, canvasSize in
-            let insetX: CGFloat = 16
-            let insetY: CGFloat = 14
-            let cols = 9, rows = 9
+            let insetX: CGFloat = 6
+            let insetY: CGFloat = 6
+            let cols = 11, rows = 11
             let stepX = (canvasSize.width - insetX * 2) / CGFloat(cols)
             let stepY = (canvasSize.height - insetY * 2) / CGFloat(rows)
             for row in 0...rows {
@@ -2048,12 +2048,12 @@ struct PalettePadView: View, Equatable {
             let width = side
             let height = side
             ZStack {
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .fill(LinearGradient(
                         colors: [Color(white: 0.78),
                                  Color(red: 0.98, green: 0.55, blue: 0.12)],
                         startPoint: .leading, endPoint: .trailing))
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .fill(LinearGradient(
                         colors: [.white.opacity(0.25), .clear, .black.opacity(0.88)],
                         startPoint: .top, endPoint: .bottom))
@@ -2069,7 +2069,7 @@ struct PalettePadView: View, Equatable {
             }
             .frame(width: width, height: height)
             .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .strokeBorder(Color.appPrimaryText.opacity(0.35), lineWidth: 1))
             .shadow(color: .black.opacity(0.4), radius: 10, y: 5)
             .contentShape(Rectangle())
@@ -2132,7 +2132,7 @@ struct NativeEditTabBar: View, Equatable {
                 .frame(width: width, height: 48)
             LiquidDragBubble(width: bubbleWidth, height: 38,
                              dragging: dragging, stretchX: 1.08,
-                             backingOpacity: 0.20)
+                             backingOpacity: 0.06)
                 .offset(x: (dragX ?? centers[current]) - bubbleWidth / 2)
             HStack(spacing: spacing) {
                 ForEach(Array(tabs.enumerated()), id: \.offset) { i, tab in

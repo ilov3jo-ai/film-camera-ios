@@ -149,7 +149,7 @@ extension CameraManager {
         isCapturing = true
         // 看门狗（1.1.0）：合成回调若挂住，10 秒强制解锁，
         // 绝不锁死模式；静图由超时路径保存
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             guard let self, self.isLiveSynthesizing else { return }
             BootLog.write("live synthesize watchdog unlock")
             self.liveRingGateLock.lock()
