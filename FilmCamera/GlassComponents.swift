@@ -397,6 +397,51 @@ struct LiquidDragBubble: View {
                     .overlay(Capsule().strokeBorder(
                         Color.white.opacity(0.35), lineWidth: 1))
             }
+            // 玻璃反射层（爸爸 2026-12-30 确认加回）：
+            // 反射由本层自绘高光产生，不采样文字层——
+            // 顶部镜面亮带 + 左上斜向流光 + 边缘轮廓光
+            // + 底部回光，全部压在气泡边缘/上部，中心
+            // 保持通透不盖字；文字仍在气泡上层且隔离
+            // 容器不动，故有玻璃反射、无字影碎片。
+            // 拖动时反射略增强，松手回落。
+            if !reduceTransparency {
+                Capsule()
+                    .fill(LinearGradient(
+                        colors: [Color.white.opacity(stretched ? 0.34 : 0.24),
+                                 Color.white.opacity(0.06),
+                                 Color.clear,
+                                 Color.white.opacity(stretched ? 0.14 : 0.08)],
+                        startPoint: .top, endPoint: .bottom))
+                    .overlay(
+                        Capsule().strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(stretched ? 0.85 : 0.65),
+                                         Color.white.opacity(0.18),
+                                         Color.white.opacity(0.45)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing),
+                            lineWidth: 1))
+                    .overlay(alignment: .top) {
+                        // 顶部镜面亮带：椭圆高光贴上缘
+                        Ellipse()
+                            .fill(Color.white.opacity(stretched ? 0.50 : 0.36))
+                            .frame(width: width * 0.62, height: height * 0.34)
+                            .blur(radius: 5)
+                            .offset(y: -height * 0.16)
+                    }
+                    .overlay {
+                        // 左上斜向流光：窄亮带斜切气泡
+                        Capsule()
+                            .fill(LinearGradient(
+                                colors: [Color.clear,
+                                         Color.white.opacity(stretched ? 0.28 : 0.18),
+                                         Color.clear],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing))
+                            .mask(Capsule())
+                    }
+                    .clipShape(Capsule())
+            }
             }
         }
         .frame(width: width, height: height)

@@ -32,7 +32,7 @@ enum BootLog {
             guard !started else { return }
             started = true
             NSSetUncaughtExceptionHandler { exception in
-                BootLog.write("UNCAUGHT EXCEPTION: \(exception.name.rawValue) \(exception.reason ?? "") \(exception.callStackSymbols.joined(separator: " | "))")
+                BootLog.writeSync("UNCAUGHT EXCEPTION: \(exception.name.rawValue) \(exception.reason ?? "") \(exception.callStackSymbols.joined(separator: " | "))")
             }
         }
         write("=== launch \(Date()) iOS \(UIDevice.current.systemVersion) \(UIDevice.current.model) ===")
@@ -62,24 +62,93 @@ enum BootLog {
     }
 
     static func write(_ message: String) {
-        // 同步落盘：异步写在崩溃瞬间会丢最后几行检查点，定位不到崩溃点。
-        // 只在关键节点调用，频率低，同步开销可接受。
-        queue.sync {
-            let line = "[\(Date())] \(message)\n"
-            guard let data = line.data(using: .utf8) else { return }
-            if handle == nil { handle = openHandle() }
-            do {
-                try handle?.write(contentsOf: data)
-            } catch {
-                // 句柄失效（文件被删/移动）：重开一次再写，
-                // 不让后续检查点整段丢失
-                try? handle?.close()
-                handle = openHandle()
-                try? handle?.write(contentsOf: data)
-            }
+        // 性能专项：串行队列异步写，调用方（主线程/会话
+        // 队列）不再等文件系统往返，切模式一串检查点不
+        // 卡 UI。顺序由串行队列保证；崩溃瞬间可能丢最后
+        // 一两行未落盘检查点，UNCAUGHT 走 writeSync 保底。
+        queue.async { append(message) }
+    }
+
+    /// 崩溃保底同步写：只给 UNCAUGHT 用，先等队列里
+    /// 已排队的异步行落盘再写崩溃行，顺序不乱。
+    static func writeSync(_ message: String) {
+        queue.sync { append(message) }
+    }
+
+    /// queue 独占实际落盘
+    private static func append(_ message: String) {
+        let line = "[\(Date())] \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if handle == nil { handle = openHandle() }
+        do {
+            try handle?.write(contentsOf: data)
+        } catch {
+            // 句柄失效（文件被删/移动）：重开一次再写，
+            // 不让后续检查点整段丢失
+            try? handle?.close()
+            handle = openHandle()
+            try? handle?.write(contentsOf: data)
         }
     }
 }
+
+/// 四段耗时拆分统计（性能基线，Fu 2026-12-30 同意先动）：
+/// 采集拷贝 / 滤镜LUT / 合成玻璃(CPU编码) / 主线程回调，
+/// 按模式+热状态标签分桶，记 P50/P95 与超预算次数
+/// (>16.7ms / >33.3ms)。每桶攒满 300 样本汇总一行日志，
+/// 排序只在汇总时做，逐帧只加锁 append，不卡取景；
+/// 日志走 BootLog 异步队列。只记账不改画质/管线。
+enum FrameTiming {
+    enum Stage: String, CaseIterable {
+        case capture, filter, composite, main
+    }
+    private static let lock = NSLock()
+    private static var buckets: [String: [Stage: [Double]]] = [:]
+    private static let flushAt = 300
+
+    static func thermalLabel() -> String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        default:
+            return ProcessInfo.processInfo
+                .isLowPowerModeEnabled ? "lowpower" : "nominal"
+        }
+    }
+
+    static func record(_ stage: Stage, ms: Double, label: String) {
+        guard ms.isFinite, ms >= 0 else { return }
+        lock.lock()
+        var bucket = buckets[label] ?? [:]
+        var samples = bucket[stage] ?? []
+        samples.append(ms)
+        bucket[stage] = samples
+        let ready = samples.count >= flushAt
+        if ready { buckets[label] = [:] } else { buckets[label] = bucket }
+        lock.unlock()
+        if ready { flush(label: label, bucket: bucket) }
+    }
+
+    private static func flush(label: String,
+                              bucket: [Stage: [Double]]) {
+        var parts: [String] = []
+        for stage in Stage.allCases {
+            guard let s = bucket[stage], !s.isEmpty else { continue }
+            let sorted = s.sorted()
+            func pct(_ p: Double) -> Double {
+                sorted[min(sorted.count - 1,
+                           Int(Double(sorted.count) * p))]
+            }
+            let over16 = s.filter { $0 > 16.7 }.count
+            let over33 = s.filter { $0 > 33.3 }.count
+            parts.append("\(stage.rawValue) p50=\(String(format: "%.1f", pct(0.5))) p95=\(String(format: "%.1f", pct(0.95))) >16.7:\(over16) >33.3:\(over33) n=\(s.count)")
+        }
+        guard !parts.isEmpty else { return }
+        BootLog.write("frameTiming [\(label)] " + parts.joined(separator: " | "))
+    }
+}
+
 
 /// 外观模式（设置页「外观」）：跟随系统 / 浅色 / 深色。
 /// 选择持久化在 UserDefaults（setAppearance），App 根视图与各

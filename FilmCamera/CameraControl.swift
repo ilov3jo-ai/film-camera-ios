@@ -2496,6 +2496,7 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
             stateLock.unlock()
             return
         }
+        let captureStart = Date().timeIntervalSince1970
         // 管线状态整包快照（P0）：帧队列只读快照，不逐
         // 字段跨线程读会话队列写的 queue* 副本
         let snap = frameStateSnapshot
@@ -2582,13 +2583,30 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
         // 即按新参数处理，立即生效。
         let frameTime = CMSampleBufferGetPresentationTimeStamp(
             sampleBuffer).seconds
+        // 省电自适应：照片/Live 常态 60，发热 fair 45、
+        // serious/critical/低电量 30，回调与呈现同档
+        // （CameraView previewFPS 同口径）；视频按档位不变
+        let thermalCap: Double
+        switch ProcessInfo.processInfo.thermalState {
+        case .critical, .serious:
+            thermalCap = 30
+        case .fair:
+            thermalCap = 45
+        default:
+            thermalCap = ProcessInfo.processInfo
+                .isLowPowerModeEnabled ? 30 : 60
+        }
         let previewFPS = snap.videoMode && !snap.liveMode
-            ? snap.videoFormat.fps : 60
+            ? snap.videoFormat.fps : thermalCap
         let minInterval = 0.9 / max(previewFPS, 1)
         if frameTime - lastPreviewCallbackTime >= minInterval
             || frameTime < lastPreviewCallbackTime {
             lastPreviewCallbackTime = frameTime
             onFrame?(image)
+            FrameTiming.record(
+                .capture,
+                ms: (Date().timeIntervalSince1970 - captureStart) * 1000,
+                label: "\(snap.liveMode ? "live" : snap.videoMode ? "video" : "photo")/\(FrameTiming.thermalLabel())")
         }
         // 系统 Live 不再喂手动环形缓冲（合成代码保留作
         // 回退，恢复需切回旧管线）；预览帧照常供取景

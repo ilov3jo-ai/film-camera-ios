@@ -202,6 +202,11 @@ final class FilmProcessor {
                 headroom: headroom), for: Self.hdrKey(baseExtent))
         } else if baseExtent.width > 0, baseExtent.height > 0 {
             hdrRegistrations.remove(Self.hdrKey(baseExtent))
+        } else {
+            // 无 gain map 且无基底尺寸（相册图打开读不到
+            // 辅助图）：清全部登记，防上一张同尺寸 HDR
+            // 串到这张 SDR 图上（旧版此处什么都不做）。
+            hdrRegistrations = SmallLRU(capacity: 4)
         }
     }
 
@@ -354,15 +359,50 @@ final class FilmProcessor {
     func registeredGainMap(forProcessed image: CIImage) -> CIImage? {
         hdrLock.lock(); defer { hdrLock.unlock() }
         guard let pair = processPairs.get(ObjectIdentifier(image)),
-              pair.output === image,
-              let registration = hdrRegistrations.get(
-                Self.hdrKey(pair.input.extent))
+              pair.output === image
         else { return nil }
+        // 精确尺寸命中优先；未命中再找几何关系匹配的登记：
+        // 编辑页底图是按拍摄画幅中心裁切后的图，process
+        // 输入尺寸已小于登记的原基底尺寸，旧版只按输入
+        // 尺寸查键必然查不到，裁切编辑整张丢 HDR。
+        let inputExtent = pair.input.extent
+        var registration = hdrRegistrations.get(
+            Self.hdrKey(inputExtent))
+        if registration == nil {
+            registration = hdrRegistrations.values.values.first {
+                let b = $0.baseExtent
+                guard b.width > 0, b.height > 0,
+                      inputExtent.width > 0,
+                      inputExtent.height > 0 else { return false }
+                let centerCrop =
+                    (abs(inputExtent.width - b.width) <= 2
+                        && inputExtent.height < b.height)
+                    || (abs(inputExtent.height - b.height) <= 2
+                        && inputExtent.width < b.width)
+                // RAW 解码/等比缩放：宽高比一致即同图，
+                // gain map 由编码器按比例缩放对齐
+                let sameAspect = abs(
+                    inputExtent.width / inputExtent.height
+                        - b.width / b.height)
+                    / (b.width / b.height) <= 0.005
+                return centerCrop || sameAspect
+            }
+        }
+        guard let registration else { return nil }
         let extent = image.extent
         let base = registration.baseExtent
         let gain = registration.gainMap
         if abs(extent.width - base.width) <= 2,
            abs(extent.height - base.height) <= 2 {
+            return gain
+        }
+        // 等比缩放（RAW/尺寸微差）：宽高比一致直接用原
+        // gain map，renderHEIFData 对齐后编码器缩放
+        if extent.width > 0, extent.height > 0,
+           base.width > 0, base.height > 0,
+           abs(extent.width / extent.height
+               - base.width / base.height)
+               / (base.width / base.height) <= 0.005 {
             return gain
         }
         let centerCrop = (abs(extent.width - base.width) <= 2
@@ -388,7 +428,7 @@ final class FilmProcessor {
     // MARK: - 光圈实时预览掩膜（Vision 前景分割，低频缓存）
 
     /// 预览掩膜缓存：Vision 前景实例分割（人物/静物/宠物
-    /// 主体都覆盖）约 8fps 在后台队列跑 512 宽小图，预览
+    /// 主体都覆盖）约 4fps 在后台队列跑 384 宽小图，预览
     /// 管线只读缓存掩膜做低分辨率虚化，不碰采集管线、
     /// 不加 DepthDataOutput（避免与视频/Live/RAW 抢
     /// format）；成片仍用系统真实深度/抠图，预览是近似。
@@ -399,8 +439,16 @@ final class FilmProcessor {
     /// 预览分割错误只记一次（成功后重置），防 8fps 刷日志；
     /// 只在 previewMaskQueue 串行访问，无需额外锁。
     var previewMaskErrorLogged = false
+    /// 前景分割无实例时人物兜底的轮次计数（分割队列
+    /// 独占）：无主体场景每轮双跑两套 Vision 是纯耗电，
+    /// 兜底降为每 4 轮一次（约 1.6s），人像进画面
+    /// 最迟一轮多等 1.2s 预览才虚，成片分割不受影响
+    var previewFallbackTick = 0
+    // 性能专项：预览分割降 utility，不与取景绘制/控件
+    // 动画抢 CPU/GPU；成片 finalMaskQueue 保持
+    // userInitiated（成片质量与速度不降）
     let previewMaskQueue = DispatchQueue(
-        label: "film.aperture.preview", qos: .userInitiated)
+        label: "film.aperture.preview", qos: .utility)
 
     /// 预览帧提交（Coordinator draw 调用，内部节流+单飞）：
     /// 光圈开时才提交；掩膜过期（>1.5s）预览自动不虚，
@@ -408,7 +456,22 @@ final class FilmProcessor {
     func submitPreviewDepthFrame(_ image: CIImage) {
         let now = Date().timeIntervalSince1970
         previewMaskLock.lock()
-        if previewMaskBusy || now - previewMaskAt < 0.12 {
+        // 性能专项限频 4fps→2.5fps：主体移动时掩膜
+        // 0.4s 更新仍跟得上，分割抢资源少四成。
+        // 省电专项再按热状态分档：fair 0.6s、serious/
+        // critical/低电量 1.0s，掩膜有效期同步放宽
+        // （cachedPreviewMask），不拿过期掩膜错位虚
+        let maskInterval: TimeInterval
+        switch ProcessInfo.processInfo.thermalState {
+        case .critical, .serious:
+            maskInterval = 1.0
+        case .fair:
+            maskInterval = 0.6
+        default:
+            maskInterval = ProcessInfo.processInfo
+                .isLowPowerModeEnabled ? 1.0 : 0.4
+        }
+        if previewMaskBusy || now - previewMaskAt < maskInterval {
             previewMaskLock.unlock(); return
         }
         previewMaskBusy = true; previewMaskAt = now
@@ -427,8 +490,15 @@ final class FilmProcessor {
             }
             guard let self else { return }
             var small = image
-            if small.extent.width > 512 {
-                let s = 512 / small.extent.width
+            // 发热/低电量分割输入 384->320 宽，掩膜精度
+            // 预览够用，Vision 算力再降三成
+            let maskWidth: CGFloat =
+                (ProcessInfo.processInfo.thermalState == .serious
+                 || ProcessInfo.processInfo.thermalState == .critical
+                 || ProcessInfo.processInfo.isLowPowerModeEnabled)
+                ? 320 : 384
+            if small.extent.width > maskWidth {
+                let s = maskWidth / small.extent.width
                 small = small.transformed(
                     by: CGAffineTransform(scaleX: s, y: s))
             }
@@ -437,6 +507,7 @@ final class FilmProcessor {
                     small, from: small.extent) else { return }
             let handler = VNImageRequestHandler(cgImage: cg, options: [:])
             var maskBuffer: CVPixelBuffer?
+            var foregroundThrew = false
             // 静物/通用主体：前景实例分割（iOS 17+，部署
             // 目标 17.0）。错误与无实例分开处理：抛错记
             // 日志（只记一次防刷屏）后降级人物分割；无
@@ -453,17 +524,22 @@ final class FilmProcessor {
                                 from: handler)
                     }
                 } catch {
+                    foregroundThrew = true
                     if !self.previewMaskErrorLogged {
                         self.previewMaskErrorLogged = true
                         BootLog.write("preview foreground mask failed: \(error)")
                     }
                 }
             }
-            if maskBuffer == nil {
+            self.previewFallbackTick += 1
+            if maskBuffer == nil,
+               foregroundThrew
+                   || self.previewFallbackTick % 4 == 0 {
                 // 人物分割兜底（与前景实例分割是两套 API，
-                // 不混用）：前景无结果/失败时保人像预览。
+                // 不混用）：前景失败必兜底；无实例（无主体
+                // 场景）每 4 轮兜底一次省电，见计数注释。
                 let request = VNGeneratePersonSegmentationRequest()
-                request.qualityLevel = .balanced
+                request.qualityLevel = .fast
                 request.outputPixelFormat =
                     kCVPixelFormatType_OneComponent8
                 do {
@@ -497,7 +573,14 @@ final class FilmProcessor {
 
     func cachedPreviewMask() -> CIImage? {
         previewMaskLock.lock(); defer { previewMaskLock.unlock() }
-        guard Date().timeIntervalSince1970 - previewMaskAt < 1.5
+        // 有效期随限频档放宽：1.0s 限频档 1.5s 有效期
+        // 会让掩膜在下一轮前先过期闪断虚化
+        let validity: TimeInterval =
+            (ProcessInfo.processInfo.thermalState == .serious
+             || ProcessInfo.processInfo.thermalState == .critical
+             || ProcessInfo.processInfo.isLowPowerModeEnabled)
+            ? 2.2 : 1.5
+        guard Date().timeIntervalSince1970 - previewMaskAt < validity
         else { return nil }
         return previewMask
     }
@@ -795,12 +878,26 @@ final class FilmProcessor {
                                    matteImage: CIImage?,
                                    focusPoint: CGPoint? = nil,
                                    focalLengthMM: Double = 24,
-                                   matteIsEstimated: Bool = false)
+                                   matteIsEstimated: Bool = false,
+                                   preview: Bool = false)
         -> CIImage {
         guard adj.aperture < 15.9,
               depthImage != nil || matteImage != nil,
               extent.width > 0, extent.height > 0 else { return image }
         let fNumber = min(max(adj.aperture, 1.4), 8)
+        // 档位分级曲线（Fu：档位区别太小，拉开差距）：
+        // 深度/抠图/预览三路共用同一 apertureScale，保证
+        // 预览与成片分级一致。旧 matte 映射 0.22+0.78·
+        // 1.4/N 有 0.22 保底、估计遮罩又封顶 0.62，导致
+        // ƒ/1.4/1.8/2 三档全顶 0.62 无区别、ƒ/8 仍有
+        // 0.36 不够轻。改幂曲线 (1.4/N)^1.35 无保底：
+        // ƒ/1.4=1.00、1.8=0.71、2=0.62、2.8=0.39、
+        // 4=0.24、5.6=0.15、8=0.10，每档明显分级，
+        // ƒ/8 只剩轻微虚化。指数 1.35 介于光学半径
+        // ∝1/N 与散景面积 ∝1/N² 之间，感知分级拉开
+        // 又不把中间档压没。最大值不变（ƒ/1.4 仍为 1，
+        // 估计遮罩仍封顶 0.62），边缘光晕不加重。
+        let apertureScale = pow(1.4 / fNumber, 1.35)
         let maxSide = max(extent.width, extent.height)
         // 最大散景半径：ƒ/1.4 全 CoC 时约长边 1.6%；
         // Vision 估计遮罩无真实距离，半径封顶 65% 有限虚
@@ -819,14 +916,21 @@ final class FilmProcessor {
             let matteAligned = matteImage.flatMap {
                 alignedToExtent($0, extent)
             } ?? CIImage(color: .black).cropped(to: extent)
-            // 光学增益：CoC = (f/24)² · 1.4/N · (|d-df|-tol)
-            // 主体 1m(df=1)、背景无穷(d=0)、24mm、ƒ/1.4 时
-            // CoC≈1 全虚；ƒ/8 时 ≈0.18 轻虚；主体 3m 时
-            // 背景 CoC≈0.33——距离越远虚化越弱，合光学。
+            // 光学增益：CoC = (f/24)² · apertureScale ·
+            // (|d-df|-tol)，apertureScale 见上分级曲线。
+            // 主体 1m(df=1)、背景无穷(d=0)、24mm 时背景
+            // CoC（smooth 后）：ƒ/1.4≈1.00 全虚、1.8≈
+            // 0.78、2≈0.66、2.8≈0.33、4≈0.14、5.6≈
+            // 0.06、8≈0.02 轻微；主体越远虚化越弱，
+            // 合光学。旧线性 1.4/N 同场景 ƒ/8 仍 0.07、
+            // ƒ/2.8 仍 0.49，相邻档感知挤在一起。
             let focalNorm = min(max(focalLengthMM, 13), 120) / 24
-            let gain = Float(focalNorm * focalNorm * 1.4 / fNumber)
-            // 景深容差（视差域）：N 越大容差越宽
-            let tol = Float(0.006 * fNumber) * max(focal, 0.15)
+            let gain = Float(focalNorm * focalNorm * apertureScale)
+            // 景深容差（视差域）：N 越大容差越宽，系数
+            // 0.006->0.010 同步拉开：小光圈焦平面附近
+            // 更大一片保持清晰，与增益曲线同向分级，
+            // 主体边缘附近 CoC 更低，光晕不加重。
+            let tol = Float(0.010 * fNumber) * max(focal, 0.15)
             coc = kernel.apply(
                 extent: extent,
                 roiCallback: { _, rect in rect },
@@ -838,13 +942,17 @@ final class FilmProcessor {
                   let matteAligned = alignedToExtent(matteImage,
                                                      extent),
                   let kernel = Self.matteCoCKernel {
-            // 无深度（预览 Vision matte）：伪 CoC，ƒ 强弱
-            // 映射与深度路径同量级，预览/成片相对一致
-            // 估计遮罩强度封顶 0.62：遮罩不是深度，
-            // 不冒充 ƒ/1.4 全虚，背景有限虚化保层次
+            // 无深度（预览 Vision matte）：伪 CoC 强度 =
+            // apertureScale，与深度路径同一分级曲线，
+            // 预览/成片每档强弱一致。估计遮罩整体乘
+            // 0.62（旧封顶值改比例缩放）：ƒ/1.4 仍
+            // 0.62 不冒充全虚、保层次防光晕，但
+            // ƒ/1.8=0.44、2=0.38、2.8=0.24、4=0.15、
+            // 5.6=0.10、8=0.06 逐档拉开，不再三档
+            // 全顶 0.62。系统抠图不缩放：1.00->0.10。
             let strength = matteIsEstimated
-                ? min(Float(0.22 + 0.78 * 1.4 / fNumber), 0.62)
-                : Float(0.22 + 0.78 * 1.4 / fNumber)
+                ? Float(0.62 * apertureScale)
+                : Float(apertureScale)
             coc = kernel.apply(
                 extent: extent,
                 roiCallback: { _, rect in rect },
@@ -856,7 +964,10 @@ final class FilmProcessor {
         // 2) 边缘引导精修：以原图为 guide 的 guided filter
         // 让 CoC 贴合真实边缘（发丝/肩部），防光晕穿透；
         // 滤镜不可用时退化为轻模糊羽化，不硬崩。
-        if let guided = CIFilter(name: "CIGuidedFilter") {
+        // 预览轻量（Fu：调整光圈卡）：guided filter 以全图
+        // 为 guide 是逐帧重活，预览改轻高斯羽化 CoC；
+        // 成片仍走 guided 贴边，质量不变
+        if !preview, let guided = CIFilter(name: "CIGuidedFilter") {
             guided.setValue(cocField, forKey: kCIInputImageKey)
             guided.setValue(image, forKey: "inputGuideImage")
             guided.setValue(max(2, maxSide * 0.004),
@@ -875,7 +986,7 @@ final class FilmProcessor {
         // 再保险，头发边缘 matte 不全时靠 guided 贴边）
         if let matteImage,
            var matteAligned = alignedToExtent(matteImage, extent) {
-            if matteIsEstimated {
+            if matteIsEstimated, !preview {
                 // 估计遮罩边缘不如系统抠图准：保护区微膨胀
                 // 约长边 0.08%，防虚化吃进头发/物体轮廓，
                 // 代价是边缘一圈略锐，好过光晕穿透
@@ -905,7 +1016,10 @@ final class FilmProcessor {
         // 收缩，前景散景不盖主体边缘）。
         guard let bandKernel = Self.cocBandKernel else { return image }
         var out = image
-        for fgMode in [0, 1] {
+        // matte-only（预览 Vision/成片兜底）前景标记恒 0，
+        // 前景层权重恒 0：跳过整组 4 层模糊+合成，
+        // 结果逐像素不变，逐帧省一半分带开销
+        for fgMode in (depthImage == nil ? [0] : [0, 1]) {
             for band in 0..<4 {
                 let center = (Double(band) + 0.5) / 4
                 let radius = maxRadius * CGFloat(center)
@@ -917,7 +1031,7 @@ final class FilmProcessor {
                                     NSNumber(value: Float(band)),
                                     NSNumber(value: Float(fgMode))])
                 else { continue }
-                if fgMode == 1 {
+                if fgMode == 1, !preview {
                     // 前景权重腐蚀：散景向内收，保主体边缘
                     weight = weight.applyingFilter(
                         "CIMorphologyMinimum", parameters: [
@@ -959,26 +1073,17 @@ final class FilmProcessor {
         return pair.input
     }
 
-    /// gain map 冲突决策（续批五十七、五十九收紧）：
-    /// 告警预设强度 >0.58、重风格 >=0.75 或任意胶片
-    /// >=0.85 时，旧 gain map 在 EDR 提亮易放大裁切/
-    /// 灰阶跳/光晕，显式降级纯 SDR（调用方回退
-    /// JPEG/HEIF 静图不丢图）；其余走逐像素补偿保留
-    /// HDR；原片/无配对（纯转码）不拦截。true=降级。
+    /// gain map 冲突决策：不再按胶片强度降级 SDR。
+    /// 旧守门（任意胶片 >=0.85、重风格 >=0.75、告警
+    /// 预设 >0.58 降级）与默认强度 0.78-0.92 叠加，
+    /// 绝大多数胶片编辑保存直接落纯 SDR，Fu 反馈
+    /// 「带 HDR 的图片编辑过后就不亮了」即此因。
+    /// 逐像素亮度比补偿已封顶（比值 <=1.5、gain <=1、
+    /// 不超原 headroom），高光峰值恢复且不冲死白，
+    /// 强风格也走补偿保留 HDR 增益。true=降级。
     func shouldDowngradeGainMap(forProcessed image: CIImage,
                                 adj: FilmAdjustments?) -> Bool {
-        guard let adj, !adj.originalMode else { return false }
-        hdrLock.lock(); defer { hdrLock.unlock() }
-        guard let pair = processPairs.get(ObjectIdentifier(image)),
-              pair.output === image, !pair.originalMode
-        else { return false }
-        let heavy = Self.heavyGainDowngradeStocks
-            .contains(pair.stockID)
-        let warning = Self.warningGainDowngradeStocks
-            .contains(pair.stockID)
-        return pair.uiStrength >= 0.85
-            || (heavy && pair.uiStrength >= 0.75)
-            || (warning && pair.uiStrength > 0.58)
+        false
     }
 
     // MARK: - 主管线
@@ -993,7 +1098,8 @@ final class FilmProcessor {
                  depthImage: CIImage? = nil,
                  matteImage: CIImage? = nil,
                  focalLengthMM: Double = 24,
-                 visionDepthFallback: Bool = false) -> CIImage {
+                 visionDepthFallback: Bool = false,
+                 lightweightAperture: Bool = false) -> CIImage {
         // 入口收敛（续批五十七）：数值钳制防 NaN/极端值
         // 放大；输入色彩空间不覆盖内嵌 ICC（sRGB 工作
         // 空间由 CIContext 声明，P3 正确转换进 sRGB，
@@ -1011,7 +1117,8 @@ final class FilmProcessor {
                 zebra: zebra, focusPoint: focusPoint,
                 depthImage: depthImage, matteImage: matteImage,
                 focalLengthMM: focalLengthMM,
-                visionDepthFallback: visionDepthFallback)
+                visionDepthFallback: visionDepthFallback,
+                lightweightAperture: lightweightAperture)
             if !preview, input.extent.width >= 1000,
                input.extent.width.isFinite {
                 hdrLock.lock()
@@ -1046,7 +1153,8 @@ final class FilmProcessor {
                                  depthImage: depthImage,
                                  matteImage: matteImage,
                                  focalLengthMM: focalLengthMM,
-                                 visionDepthFallback: visionDepthFallback)
+                                 visionDepthFallback: visionDepthFallback,
+                                 lightweightAperture: lightweightAperture)
         if !preview, input.extent.width >= 1000,
            input.extent.width.isFinite {
             // 成片登记即时完成（续批五十七）：配对+机型+
@@ -1073,7 +1181,8 @@ final class FilmProcessor {
                          depthImage: CIImage?,
                          matteImage: CIImage?,
                          focalLengthMM: Double,
-                         visionDepthFallback: Bool) -> CIImage {
+                         visionDepthFallback: Bool,
+                         lightweightAperture: Bool = false) -> CIImage {
         let extent = input.extent
         guard extent.width > 0, extent.height > 0,
               extent.width.isFinite, extent.height.isFinite
@@ -1095,7 +1204,15 @@ final class FilmProcessor {
             matteImage: effectiveMatte,
             focusPoint: focusPoint,
             focalLengthMM: focalLengthMM,
-            matteIsEstimated: visionMatte != nil)
+            // 预览缓存掩膜同为 Vision 估计遮罩，须与
+            // 成片估计路径同参（强度×0.62、半径封顶、
+            // 保护区膨胀），否则预览比成片虚一截、
+            // 档位感知对不上。真实深度/系统抠图不标。
+            matteIsEstimated: visionMatte != nil
+                || (preview && depthImage == nil
+                    && matteImage == nil
+                    && effectiveMatte != nil),
+            preview: preview || lightweightAperture)
         if zebra { out = applyZebra(out, extent: extent) }
         return checkedSize(out, extent: extent, stage: "original")
     }
@@ -1117,7 +1234,8 @@ final class FilmProcessor {
                  depthImage: CIImage? = nil,
                  matteImage: CIImage? = nil,
                  focalLengthMM: Double = 24,
-                 visionDepthFallback: Bool = false) -> CIImage {
+                 visionDepthFallback: Bool = false,
+                 lightweightAperture: Bool = false) -> CIImage {
         // 成片 Vision 兜底：无真实深度且无系统抠图时才跑
         // （真实深度优先，不重复分割）；失败返回 nil 走
         // 原图。预览走缓存掩膜，不在此同步分割。
@@ -1408,7 +1526,15 @@ final class FilmProcessor {
             matteImage: effectiveMatte,
             focusPoint: focusPoint,
             focalLengthMM: focalLengthMM,
-            matteIsEstimated: visionMatte != nil)
+            // 预览缓存掩膜同为 Vision 估计遮罩，须与
+            // 成片估计路径同参（强度×0.62、半径封顶、
+            // 保护区膨胀），否则预览比成片虚一截、
+            // 档位感知对不上。真实深度/系统抠图不标。
+            matteIsEstimated: visionMatte != nil
+                || (preview && depthImage == nil
+                    && matteImage == nil
+                    && effectiveMatte != nil),
+            preview: preview || lightweightAperture)
 
         // 10) 颗粒（独立开关，可叠加任意质感；强度沿用参数面板数值）：随机噪声 → 单色 → 按亮度加权（中间调最明显，模拟卤化银统计）
         // 颗粒只认 adj（续批五十八）：机型默认量已在切

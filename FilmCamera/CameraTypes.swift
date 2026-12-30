@@ -225,6 +225,10 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         m.delegate = self
         m.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
         m.distanceFilter = 10
+        // 省电：静止时系统自动暂停 GPS 更新，移动恢复；
+        // 拍照取 5 分钟内缓存，精度口径不变
+        m.pausesLocationUpdatesAutomatically = true
+        m.activityType = .other
         manager = m
         return m
     }
@@ -260,6 +264,14 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
             }
             self.pendingAuthorizationCompletion = completion
             m.requestWhenInUseAuthorization()
+        }
+    }
+
+    /// 进后台停定位省电（不清缓存：回前台 refresh 恢复，
+    /// 5 分钟内缓存仍可给首拍打标）
+    func suspend() {
+        DispatchQueue.main.async { [weak self] in
+            self?.manager?.stopUpdatingLocation()
         }
     }
 

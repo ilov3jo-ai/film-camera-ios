@@ -11,6 +11,54 @@ import CoreLocation
 
 // 主取景界面（拆包：自 ContentView.swift 纯结构迁移，逻辑不变）
 
+/// 光圈专用滑杆：原生 Slider 在 iOS 26 是大椭圆玻璃拇指，
+/// 小弹窗里占比过大（Fu 真机图）；自绘 14pt 小圆拇指，
+/// 关（最右）时轨道整条灰，开时拇指左侧落日橙。
+private struct ApertureSlider: View {
+    @Binding var value: Double
+    var range: ClosedRange<Double>
+    var isOff: Bool
+    var onEditingChanged: (Bool) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let thumb: CGFloat = 14
+            let usable = max(1, geo.size.width - thumb)
+            let fraction = CGFloat((value - range.lowerBound)
+                                   / (range.upperBound - range.lowerBound))
+            let clamped = min(max(fraction, 0), 1)
+            let centerX = thumb / 2 + clamped * usable
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.28))
+                    .frame(height: 3)
+                if !isOff {
+                    Capsule()
+                        .fill(Color.sunset)
+                        .frame(width: centerX, height: 3)
+                }
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: thumb, height: thumb)
+                    .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+                    .offset(x: centerX - thumb / 2)
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { drag in
+                        onEditingChanged(true)
+                        let x = min(max(drag.location.x - thumb / 2, 0), usable)
+                        value = range.lowerBound
+                            + Double(x / usable)
+                            * (range.upperBound - range.lowerBound)
+                    }
+                    .onEnded { _ in onEditingChanged(false) })
+        }
+    }
+}
+
 /// 拍摄页：按原生相机排布——顶栏小图标、全屏取景（网格/水平仪/变焦胶囊）、
 /// 曝光补偿 / 大快门 / 六点面板、相册缩略图 / 模式胶囊 / 翻转。
 /// Live 防抖在 Live 顶栏；纯视频顶栏只有常亮灯/格式/设置。
@@ -106,6 +154,10 @@ struct ContentView: View {
     /// 切走时只还原自己写的那份，用户手调的曝光不动
     @State private var oilyDefaultEVApplied = false
     @State private var apertureHideToken = 0
+    /// 光圈滑杆拖动中的连续值（对数）：拖动时拇指跟手不被
+    /// 档位吸附拽回，否则拖不到最右的「关」回不了默认；
+    /// 松手清空，拇指落到吸附档位
+    @State private var apertureDragValue: Double?
     /// 上次排曝光条隐藏的时间（引用盒子，赋值不触发重渲染）：
     /// 滑杆每帧都排一个 asyncAfter 是无谓的定时器堆积
     @State private var apertureHideBox = ApertureHideBox()
@@ -155,6 +207,11 @@ struct ContentView: View {
     /// 快门按下态（续批四十九）：touch down 内圆下沉+震动，
     /// 不等松手触发；AE/AF 长按锁定计时任务
     @State private var shutterPressed = false
+    /// 省电闲置降频：45 秒无操作（调参/切档/对焦/面板）
+    /// 预览降 30fps+720 宽，任一操作立即恢复 60/854；
+    /// 成片管线不受影响。时刻存引用盒子，写入不触发重渲染
+    @State private var idlePreview = false
+    @State private var interactionBox = ApertureHideBox()
     @State private var aeAfLockTask: Task<Void, Never>?
     /// 收藏状态源（与风格条共用同一实例，星标一改相机条立即置顶刷新）
     @ObservedObject private var favorites = FavoriteStocksStore.shared
@@ -198,6 +255,7 @@ struct ContentView: View {
         AnyView(presentedView)
             .onAppear { handleAppear() }
             .onChange(of: captureMode) { _, mode in
+                noteInteraction()
                 // 进 Live 先预热震动引擎，按下即震不被吞
                 if mode == .live { Haptics.primeLive() }
             }
@@ -211,12 +269,21 @@ struct ContentView: View {
                 showToast("\(stock.cameraName) · \(stock.name)")
             }
             .task(id: showHistogram) { await histogramLoop() }
+            .task { await idlePreviewLoop() }
+            .onChange(of: adj) { _, _ in noteInteraction() }
+            .onChange(of: focusPoint) { _, _ in noteInteraction() }
+            .onChange(of: anyPanelOpen) { _, _ in noteInteraction() }
             .onChange(of: scenePhase) { _, phase in
                 switch phase {
                 case .active:
+                    noteInteraction()
+                    LocationTracker.shared.refresh()
                     camera.recoverSessionIfNeeded(reason: "foreground")
                     loadLatestAlbumThumbnail()
                 case .background, .inactive:
+                    // 后台停定位（缓存保留，5 分钟内仍可用）；
+                    // 相机会话由系统中断，回前台 recover 复核
+                    LocationTracker.shared.suspend()
                     cancelCountdown()
                     aeAfLockTask?.cancel(); aeAfLockTask = nil
                     shutterPressed = false
@@ -664,6 +731,32 @@ struct ContentView: View {
     }
 
     /// 直方图小窗数据：开启时每 0.7 秒用取景帧快照后台算亮度分布
+    /// 记一次操作并退出闲置降频（主线程调用）
+    private func noteInteraction() {
+        interactionBox.lastScheduledAt =
+            Date().timeIntervalSince1970
+        if idlePreview { idlePreview = false }
+    }
+
+    /// 闲置巡检：5 秒一查，录制/倒计时/面板打开时不降
+    private func idlePreviewLoop() async {
+        interactionBox.lastScheduledAt =
+            Date().timeIntervalSince1970
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            let idleFor = Date().timeIntervalSince1970
+                - interactionBox.lastScheduledAt
+            let shouldIdle = idleFor > 45
+                && captureMode != .video
+                && !camera.isRecording
+                && countdownRemaining == nil
+                && !anyPanelOpen && !showAperture
+            if shouldIdle != idlePreview {
+                idlePreview = shouldIdle
+            }
+        }
+    }
+
     private func histogramLoop() async {
         while showHistogram && !Task.isCancelled {
             if camera.state == .running {
@@ -1698,7 +1791,21 @@ struct ContentView: View {
                                 // 预览降级（续批五十）：面板开/
                                 // 高倍裁切/暗光高 ISO 时降采样
                                 // 保帧率，成片仍全分辨率管线
+                                // 光圈面板/光圈开时同样降采样：
+                                // 逐帧虚化是预览最重路径，854
+                                // 宽调整滑杆卡顿，640 保帧率，
+                                // 成片仍全分辨率（Fu 反馈）
+                                previewFPS: (idlePreview
+                                    || camera.thermalState == .serious
+                                    || camera.thermalState == .critical
+                                    || ProcessInfo.processInfo
+                                        .isLowPowerModeEnabled) ? 30
+                                    : camera.thermalState == .fair
+                                        ? 45 : 60,
+                                idlePreview: idlePreview,
                                 reducedPreview: anyPanelOpen
+                                    || showAperture
+                                    || adj.aperture < 15.9
                                     || camera.zoom >= 2
                                     || camera.currentISO
                                         >= LumenConstants.previewDegradeISO
@@ -2085,6 +2192,7 @@ struct ContentView: View {
 
     /// 双击光圈面板关闭虚化（ƒ/16 全清晰）
     private func resetAperture() {
+        apertureDragValue = nil
         withAnimation(.tapSelect) {
             adj.aperture = 16
             camera.apertureValue = 16
@@ -2102,16 +2210,39 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 6) {
                     Text("光圈").font(.caption2.bold())
+                    Spacer(minLength: 0)
                     Text(apertureLabel(adj.aperture))
                         .font(.caption2.bold().monospacedDigit())
                         .foregroundStyle(adj.aperture < 15.9
                                          ? Color.sunset
                                          : Color.appPrimaryText)
+                    // 一键返回默认（关虚化）：双击面板空白太难
+                    // 发现、滑杆拖到最右又被吸附拽回，Fu 反馈
+                    // 不能返回默认——给显式按钮，点一下回 ƒ/16
+                    if adj.aperture < 15.9 {
+                        Button {
+                            resetAperture()
+                        } label: {
+                            HStack(spacing: 2) {
+                                Image(systemName: "arrow.counterclockwise")
+                                    .font(.system(size: 8, weight: .bold))
+                                Text("默认·关").font(.caption2.bold())
+                            }
+                            .foregroundStyle(Color.sunset)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Capsule().fill(Color.sunset.opacity(0.16)))
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("光圈返回默认，关闭虚化")
+                    }
                 }
                 .foregroundStyle(Color.appPrimaryText)
-                GuardedSlider(value: Binding(
-                    get: { log2(adj.aperture) },
+                .frame(width: 140, height: 16)
+                ApertureSlider(value: Binding(
+                    get: { apertureDragValue ?? log2(adj.aperture) },
                     set: { v in
+                        apertureDragValue = v
                         let raw = pow(2.0, v)
                         let snapped = Self.apertureStops.min {
                             abs(log2($0 / raw)) < abs(log2($1 / raw))
@@ -2123,17 +2254,31 @@ struct ContentView: View {
                         }
                         scheduleApertureHide(after: 6)
                     }),
-                    range: (log2(1.4) ... log2(16.0)))
-                    .frame(width: 172)
+                    range: (log2(1.4) ... log2(16.0)),
+                    isOff: adj.aperture >= 15.9,
+                    onEditingChanged: { editing in
+                        if !editing { apertureDragValue = nil }
+                    })
+                    .frame(width: 140, height: 22)
                 HStack {
                     Text("ƒ/1.4").font(.caption2)
                     Spacer()
-                    Text("关").font(.caption2)
+                    // 右端「关」也可点：一键回默认 ƒ/16
+                    Button {
+                        resetAperture()
+                    } label: {
+                        Text("关").font(.caption2.bold())
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭光圈虚化，返回默认")
                 }
                 .foregroundStyle(Color.appPrimaryText)
-                .frame(width: 172)
+                .frame(width: 140, height: 14)
+                .offset(y: -3) // 底部ƒ/1.4、关上移，不贴底不被拇指遮
             }
-            .padding(.vertical, 2).padding(.horizontal, 10)
+            .padding(.vertical, 3).padding(.horizontal, 14) // 外框168x58：内容140+左右14，整体收窄
             .liquidGlassSurface(cornerRadius: GlassRadius.small, interactive: true)
             .padding(.bottom, 79) // 与下方控件统一留 11pt 空隙（续批七十三）
         }
@@ -2309,6 +2454,11 @@ struct ContentView: View {
             }
             .disabled(camera.state != .running)
             .opacity(camera.state == .running ? 1 : 0.45)
+            // 光圈钮双击一键返回默认关虚化（此前只有面板
+            // 空白双击，钮上标注双击关闭却没挂手势）
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                if adj.aperture < 15.9 { resetAperture() }
+            })
             .accessibilityLabel("光圈调节，点开滑杆，双击关闭")
             }
 
@@ -3606,6 +3756,11 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
     var hdrPreview: Bool = false
     /// Live 档亮预览（续批六十九）：与视频同亮度口径
     var brightPreview: Bool = false
+    /// 省电自适应帧率：常态 60、发热 fair 45、闲置/
+    /// serious/低电量 30；只降预览呈现，成片不变
+    var previewFPS: Int = 60
+    /// 闲置降宽 854->720（面板/发热的 640 档优先）
+    var idlePreview: Bool = false
     var reducedPreview: Bool = false
     /// 扩展动态范围预览（续批六十一）：仅视频直通与
     /// 原生/油润（originalMode）走 EDR 提亮贴近视频
@@ -3626,6 +3781,8 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             && lhs.focusPoint == rhs.focusPoint
             && lhs.hdrPreview == rhs.hdrPreview
             && lhs.brightPreview == rhs.brightPreview
+            && lhs.previewFPS == rhs.previewFPS
+            && lhs.idlePreview == rhs.idlePreview
             && lhs.reducedPreview == rhs.reducedPreview
     }
 
@@ -3649,7 +3806,10 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
         // 是 Dolby Vision）。拍照/胶片预览仍按 sRGB 渲染不变。
         view.colorPixelFormat = .rgba16Float
         if let metalLayer = view.layer as? CAMetalLayer {
-            metalLayer.wantsExtendedDynamicRangeContent = true
+            // EDR 只在扩展预览时开：SDR 胶片预览常开 EDR
+            // 让屏幕保持高亮模式白耗电（省电专项）
+            metalLayer.wantsExtendedDynamicRangeContent =
+                extendedPreview
         }
         view.depthStencilPixelFormat = .invalid
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
@@ -3657,12 +3817,14 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
         view.enableSetNeedsDisplay = false
         // 60 帧跟手（Fu：丝滑不卡顿）；预览已降采样 960 宽，
         // 16 Pro GPU 余量足，拍照/视频统一 60
-        view.preferredFramesPerSecond = 60
+        view.preferredFramesPerSecond = previewFPS
         context.coordinator.apply(stock: stock, adj: adj, cubeLUT: cubeLUT,
                                   zebra: zebra, rawPreview: rawPreview,
                                   focusPoint: focusPoint,
                                   hdrPreview: hdrPreview,
                                   brightPreview: brightPreview,
+                                  previewFPS: previewFPS,
+                                  idlePreview: idlePreview,
                                   reducedPreview: reducedPreview)
         // 初始 colorspace 在这里设好：updateUIView 只在直通/HDR
         // 状态变化时重设，若以视频直通状态重建预览也不能漏设。
@@ -3697,8 +3859,15 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
                 ? Coordinator.extendedP3Space
                 : FilmProcessor.sRGBSpace
         }
-        if let mtk = view as? MTKView, mtk.preferredFramesPerSecond != 60 {
-            mtk.preferredFramesPerSecond = 60
+        if let mtk = view as? MTKView,
+           mtk.preferredFramesPerSecond != previewFPS {
+            mtk.preferredFramesPerSecond = previewFPS
+        }
+        if let metalLayer = view.layer as? CAMetalLayer,
+           metalLayer.wantsExtendedDynamicRangeContent
+               != extendedPreview {
+            metalLayer.wantsExtendedDynamicRangeContent =
+                extendedPreview
         }
     }
 
@@ -3723,6 +3892,8 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
         private var focusPoint: CGPoint?
         private var hdrPreview = false
         private var brightPreview = false
+        private var previewFPS = 60
+        private var idlePreview = false
         private var reducedPreview = false
         /// 参数版本：任一预览参数真变时 +1，draw 据此判断
         /// 「同一帧是否需要重绘」（参数变了哪怕帧没变也要重绘）
@@ -3742,6 +3913,8 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             let focusPoint: CGPoint?
             let hdrPreview: Bool
             let brightPreview: Bool
+            let previewFPS: Int
+            let idlePreview: Bool
             let reducedPreview: Bool
             let frameCounter: Int
             let paramsVersion: Int
@@ -3774,6 +3947,8 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
                    zebra: Bool, rawPreview: Bool,
                    focusPoint: CGPoint?, hdrPreview: Bool = false,
                    brightPreview: Bool = false,
+                   previewFPS: Int = 60,
+                   idlePreview: Bool = false,
                    reducedPreview: Bool = false) -> Bool {
             lock.lock()
             var changed = false
@@ -3798,6 +3973,12 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             if brightChanged {
                 self.brightPreview = brightPreview; changed = true
             }
+            if self.previewFPS != previewFPS {
+                self.previewFPS = previewFPS; changed = true
+            }
+            if self.idlePreview != idlePreview {
+                self.idlePreview = idlePreview; changed = true
+            }
             if self.reducedPreview != reducedPreview {
                 self.reducedPreview = reducedPreview; changed = true
             }
@@ -3816,6 +3997,8 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
                             rawPreview: rawPreview, focusPoint: focusPoint,
                             hdrPreview: hdrPreview,
                             brightPreview: brightPreview,
+                            previewFPS: previewFPS,
+                            idlePreview: idlePreview,
                             reducedPreview: reducedPreview,
                             frameCounter: frameCounter,
                             paramsVersion: paramsVersion)
@@ -3830,6 +4013,9 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
 
         private var drawCount = 0
         private var lastStockID = ""
+        // 性能专项帧统计：呈现帧的 CPU 编码耗时累计，
+        // 每 600 帧汇总一行日志（均值>12ms 才写，
+        // 正常流畅时零日志），真机定位卡顿档位不靠猜
 
         /// 高光掩膜增亮：亮度掩膜（0.55 以下为 0、0.9 以上近 1
         /// 平滑过渡）把曝光增亮只压在高光区，增亮版与原图按
@@ -3898,6 +4084,15 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             // 更新（30fps），观感不变；参数/尺寸一变立即重绘。
             // 距上次呈现超过 0.5s 不跳过：切后台/暂停回来时
             // drawable 内容可能已失效，强制重绘一帧兜底
+            // 省电帧率门：降频档参数没变时按目标帧率呈现，
+            // 中间帧不跑胶片管线（MTK 轮询同档，双保险防
+            // preferredFramesPerSecond 被系统抬回 ProMotion）
+            if hasDrawnFullFrame, snap.previewFPS < 60,
+               snap.paramsVersion == lastDrawnParamsVersion,
+               Date().timeIntervalSince1970 - lastDrawnAt
+                   < 0.9 / Double(max(snap.previewFPS, 1)) {
+                return
+            }
             if hasDrawnFullFrame,
                snap.frameCounter == lastDrawnFrame,
                snap.paramsVersion == lastDrawnParamsVersion,
@@ -3906,6 +4101,7 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
                 return
             }
             guard let drawable = view.currentDrawable else { return }
+            let drawStart = Date().timeIntervalSince1970
             var image = snap.image
             if commandQueue == nil { commandQueue = view.device?.makeCommandQueue() }
             guard let commandBuffer = commandQueue?.makeCommandBuffer() else { return }
@@ -3916,7 +4112,9 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             }
             // 预览降采样：全分辨率逐帧跑胶片管线会爆内存被系统杀掉，
             // 预览只需约 1280px 宽，成片仍走原图全分辨率
-            let maxPreviewWidth: CGFloat = snap.reducedPreview ? 640 : snap.rawPreview ? 720 : 854
+            let maxPreviewWidth: CGFloat = snap.reducedPreview
+                ? 640 : (snap.rawPreview || snap.idlePreview)
+                    ? 720 : 854
             if image.extent.width > maxPreviewWidth {
                 let scale = maxPreviewWidth / image.extent.width
                 image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -3939,6 +4137,7 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             }
             // 首帧先直通渲染验证 drawable 通路，第二帧起才跑完整胶片管线；
             // 若仍崩，日志能区分是渲染通路还是管线滤镜的问题
+            let filterStart = Date().timeIntervalSince1970
             var processed = (n == 1 || snap.rawPreview) ? image : FilmProcessor.shared.process(
                 image, stock: currentStock, adj: snap.adj, cubeLUT: snap.cubeLUT,
                 seed: frameSeed, zebra: snap.zebra, preview: true,
@@ -3999,6 +4198,7 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
                 - processed.extent.origin.y * scale
             let placed = processed.transformed(by: CGAffineTransform(
                 a: scale, b: 0, c: 0, d: scale, tx: dx, ty: dy))
+            let compositeStart = Date().timeIntervalSince1970
             FilmProcessor.shared.context.render(
                 placed, to: drawable.texture, commandBuffer: commandBuffer,
                 bounds: target,
@@ -4022,6 +4222,23 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             // 跑完整管线，不能被上面的跳过逻辑吞掉
             if n > 1 || snap.rawPreview { hasDrawnFullFrame = true }
             if n == 3 { BootLog.write("preview stable: 3 frames drawn") }
+            // 四段耗时记账（只计完整管线帧）：滤镜=
+            // process+增亮，合成=render编码+present，
+            // 主线程=draw总耗时减前两段（快照/参数/记账）
+            if n > 1 {
+                let now = Date().timeIntervalSince1970
+                let label = "\(snap.rawPreview ? "video/raw" : snap.adj.aperture < 15.9 ? "photo-aperture" : "photo")/\(FrameTiming.thermalLabel()) stock=\(currentStock.id)"
+                FrameTiming.record(.filter,
+                    ms: (compositeStart - filterStart) * 1000,
+                    label: label)
+                FrameTiming.record(.composite,
+                    ms: (now - compositeStart) * 1000, label: label)
+                FrameTiming.record(.main,
+                    ms: max(0, (now - drawStart)
+                        - (compositeStart - filterStart)
+                        - (now - compositeStart)) * 1000,
+                    label: label)
+            }
           }
         }
     }

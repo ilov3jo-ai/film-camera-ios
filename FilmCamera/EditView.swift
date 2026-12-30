@@ -36,6 +36,9 @@ struct EditView: View {
     private let interactiveBaseImage: CIImage
     @State var stock: FilmStock
     @State var adj: FilmAdjustments
+    /// 每款滤镜各自记住本次编辑调过的强度：换滤镜恢复该款
+    /// 上次值、没调过用该款默认，不把上一款强度串过去
+    @State private var strengthByStockID: [String: Double] = [:]
     @Environment(\.dismiss) private var dismiss
 
     @State private var previewImage: UIImage?
@@ -83,10 +86,41 @@ struct EditView: View {
          stock: FilmStock, adj: FilmAdjustments) {
         self.capture = capture
         self.cubeCache = cubeCache
-        _stock = State(initialValue: stock)
+        // 相册重编辑默认滤镜：传入 stock 是相机当前选中款
+        // （常是上次用的最后一款），与这张照片无关——默认
+        // 曾显示成最后一个。相册图改从 EXIF 描述
+        // 「机型 · 滤镜」找回拍摄风格，找不到用第一款；
+        // 拍后直达编辑（无 sidecar 原图/无描述）才用传入
+        // 的拍摄风格。有 sidecar 原图时以拍摄风格+其默认
+        // 强度在原图上重算；无原图的旧成片底图已带滤镜，
+        // 进页先原片态防一进来就叠第二层。
+        let comment = (capture.metadata[
+            kCGImagePropertyExifDictionary as String]
+            as? [String: Any])?[
+            kCGImagePropertyExifUserComment as String] as? String
+        let shootingStock = comment.flatMap { text in
+            FilmStock.all.first {
+                text.contains($0.cameraName) && text.contains($0.name)
+            }
+        }
+        let isAlbumReedit = capture.sidecarOriginalData != nil
+            || shootingStock != nil
+        let initialStock = isAlbumReedit
+            ? (shootingStock ?? FilmStock.all[0]) : stock
+        _stock = State(initialValue: initialStock)
         // 拍后光圈重调：有深度 sidecar 才可调，初始值取
         // 拍摄 ƒ；无深度恒 16 并在参数面板明示
         var adj = adj
+        if isAlbumReedit {
+            if capture.sidecarOriginalData != nil {
+                adj.originalMode = false
+                adj.strength = initialStock.defaultStrength
+                adj.applyStockDefaults(initialStock)
+            } else {
+                adj.originalMode = true
+                adj.strength = 0
+            }
+        }
         adj.aperture = (capture.depthImage != nil
                         || capture.matteImage != nil)
             ? capture.apertureValue : 16
@@ -124,6 +158,15 @@ struct EditView: View {
             decoded = orientedRaw
                 .applyingFilter("CIExposureAdjust",
                                 parameters: [kCIInputEVKey: 0.35])
+        } else if let original = capture.sidecarOriginalData,
+                  let sidecarImage = CIImage(
+                    data: original,
+                    options: [.applyOrientationProperty: true]) {
+            // 相册重编辑底图用 sidecar 拍摄原图，不用已带
+            // 滤镜的成片 orientedImage——旧版在此叠第二层
+            // 滤镜，换款越换越浓。预览/保存恒对 baseImage
+            // 单次 process，换滤镜是替换不是叠加。
+            decoded = sidecarImage
         } else {
             decoded = capture.orientedImage
         }
@@ -240,7 +283,15 @@ struct EditView: View {
             // 保存成功路径会自行清理
             if !isSaving { cleanupLiveEditTemp() }
         }
-        .onChange(of: stock) { _, _ in
+        .onChange(of: stock) { oldStock, newStock in
+            // 强度每款独立：记下旧款当前强度，新款恢复它
+            // 自己调过的值，没调过用该款默认——旧版 adj.strength
+            // 全局一份，调一款换另一款强度跟着串过去
+            if !adj.originalMode {
+                strengthByStockID[oldStock.id] = adj.strength
+            }
+            adj.strength = strengthByStockID[newStock.id]
+                ?? newStock.defaultStrength
             activateSelectedFilter()
         }
         .onChange(of: adj) { _, _ in scheduleRender() }
@@ -678,7 +729,10 @@ struct EditView: View {
                 matteImage: capture.matteImage,
                 focalLengthMM: DepthSidecar.focalLengthMM(
                     fromMetadata: capture.metadata),
-                visionDepthFallback: true)
+                visionDepthFallback: true,
+                // 拖动中轻量光圈（跳 guided/形态学），
+                // 松手清晰帧与保存走完整管线不降质
+                lightweightAperture: interactive)
             let ui = FilmProcessor.shared.context.createCGImage(
                 processed, from: processed.extent)
                 .map { UIImage(cgImage: $0) }
