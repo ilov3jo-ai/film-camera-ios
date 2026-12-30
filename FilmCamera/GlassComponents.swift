@@ -136,8 +136,7 @@ extension AnyTransition {
     /// 底部面板（胶片抽屉/六点面板）：自底部上浮 + 淡入
     static var panelRise: AnyTransition {
         .asymmetric(
-            insertion: .move(edge: .bottom).combined(with: .opacity)
-                .combined(with: .scale(scale: 0.96, anchor: .bottom)),
+            insertion: .move(edge: .bottom).combined(with: .opacity),
             removal: .move(edge: .bottom).combined(with: .opacity))
     }
     /// 顶栏二级菜单（续批七十）：自按钮下方区域粘性弹出——
@@ -276,10 +275,9 @@ struct LiquidGlassModifier: ViewModifier {
     /// 染色玻璃（选中/主操作）：落日橙 tint 的真玻璃，
     /// 不再实色填充盖住折射（续批二十四大玻璃）
     var tint: Color? = nil
-    /// 透明玻璃（仅纯图标/极短标签，当前无调用）：
-    /// clear 折射最强、几乎不染色不雾化，底下内容被透镜
-    /// 放大（续批二十七）。带文字按钮禁用 clear——取景/
-    /// 高反光照片上细字会糊进背景，一律走 regular。
+    /// 透明玻璃：Fu 定所有弹窗/面板统一走 clear，
+    /// 与光圈弹窗同透度；普通按钮仍默认 regular，
+    /// 只有面板/提示面显式开启，避免控件层级一起变透。
     var clearGlass: Bool = false
     @available(iOS 26.0, *)
     private func makeGlass() -> Glass {
@@ -479,12 +477,10 @@ struct LiquidLensText<Content: View>: View {
     }
 }
 
-/// 大液态玻璃面（续批二十四）：顶/底 Dock、抽屉、菜单卡、
-/// 编辑面板等大面积表面统一走这里——regular 大玻璃铺满整面，
-/// 拍摄/编辑面恒深色 scheme（玻璃在取景/照片上恒深底白字，
-/// 不随浅色外观变白雾看不清；设置/样片/版本页不走此面）。
-/// 玻璃下只垫极轻暗层（黑 0.10，续批三十三由 0.38 降）保亮景
-/// 白字可读，折射基本透取景画面，不再吃掉通透感成暗色磨砂卡。
+/// 大液态玻璃面：顶/底 Dock、抽屉、菜单卡、编辑面板等
+/// 大面积表面统一走这里。Fu 定所有面板与光圈弹窗同透度，
+/// 默认 clear 透明玻璃且不垫暗层；拍摄面仍恒深色 scheme
+/// 保白字，编辑面板跟随外观。
 struct LiquidGlassSurface<Content: View>: View {
     var cornerRadius: CGFloat = GlassRadius.large
     var tint: Color? = nil
@@ -493,12 +489,16 @@ struct LiquidGlassSurface<Content: View>: View {
     /// 必须跟随外观（续批四十：恒深色把文字逼成白色，
     /// 玻璃面本身随系统变浅，白字压浅底看不清）
     var forceDark: Bool = true
+    /// 面板默认透明玻璃；保留开关仅供特殊表面回退 regular。
+    var clearGlass: Bool = true
     @ViewBuilder var content: Content
     @Environment(\.colorScheme) private var colorScheme
-    /// 暗垫：拍摄面恒深色/深色外观保留极轻 0.10 保白字；
-    /// 编辑面板浅色外观取消黑垫（0），免白底面板发灰发脏。
+    /// clear 面板不垫暗层，否则会把透明度吃掉；
+    /// 仅回退 regular 时保留原弱垫。
     private var padOpacity: Double {
-        (forceDark || colorScheme == .dark) ? AppTheme.glassPadOpacity : 0
+        if clearGlass { return 0 }
+        return (forceDark || colorScheme == .dark)
+            ? AppTheme.glassPadOpacity : 0
     }
     var body: some View {
         content
@@ -508,7 +508,8 @@ struct LiquidGlassSurface<Content: View>: View {
                         in: RoundedRectangle(cornerRadius: cornerRadius,
                                              style: .continuous))
             .liquidGlass(cornerRadius: cornerRadius,
-                         interactive: interactive, tint: tint)
+                         interactive: interactive, tint: tint,
+                         clearGlass: clearGlass)
     }
 }
 
@@ -517,10 +518,12 @@ extension View {
     func liquidGlassSurface(cornerRadius: CGFloat = GlassRadius.large,
                             tint: Color? = nil,
                             interactive: Bool = false,
-                            forceDark: Bool = true) -> some View {
+                            forceDark: Bool = true,
+                            clearGlass: Bool = true) -> some View {
         LiquidGlassSurface(cornerRadius: cornerRadius, tint: tint,
                            interactive: interactive,
-                           forceDark: forceDark) { self }
+                           forceDark: forceDark,
+                           clearGlass: clearGlass) { self }
     }
 }
 
@@ -810,7 +813,7 @@ struct HistogramOverlayHost: View {
         HistogramBarsView(bins: store.bins).equatable()
             .frame(width: 118, height: 44)
             .padding(8)
-            .liquidGlass(cornerRadius: GlassRadius.capsule)
+            .liquidGlass(cornerRadius: GlassRadius.capsule, clearGlass: true)
     }
 }
 
@@ -1163,7 +1166,8 @@ struct StyleThumbnailStrip: View, Equatable {
         lhs.stock == rhs.stock
             && lhs.adj.paletteTone == rhs.adj.paletteTone
             && lhs.adj.paletteColor == rhs.adj.paletteColor
-            && lhs.cubeCache.mapValues(\.id) == rhs.cubeCache.mapValues(\.id)
+            && lhs.cubeCache.count == rhs.cubeCache.count
+            && lhs.cubeCache.allSatisfy { rhs.cubeCache[$0.key]?.id == $0.value.id }
             && lhs.baseImage === rhs.baseImage
             // fallbackImage 不参与比较：预览图每帧换新会让
             // 整条缩略图跟着重建（编辑卡顿来源之一）
@@ -1209,7 +1213,7 @@ struct StyleThumbnailStrip: View, Equatable {
         let baseKey = baseImage.map { String(ObjectIdentifier($0).hashValue) } ?? "nobase"
         // 编辑页也带 LUT 身份：LUT 后到必重生成（旧版不带，
         // 无 LUT 版/失败版被 key 钉死不再重试=灰格）
-        let cubeKey = cubeCache.values.map(\.id).sorted().joined(separator: ",")
+        let cubeKey = cubeCache.values.reduce(0) { $0 ^ $1.id.hashValue }
         return precache ? "precache-\(refreshToken)-\(baseKey)-" + cubeKey
             : "\(refreshToken)-\(baseKey)-\(cubeKey)-\(Int(adj.paletteTone))-\(Int(adj.paletteColor))"
     }
@@ -1221,7 +1225,8 @@ struct StyleThumbnailStrip: View, Equatable {
     }
 
     var body: some View {
-        VStack(spacing: compact ? 6 : 10) {
+        let ordered = orderedStocks
+        return VStack(spacing: compact ? 6 : 10) {
             // 名称在上方（原生式），固定高度防跳动/重合
             VStack(spacing: 2) {
                 Text(bigTitle)
@@ -1243,7 +1248,7 @@ struct StyleThumbnailStrip: View, Equatable {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: compact ? 9 : 12) {
-                        ForEach(orderedStocks) { item in
+                        ForEach(ordered) { item in
                             thumbnail(for: item, proxy: proxy)
                                 .id(item.id)
                         }
@@ -1269,7 +1274,7 @@ struct StyleThumbnailStrip: View, Equatable {
 
             // 底部圆点指示（选中点平滑放大/变亮）
             HStack(spacing: 6) {
-                ForEach(orderedStocks) { item in
+                ForEach(ordered) { item in
                     Circle()
                         .fill(stock.id == item.id ? Color.appPrimaryText : Color.appFill.opacity(0.3))
                         .frame(width: stock.id == item.id ? 7 : 5,
@@ -1308,13 +1313,42 @@ struct StyleThumbnailStrip: View, Equatable {
         guard thumbnails.count < FilmStock.all.count else { return }
         let seedBase = precache
             ? (FixedSample.primary ?? baseImage) : baseImage
-        let plain = seedBase.flatMap {
-            StyleThumbnailCache.plainThumbnail(baseImage: $0)
-        } ?? fallbackImage ?? FixedSample.primaryUIImage
-        guard let plain else { return }
-        for item in FilmStock.all where thumbnails[item.id] == nil {
-            thumbnails[item.id] = plain
+        // 垫图只取已缓存版：打开动画期间主线程不做 CI 渲染；
+        // 未缓存时后台渲染回来再补缺失格（风格图通常先到）
+        if let plain = seedBase.flatMap({
+            StyleThumbnailCache.cachedPlainThumbnail(baseImage: $0)
+        }) ?? fallbackImage {
+            fillMissingThumbnails(with: plain)
+            return
         }
+        guard let seedBase else {
+            if let plain = FixedSample.primaryUIImage {
+                fillMissingThumbnails(with: plain)
+            }
+            return
+        }
+        Task.detached(priority: .utility) {
+            guard let plain = StyleThumbnailCache.plainThumbnail(
+                baseImage: seedBase) else { return }
+            await MainActor.run { fillMissingThumbnails(with: plain) }
+        }
+    }
+
+    /// 只补缺失格且确有变化才写 @State，避免整条缩略图
+    /// 因同值合并反复重建（抽屉打开/滚动卡顿来源）
+    private func fillMissingThumbnails(with plain: UIImage) {
+        let missing = FilmStock.all.filter { thumbnails[$0.id] == nil }
+        guard !missing.isEmpty else { return }
+        var next = thumbnails
+        for item in missing { next[item.id] = plain }
+        thumbnails = next
+    }
+
+    private func mergeThumbnailsIfChanged(_ newImages: [String: UIImage]) {
+        guard newImages.contains(where: {
+            thumbnails[$0.key] !== $0.value
+        }) else { return }
+        thumbnails.merge(newImages) { _, new in new }
     }
 
     private func thumbnail(for item: FilmStock, proxy: ScrollViewProxy) -> some View {
@@ -1409,7 +1443,7 @@ struct StyleThumbnailStrip: View, Equatable {
             if precache {
                 StyleThumbnailCache.shared.prepare(cubeCount: cubeCache.count)
                 let cached = StyleThumbnailCache.shared.cachedImages()
-                if !cached.isEmpty { thumbnails.merge(cached) { _, new in new } }
+                mergeThumbnailsIfChanged(cached)
                 if StyleThumbnailCache.shared.isComplete { return }
             }
             // 拍摄页固定样片（缺失时退回取景帧快照）；编辑页用当前照片
@@ -1432,7 +1466,7 @@ struct StyleThumbnailStrip: View, Equatable {
                 : FilmStock.all
             if stocksToRender.isEmpty {
                 if useCache {
-                    thumbnails.merge(StyleThumbnailCache.shared.cachedImages()) { _, new in new }
+                    mergeThumbnailsIfChanged(StyleThumbnailCache.shared.cachedImages())
                 }
                 return
             }
@@ -1446,7 +1480,7 @@ struct StyleThumbnailStrip: View, Equatable {
                 if !rendered.isEmpty {
                     StyleThumbnailCache.shared.store(rendered)
                 }
-                thumbnails.merge(StyleThumbnailCache.shared.cachedImages()) { _, new in new }
+                mergeThumbnailsIfChanged(StyleThumbnailCache.shared.cachedImages())
                 if StyleThumbnailCache.shared.isComplete { return }
                 // 仍有缺失（预热并发/LUT 后到清缓存等）：等一拍再补
                 if attempt < 7 {
@@ -1460,7 +1494,7 @@ struct StyleThumbnailStrip: View, Equatable {
                 if !rendered.isEmpty {
                     // 合并而非整表替换：单轮部分成功不抹掉
                     // 已有垫图/已生成图，缺失款继续重试补齐
-                    thumbnails.merge(rendered) { _, new in new }
+                    mergeThumbnailsIfChanged(rendered)
                     if thumbnails.count >= FilmStock.all.count {
                         return
                     }

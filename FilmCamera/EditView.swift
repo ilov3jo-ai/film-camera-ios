@@ -475,7 +475,7 @@ struct EditView: View {
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 12).padding(.vertical, 9)
-                        .liquidGlass(cornerRadius: GlassRadius.small)
+                        .liquidGlass(cornerRadius: GlassRadius.small, clearGlass: true)
                 }
             }
         }

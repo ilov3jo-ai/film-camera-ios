@@ -727,15 +727,8 @@ struct AlbumView: View {
                     }
                     .padding(16)
                     .frame(maxWidth: 340)
-                    .background(AppTheme.panelBacking,
-                                in: RoundedRectangle(
-                                    cornerRadius: GlassRadius.small,
-                                    style: .continuous))
-                    .overlay(RoundedRectangle(
-                        cornerRadius: GlassRadius.small,
-                        style: .continuous)
-                        .strokeBorder(AppTheme.stroke,
-                                      lineWidth: 1))
+                    .liquidGlass(cornerRadius: GlassRadius.small,
+                                 clearGlass: true)
                     .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
                     .padding(.horizontal, 20)
                     // 底栏高约 72（含上下边距），卡片底边
@@ -1659,15 +1652,8 @@ private struct PhotoViewerView: View {
                     }
                     .padding(16)
                     .frame(width: 264)
-                    .background(AppTheme.panelBacking,
-                                in: RoundedRectangle(
-                                    cornerRadius: GlassRadius.small,
-                                    style: .continuous))
-                    .overlay(RoundedRectangle(
-                        cornerRadius: GlassRadius.small,
-                        style: .continuous)
-                        .strokeBorder(AppTheme.stroke,
-                                      lineWidth: 1))
+                    .liquidGlass(cornerRadius: GlassRadius.small,
+                                 clearGlass: true)
                     .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
@@ -1921,13 +1907,9 @@ private struct PhotoViewerView: View {
                 }
             }
             .padding(18)
-            // 加深衬底（续批七十五追加）：纯玻璃透底过重、
-            // 文字区花；玻璃下垫 appBackground 高不透明度
-            // （浅色灰白/深色黑），深浅都清晰，玻璃高光保留
-            .background(AppTheme.panelBacking,
-                        in: RoundedRectangle(cornerRadius: GlassRadius.large,
-                                             style: .continuous))
-            .liquidGlass(cornerRadius: GlassRadius.large)
+            // Fu 定所有面板统一 clear 透明，不再垫 0.86 背板
+            .liquidGlass(cornerRadius: GlassRadius.large,
+                         clearGlass: true)
             .padding(.horizontal, 14)
             .padding(.bottom, 14)
             .contentShape(RoundedRectangle(cornerRadius: GlassRadius.large,

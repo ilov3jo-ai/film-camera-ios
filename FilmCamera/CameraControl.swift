@@ -108,8 +108,13 @@ final class CameraManager: NSObject, ObservableObject {
     /// 仍合不上焦（主体太近）时自动切超广角镜头并裁切到
     /// 当前显示倍率（1× 构图不变，超广角最近对焦约 2cm），
     /// 与官方自动微距同原理；主体远离自动切回主摄。
-    /// UI 据此在变焦胶囊旁显示花朵徽标，点徽标手动关闭。
+    /// UI 花朵图标常驻变焦胶囊左侧（Fu 2026-12-31）：
+    /// 开启（自动微距允许触发）呈日落橙，关闭呈正常配色；
+    /// 点按切换开关，关闭后不再自动触发，持久化记住。
     @Published var isMacroActive = false
+    @Published var isMacroAutoEnabled: Bool =
+        UserDefaults.standard.object(forKey: "macroAutoEnabled")
+            as? Bool ?? true
     /// 当前拍摄画幅（宽/高），UI 顶栏画幅图标设置，拍后编辑页
     /// 据此裁切。主线程写、会话/Live 队列读，锁保护（P0）。
     var captureAspectStorage: CGFloat? = 3.0 / 4.0
@@ -355,6 +360,11 @@ final class CameraManager: NSObject, ObservableObject {
     /// （主体远离后解除，不跟用户抢）/近远判定连续采样数/
     /// 生效时刻（切入后 1.5 秒宽限，防对焦未稳误退）
     var macroActive = false
+    /// 自动微距总开关的会话队列副本（与持久化同源初始化，
+    /// toggleMacroAuto 同步更新）：关=永不自动切入
+    var macroAutoEnabled: Bool =
+        UserDefaults.standard.object(forKey: "macroAutoEnabled")
+            as? Bool ?? true
     var macroSuppressed = false
     var macroNearSamples = 0
     var macroFarSamples = 0
@@ -1801,6 +1811,12 @@ final class CameraManager: NSObject, ObservableObject {
               currentPosition == .back, !isSwitchingLens,
               !movieOutput.isRecording, !queueAeAfLocked
         else { return }
+        // 用户自助关闭自动微距：永不自动切入（Fu 2026-12-31）
+        if !macroAutoEnabled {
+            macroNearSamples = 0
+            if macroActive { exitMacro(suppress: false) }
+            return
+        }
         // 纯视频不保留微距（录制管线不换镜头）；Live/照片可
         if queueVideoMode, !queueLiveMode {
             if macroActive { exitMacro(suppress: false) }
@@ -1840,7 +1856,7 @@ final class CameraManager: NSObject, ObservableObject {
     /// isUltraWideActive 保持 false，变焦胶囊仍停在 1×，
     /// 只亮花朵徽标，与官方表现一致。
     func engageMacro() {
-        guard !macroActive, !isSwitchingLens,
+        guard macroAutoEnabled, !macroActive, !isSwitchingLens,
               let uw = Self.device(type: .builtInUltraWideCamera,
                                    position: .back)
         else { return }
@@ -1913,10 +1929,25 @@ final class CameraManager: NSObject, ObservableObject {
         publishZoom(queueDisplayZoom)
     }
 
-    /// 手动关闭微距（点花朵徽标）：切回主摄并抑制自动
-    /// 切入，主体远离后自动解除抑制，与官方点按关闭一致。
-    func disableMacroManually() {
-        sessionQueue.async { self.exitMacro(suppress: true) }
+    /// 点按常驻花朵图标切换自动微距总开关（Fu 2026-12-31）：
+    /// 关闭=若微距生效中立即切回主摄，且之后不再自动触发
+    /// （持久化，下次启动仍关）；开启=恢复自动判定，主体
+    /// 足够近时自动切入。返回切换后的开关状态供 UI 提示。
+    @discardableResult
+    func toggleMacroAuto() -> Bool {
+        isMacroAutoEnabled.toggle()
+        let enabled = isMacroAutoEnabled
+        UserDefaults.standard.set(enabled, forKey: "macroAutoEnabled")
+        sessionQueue.async {
+            self.macroAutoEnabled = enabled
+            self.macroNearSamples = 0
+            self.macroSuppressed = false
+            if !enabled, self.macroActive {
+                self.exitMacro(suppress: false)
+            }
+        }
+        BootLog.write("macro auto enabled=\(enabled)")
+        return enabled
     }
 
     /// 按显示倍率变焦（变焦胶囊 .5/1×/2/5 与捏合共用，原生手感）：
@@ -2288,6 +2319,9 @@ final class CameraManager: NSObject, ObservableObject {
 
     /// 点击对焦/测光（point 为成片归一化坐标，x 右 y 下，
     /// 调用方已扣除取景 aspect-fill 裁切）。
+    /// 再次点按对焦先把用户拖小太阳调的曝光补偿恢复原始
+    /// （归零，油润预设自身的 -0.08EV 设备偏移不受影响），
+    /// 再按新点重新测光——不带着上一处的手动曝光拍新主体。
     /// 立即单次对焦/测光到点按处，4 秒后在同一点恢复连续
     /// 对焦/测光跟随主体——旧版只设一次 .autoFocus 就锁死，
     /// 主体一动就「没反应、不灵敏」。模式/点位都先查支持再设，
@@ -2302,6 +2336,14 @@ final class CameraManager: NSObject, ObservableObject {
         if position == .front && mirrorFront { px = 1 - px }
         let devicePoint = CGPoint(x: clamped.y, y: 1 - px)
         sessionQueue.async {
+            // 再次对焦曝光恢复原始：先归零用户曝光补偿并下发
+            // （含发布值归零，小太阳回到中位），再换点测光；
+            // 本来就是 0 时不重复锁设备，点按不添卡顿。
+            if abs(self.queueExposureBias) > 0.001 {
+                BootLog.write("focus tap resets exposureBias \(self.queueExposureBias) -> 0")
+                self.queueExposureBias = 0
+                self.applyExposureBiasToDevice(force: true)
+            }
             guard let device = self.device else { return }
             if self.queueAeAfLocked {
                 self.queueAeAfLocked = false

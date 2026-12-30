@@ -440,7 +440,19 @@ final class StyleThumbnailCache {
 
     /// 无滤镜底图小图（首开垫图）：风格渲染回来前先有图，
     /// 不再一片灰格等后台（续批四十）
+    private static var plainCache: (id: ObjectIdentifier, image: UIImage)?
+    private static let plainCacheLock = NSLock()
+    /// 已缓存垫图（不渲染）：抽屉打开动画期间主线程零渲染
+    static func cachedPlainThumbnail(baseImage: CIImage) -> UIImage? {
+        plainCacheLock.lock(); defer { plainCacheLock.unlock() }
+        guard let plainCache,
+              plainCache.id == ObjectIdentifier(baseImage) else { return nil }
+        return plainCache.image
+    }
     static func plainThumbnail(baseImage: CIImage) -> UIImage? {
+        if let cached = cachedPlainThumbnail(baseImage: baseImage) {
+            return cached
+        }
         let extent = baseImage.extent
         guard extent.width > 0, extent.height > 0,
               extent.width.isFinite, extent.height.isFinite
@@ -463,7 +475,11 @@ final class StyleThumbnailCache {
             ?? FilmProcessor.shared.context.createCGImage(
                 image, from: image.extent)
         else { return nil }
-        return UIImage(cgImage: cg)
+        let result = UIImage(cgImage: cg)
+        plainCacheLock.lock()
+        plainCache = (ObjectIdentifier(baseImage), result)
+        plainCacheLock.unlock()
+        return result
     }
 }
 
@@ -680,7 +696,7 @@ struct SettingsView: View {
                             brandHeader
                                 .padding(18)
                                 .frame(maxWidth: .infinity)
-                                .liquidGlass(cornerRadius: GlassRadius.large)
+                                .liquidGlass(cornerRadius: GlassRadius.large, clearGlass: true)
                             appearanceSettingsCard
                             viewfinderSettingsCard
                             markSettingsCard
@@ -999,7 +1015,7 @@ struct SettingsView: View {
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .liquidGlass(cornerRadius: GlassRadius.large)
+        .liquidGlass(cornerRadius: GlassRadius.large, clearGlass: true)
     }
 
     func toggleRow(_ title: String, _ icon: String,
@@ -1154,7 +1170,7 @@ struct VersionNotesView: View {
         .tint(Color.sunset)
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .liquidGlass(cornerRadius: GlassRadius.large)
+        .liquidGlass(cornerRadius: GlassRadius.large, clearGlass: true)
     }
 }
 

@@ -535,7 +535,7 @@ struct ContentView: View {
                     .font(.footnote).foregroundStyle(Color.appPrimaryText)
                     .lineLimit(1).minimumScaleFactor(0.8)
                     .padding(.horizontal, 16).padding(.vertical, 10)
-                    .liquidGlass(cornerRadius: 999)
+                    .liquidGlass(cornerRadius: 999, clearGlass: true)
                     .padding(.horizontal, 24)
                     .padding(.top, 64)
                 Spacer()
@@ -559,7 +559,7 @@ struct ContentView: View {
                     }
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
-                .liquidGlass(cornerRadius: GlassRadius.small)
+                .liquidGlass(cornerRadius: GlassRadius.small, clearGlass: true)
                 .padding(.horizontal, 20).padding(.top, 70)
                 Spacer()
             }
@@ -1248,7 +1248,7 @@ struct ContentView: View {
         .padding(18)
         .frame(width: menu.cardWidth)
         .liquidGlassSurface(cornerRadius: GlassRadius.large)
-        .shadow(color: .black.opacity(0.28), radius: 24, y: 8)
+        .shadow(color: .black.opacity(0.20), radius: 14, y: 6)
         // 续批七十：不挂 morphID，菜单与顶栏按钮不连体融合
         .contentShape(RoundedRectangle(cornerRadius: GlassRadius.large, style: .continuous))
         .onTapGesture {}
@@ -2002,7 +2002,7 @@ struct ContentView: View {
             focusImagePoint = imagePoint
             if camera.aeAfLocked { showToast("AE/AF 已解锁") }
             camera.focus(at: imagePoint)
-            // 对焦后曝光小太阳短暂出现（原生式），3.5s 自动藏
+            // 对焦后曝光小太阳短暂出现（原生式），2.5s 自动藏
             withAnimation(.tapSelect) { showFocusExposure = true }
             focusExposureSunOffset = 0
             scheduleFocusExposureHide()
@@ -2091,11 +2091,12 @@ struct ContentView: View {
     }
 
 
-    /// 曝光小太阳自动隐藏（拖动续时；拖动中不藏）
+    /// 曝光小太阳自动隐藏（官方式 2.5 秒；拖动续时，
+    /// 拖动中不藏，松手后重新计 2.5 秒）
     private func scheduleFocusExposureHide() {
         focusExposureToken += 1
         let token = focusExposureToken
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
             if focusExposureToken == token,
                focusExposureDragStart == nil {
                 withAnimation(.tapSelect) {
@@ -2116,11 +2117,11 @@ struct ContentView: View {
         let x = point.x + 56 <= width - 20
             ? point.x + 56 : max(point.x - 56, 20)
         return ZStack {
-            // 竖直曝光线：与太阳同 x，上下各伸约 84pt，
-            // 太阳拖动行程 ±72 始终落在线上
+            // 竖直曝光线总长 70pt（爸爸定），太阳拖动
+            // 行程 ±35 始终落在线上
             Rectangle()
                 .fill(Color.sunset.opacity(0.85))
-                .frame(width: 1, height: 168)
+                .frame(width: 1, height: 70)
                 .position(x: x, y: point.y)
                 .allowsHitTesting(false)
             Image(systemName: "sun.max.fill")
@@ -2139,17 +2140,17 @@ struct ContentView: View {
                     }
                     let start = focusExposureDragStart
                         ?? camera.exposureBias
-                    // 上拖变亮、下拖变暗；约 160pt 走满全程
+                    // 上拖变亮、下拖变暗；70pt 走满全程
                     let limits = camera.exposureBiasLimits
                     let span = max(limits.upperBound
                                    - limits.lowerBound, 0.1)
                     let delta = Float(-value.translation.height
-                                      / 160) * span
+                                      / 70) * span
                     camera.setExposureBias(
                         min(max(start + delta, limits.lowerBound),
                             limits.upperBound))
                     focusExposureSunOffset = min(
-                        max(value.translation.height, -72), 72)
+                        max(value.translation.height, -35), 35)
                 }
                 .onEnded { _ in
                     focusExposureDragStart = nil
@@ -2302,28 +2303,55 @@ struct ContentView: View {
             EmptyView()
         } else {
             HStack(spacing: 10) {
-                // 自动微距花朵徽标（官方同款）：生效时出现在
-                // 变焦胶囊左侧，点按手动关闭并抑制自动切入
-                if camera.isMacroActive {
-                    Button {
-                        camera.disableMacroManually()
-                        Haptics.impact(.light)
-                        showToast("微距已关闭")
-                    } label: {
+                // 微距花朵图标常驻变焦胶囊左侧（Fu 2026-12-31）：
+                // 自动微距开启呈日落橙（生效中橙底黑花更醒目），
+                // 自助关闭呈正常配色加斜杠且不再自动触发；
+                // 点按切换开关。后置常驻不随生效状态出现/消失
+                Button {
+                    let enabled = camera.toggleMacroAuto()
+                    Haptics.impact(.light)
+                    showToast(enabled
+                        ? "自动微距已开启"
+                        : "自动微距已关闭，不再自动触发")
+                } label: {
+                    ZStack {
                         Image(systemName: "camera.macro")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(Color.sunset)
-                            .frame(width: 40, height: 40)
-                            .liquidGlassSurface(cornerRadius: 20,
-                                                interactive: true)
+                            .font(.system(size: 17,
+                                          weight: .semibold))
+                            .foregroundStyle(
+                                camera.isMacroActive
+                                    ? AppTheme.onAccent
+                                    : camera.isMacroAutoEnabled
+                                        ? Color.sunset
+                                        : Color.appPrimaryText)
+                        if !camera.isMacroAutoEnabled {
+                            Capsule()
+                                .fill(Color.appPrimaryText)
+                                .frame(width: 22, height: 2)
+                                .rotationEffect(.degrees(-45))
+                        }
                     }
-                    .accessibilityLabel("自动微距已开启，点按关闭")
-                    .transition(.scale.combined(with: .opacity))
+                    .frame(width: 40, height: 40)
+                    .liquidGlassSurface(
+                        cornerRadius: 20,
+                        tint: camera.isMacroActive
+                            ? Color.sunset : nil,
+                        interactive: true)
                 }
+                .accessibilityLabel(camera.isMacroAutoEnabled
+                    ? (camera.isMacroActive
+                        ? "微距生效中，点按关闭自动微距"
+                        : "自动微距已开启，点按关闭")
+                    : "自动微距已关闭，点按开启")
+                .accessibilityAddTraits(
+                    camera.isMacroAutoEnabled
+                        ? [.isButton, .isSelected] : .isButton)
                 backZoomCapsule
             }
             .animation(.spring(response: 0.35, dampingFraction: 0.85),
                        value: camera.isMacroActive)
+            .animation(.spring(response: 0.35, dampingFraction: 0.85),
+                       value: camera.isMacroAutoEnabled)
         }
     }
 
@@ -2558,7 +2586,7 @@ struct ContentView: View {
             } else {
                 Button {
                     if !showControlPanel {
-                        drawerSnapshot = camera.snapshotFrame()
+                        drawerSnapshot = FixedSample.primary == nil ? camera.snapshotFrame() : nil
                         drawerSnapshotToken += 1
                         prewarmStyleThumbnails()
                     }
@@ -2822,7 +2850,7 @@ struct ContentView: View {
     private func openFilmDrawer(palette: Bool = false) {
         // 打开时抓一帧取景画面生成各风格实时缩略图，
         // 并预热/刷新缩略图缓存，首次打开也不空白
-        drawerSnapshot = camera.snapshotFrame()
+        drawerSnapshot = FixedSample.primary == nil ? camera.snapshotFrame() : nil
         drawerSnapshotToken += 1
         prewarmStyleThumbnails()
         drawerShowsPalette = palette
@@ -2864,7 +2892,7 @@ struct ContentView: View {
             }
             .frame(maxHeight: 640)
             .liquidGlassSurface(cornerRadius: GlassRadius.large)
-            .shadow(color: .black.opacity(0.28), radius: 24, y: 8)
+            .shadow(color: .black.opacity(0.20), radius: 14, y: 6)
             .glassMorphID("filmDrawer", in: glassNamespace)
             .padding(.horizontal, 10).padding(.bottom, 8)
         }
@@ -2997,7 +3025,7 @@ struct ContentView: View {
                 }
             }
             .liquidGlassSurface(cornerRadius: GlassRadius.large)
-            .shadow(color: .black.opacity(0.28), radius: 24, y: 8)
+            .shadow(color: .black.opacity(0.20), radius: 14, y: 6)
             .glassMorphID("controlPanel", in: glassNamespace)
             // 预设切换时面板高度/内容平滑过渡（原生/油润 <-> 胶片）
             .animation(glassSpring, value: adj.originalMode)
@@ -4029,6 +4057,11 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
 
         private var drawCount = 0
         private var lastStockID = ""
+        /// 四段计时标签缓存（流畅专项）：模式/风格/
+        /// 热状态不变不逐帧拼字符串，热状态本身已
+        /// 1 秒缓存，标签最多秒级刷新
+        private var timingLabel = ""
+        private var timingLabelKey = ""
         // 性能专项帧统计：呈现帧的 CPU 编码耗时累计，
         // 每 600 帧汇总一行日志（均值>12ms 才写，
         // 正常流畅时零日志），真机定位卡顿档位不靠猜
@@ -4038,6 +4071,20 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
         /// 掩膜混合；overallEV 是全图轻抬（原生贴近视频亮度，
         /// 胶片只给 0.05 防洗色）。预览降采样尺寸下每帧多跑
         /// 4 个小滤镜，GPU 余量内；任一步失败回退原图不崩。
+        /// 增亮固定参数复用（流畅专项）：数值与旧版
+        /// 逐字一致，只免逐帧新建 CIVector/字典分配
+        private static let lumaParams: [String: Any] = [
+            "inputRVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
+            "inputGVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
+            "inputBVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)]
+        private static let maskCurveParams: [String: Any] = [
+            "inputPoint0": CIVector(x: 0, y: 0),
+            "inputPoint1": CIVector(x: 0.55, y: 0),
+            "inputPoint2": CIVector(x: 0.75, y: 0.35),
+            "inputPoint3": CIVector(x: 0.9, y: 0.8),
+            "inputPoint4": CIVector(x: 1, y: 1)]
+
         static func hdrHighlightBoost(_ image: CIImage,
                                       overallEV: Double,
                                       highlightEV: Double,
@@ -4058,18 +4105,9 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             let base = overallEV == 0 ? shouldered : shouldered.applyingFilter(
                 "CIExposureAdjust", parameters: [kCIInputEVKey: overallEV])
             let luminance = base.applyingFilter(
-                "CIColorMatrix", parameters: [
-                    "inputRVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
-                    "inputGVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
-                    "inputBVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
-                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)])
+                "CIColorMatrix", parameters: Self.lumaParams)
             let mask = luminance.applyingFilter(
-                "CIToneCurve", parameters: [
-                    "inputPoint0": CIVector(x: 0, y: 0),
-                    "inputPoint1": CIVector(x: 0.55, y: 0),
-                    "inputPoint2": CIVector(x: 0.75, y: 0.35),
-                    "inputPoint3": CIVector(x: 0.9, y: 0.8),
-                    "inputPoint4": CIVector(x: 1, y: 1)])
+                "CIToneCurve", parameters: Self.maskCurveParams)
             let boosted = base.applyingFilter(
                 "CIExposureAdjust", parameters: [kCIInputEVKey: highlightEV])
             return boosted.applyingFilter(
@@ -4243,17 +4281,22 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
             // 主线程=draw总耗时减前两段（快照/参数/记账）
             if n > 1 {
                 let now = Date().timeIntervalSince1970
-                let label = "\(snap.rawPreview ? "video/raw" : snap.adj.aperture < 15.9 ? "photo-aperture" : "photo")/\(FrameTiming.thermalLabel()) stock=\(currentStock.id)"
-                FrameTiming.record(.filter,
-                    ms: (compositeStart - filterStart) * 1000,
-                    label: label)
-                FrameTiming.record(.composite,
-                    ms: (now - compositeStart) * 1000, label: label)
-                FrameTiming.record(.main,
-                    ms: max(0, (now - drawStart)
+                let modeKey = snap.rawPreview ? "video/raw"
+                    : snap.adj.aperture < 15.9
+                        ? "photo-aperture" : "photo"
+                let key = modeKey + currentStock.id
+                    + FrameTiming.thermalLabel()
+                if key != timingLabelKey {
+                    timingLabelKey = key
+                    timingLabel = "\(modeKey)/\(FrameTiming.thermalLabel()) stock=\(currentStock.id)"
+                }
+                FrameTiming.recordBatch([
+                    (.filter, (compositeStart - filterStart) * 1000),
+                    (.composite, (now - compositeStart) * 1000),
+                    (.main, max(0, (now - drawStart)
                         - (compositeStart - filterStart)
-                        - (now - compositeStart)) * 1000,
-                    label: label)
+                        - (now - compositeStart)) * 1000)],
+                    label: timingLabel)
             }
           }
         }

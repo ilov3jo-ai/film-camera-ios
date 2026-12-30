@@ -105,29 +105,54 @@ enum FrameTiming {
     private static let lock = NSLock()
     private static var buckets: [String: [Stage: [Double]]] = [:]
     private static let flushAt = 300
+    /// 热状态标签 1 秒缓存（流畅专项）：逐帧读
+    /// ProcessInfo 两属性是无谓系统调用，热状态
+    /// 本就秒级变化，缓存不影响分桶口径
+    private static var cachedThermal = "nominal"
+    private static var cachedThermalAt: TimeInterval = 0
 
     static func thermalLabel() -> String {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        if now - cachedThermalAt < 1 {
+            let v = cachedThermal; lock.unlock(); return v
+        }
+        lock.unlock()
+        let v: String
         switch ProcessInfo.processInfo.thermalState {
-        case .fair: return "fair"
-        case .serious: return "serious"
-        case .critical: return "critical"
+        case .fair: v = "fair"
+        case .serious: v = "serious"
+        case .critical: v = "critical"
         default:
-            return ProcessInfo.processInfo
+            v = ProcessInfo.processInfo
                 .isLowPowerModeEnabled ? "lowpower" : "nominal"
         }
+        lock.lock(); cachedThermal = v; cachedThermalAt = now
+        lock.unlock()
+        return v
     }
 
     static func record(_ stage: Stage, ms: Double, label: String) {
-        guard ms.isFinite, ms >= 0 else { return }
+        recordBatch([(stage, ms)], label: label)
+    }
+
+    /// 多段一次加锁原地 append（流畅专项）：旧版每段
+    /// 各加锁 + 整桶字典拷贝，draw 每帧三趟；现一趟
+    /// 锁、字典原地改，样本与汇总口径完全不变
+    static func recordBatch(_ entries: [(Stage, Double)],
+                            label: String) {
         lock.lock()
-        var bucket = buckets[label] ?? [:]
-        var samples = bucket[stage] ?? []
-        samples.append(ms)
-        bucket[stage] = samples
-        let ready = samples.count >= flushAt
-        if ready { buckets[label] = [:] } else { buckets[label] = bucket }
+        var readyBucket: [Stage: [Double]]?
+        for (stage, ms) in entries where ms.isFinite && ms >= 0 {
+            buckets[label, default: [:]][stage, default: []]
+                .append(ms)
+            if buckets[label]?[stage]?.count ?? 0 >= flushAt {
+                readyBucket = buckets[label]
+                buckets[label] = [:]
+            }
+        }
         lock.unlock()
-        if ready { flush(label: label, bucket: bucket) }
+        if let readyBucket { flush(label: label, bucket: readyBucket) }
     }
 
     private static func flush(label: String,

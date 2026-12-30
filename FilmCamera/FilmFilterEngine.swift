@@ -764,10 +764,52 @@ final class FilmProcessor {
 
     /// matte-only 伪 CoC 核（预览/无深度）：主体外 CoC =
     /// strength，前景标记 0（全按背景处理）。
+    /// smoothstep 收紧过渡：matte 半透明边缘（发丝/轮廓
+    /// 外一圈 m≈0.2-0.4）CoC 直接归零附近，不再按
+    /// (1-m) 线性给虚化——那一圈正是边缘光晕的来源。
     static let matteCoCKernel = CIColorKernel(source: """
         kernel vec4 lumenMatteCoC(__sample m, float strength) {
-            float coc = clamp((1.0 - m.r) * strength, 0.0, 1.0);
+            float outside = 1.0 - smoothstep(0.30, 0.70, m.r);
+            float coc = clamp(outside * strength, 0.0, 1.0);
             return vec4(coc, 0.0, clamp(m.r, 0.0, 1.0), 1.0);
+        }
+        """)
+
+    /// 归一化卷积三核（边缘光晕根治）：整图直接模糊会把
+    /// 清晰主体的颜色漫进背景边缘，形成一圈亮/暗光晕。
+    /// 改为每带模糊前按 CoC 剔除比该带更清晰的像素
+    /// （a=0），模糊后除以权重模糊结果，只用同等/更虚
+    /// 的像素填充，主体颜色不再外溢。
+    static let cocPremultiplyKernel = CIColorKernel(source: """
+        kernel vec4 lumenCoCPremultiply(__sample img, __sample c,
+                                        float band) {
+            float a = clamp(c.r * 4.0 - band + 1.0, 0.0, 1.0);
+            a = a * a * (3.0 - 2.0 * a);
+            return vec4(img.rgb * a, 1.0);
+        }
+        """)
+
+    static let cocWeightKernel = CIColorKernel(source: """
+        kernel vec4 lumenCoCWeight(__sample c, float band) {
+            float a = clamp(c.r * 4.0 - band + 1.0, 0.0, 1.0);
+            a = a * a * (3.0 - 2.0 * a);
+            return vec4(a, a, a, 1.0);
+        }
+        """)
+
+    static let cocDivideKernel = CIColorKernel(source: """
+        kernel vec4 lumenCoCDivide(__sample num, __sample den) {
+            float d = max(den.r, 0.001);
+            return vec4(clamp(num.rgb / d, 0.0, 8.0), 1.0);
+        }
+        """)
+
+    /// 主体锐边贴回掩膜：matte 高置信区才贴回原图，
+    /// 半透明发丝区平滑过渡，不硬切。
+    static let matteMaskKernel = CIColorKernel(source: """
+        kernel vec4 lumenMatteMask(__sample m) {
+            float v = smoothstep(0.55, 0.85, m.r);
+            return vec4(v, v, v, 1.0);
         }
         """)
 
@@ -970,9 +1012,11 @@ final class FilmProcessor {
         if !preview, let guided = CIFilter(name: "CIGuidedFilter") {
             guided.setValue(cocField, forKey: kCIInputImageKey)
             guided.setValue(image, forKey: "inputGuideImage")
-            guided.setValue(max(2, maxSide * 0.004),
+            // 半径/epsilon 收紧：旧 0.004/0.02 把 CoC 过渡
+            // 抹宽到轮廓外一圈，边缘虚化带过宽显光晕
+            guided.setValue(max(2, maxSide * 0.0025),
                             forKey: kCIInputRadiusKey)
-            guided.setValue(0.02, forKey: "inputEpsilon")
+            guided.setValue(0.01, forKey: "inputEpsilon")
             if let refined = guided.outputImage {
                 cocField = refined.cropped(to: extent)
             }
@@ -982,8 +1026,8 @@ final class FilmProcessor {
                     kCIInputRadiusKey: max(1, maxSide * 0.002)])
                 .cropped(to: extent)
         }
-        // matte 主体保护：主体内 CoC 压到 10%（引导精修后
-        // 再保险，头发边缘 matte 不全时靠 guided 贴边）
+        // matte 主体保护：主体内 CoC 压到 2%（旧 10% 仍让
+        // 主体边缘吃进一层小半径虚化，轮廓发毛显光晕）
         if let matteImage,
            var matteAligned = alignedToExtent(matteImage, extent) {
             if matteIsEstimated, !preview {
@@ -998,7 +1042,7 @@ final class FilmProcessor {
             }
             let protect = matteAligned.applyingFilter(
                 "CIColorMatrix", parameters: [
-                    "inputRVector": CIVector(x: -0.9, y: 0, z: 0, w: 0),
+                    "inputRVector": CIVector(x: -0.98, y: 0, z: 0, w: 0),
                     "inputGVector": CIVector(x: 0, y: 0, z: 0, w: 0),
                     "inputBVector": CIVector(x: 0, y: 0, z: 0, w: 0),
                     "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
@@ -1039,15 +1083,40 @@ final class FilmProcessor {
                                 max(1, maxSide * 0.0025)])
                         .cropped(to: extent)
                 }
+                // 归一化卷积：band>=1 时模糊源剔除更清晰
+                // 像素再除权重，主体颜色不漫进背景边缘
+                // （光晕根治）；band 0 半径小且全像素参与，
+                // 保持整图模糊省开销。圆盘散景同理处理。
+                let blurName = band == 3
+                    ? "CIDiscBlur" : "CIGaussianBlur"
                 let blurred: CIImage
-                if band == 3 {
-                    blurred = image.clampedToExtent()
-                        .applyingFilter("CIDiscBlur", parameters: [
+                if band >= 1,
+                   let premul = Self.cocPremultiplyKernel?.apply(
+                    extent: extent,
+                    roiCallback: { _, rect in rect },
+                    arguments: [image, cocField,
+                                NSNumber(value: Float(band))]),
+                   let weightImg = Self.cocWeightKernel?.apply(
+                    extent: extent,
+                    roiCallback: { _, rect in rect },
+                    arguments: [cocField,
+                                NSNumber(value: Float(band))]),
+                   let divide = Self.cocDivideKernel {
+                    let num = premul.clampedToExtent()
+                        .applyingFilter(blurName, parameters: [
                             kCIInputRadiusKey: radius])
                         .cropped(to: extent)
+                    let den = weightImg.clampedToExtent()
+                        .applyingFilter(blurName, parameters: [
+                            kCIInputRadiusKey: radius])
+                        .cropped(to: extent)
+                    blurred = divide.apply(
+                        extent: extent,
+                        roiCallback: { _, rect in rect },
+                        arguments: [num, den]) ?? num
                 } else {
                     blurred = image.clampedToExtent()
-                        .applyingFilter("CIGaussianBlur", parameters: [
+                        .applyingFilter(blurName, parameters: [
                             kCIInputRadiusKey: radius])
                         .cropped(to: extent)
                 }
@@ -1056,6 +1125,33 @@ final class FilmProcessor {
                                  kCIInputMaskImageKey: weight])
                     .cropped(to: extent)
             }
+        }
+        // 4) 主体锐边贴回：matte 高置信区恢复原图，虚化
+        // 不再吃进轮廓；掩膜微腐蚀+羽化，贴回边界落在
+        // 主体内侧，不在背景留锐边光晕。预览跳过腐蚀
+        // （逐帧 morphology 重活），只用 smoothstep 掩膜。
+        if let matteImage,
+           let matteAligned = alignedToExtent(matteImage, extent),
+           let maskKernel = Self.matteMaskKernel,
+           var mask = maskKernel.apply(
+            extent: extent,
+            roiCallback: { _, rect in rect },
+            arguments: [matteAligned]) {
+            if !preview {
+                mask = mask.applyingFilter(
+                    "CIMorphologyMinimum", parameters: [
+                        kCIInputRadiusKey:
+                            max(1, maxSide * 0.0012)])
+                    .cropped(to: extent)
+            }
+            mask = mask.clampedToExtent()
+                .applyingFilter("CIGaussianBlur", parameters: [
+                    kCIInputRadiusKey: max(1, maxSide * 0.0006)])
+                .cropped(to: extent)
+            out = image.applyingFilter("CIBlendWithMask",
+                parameters: [kCIInputBackgroundImageKey: out,
+                             kCIInputMaskImageKey: mask])
+                .cropped(to: extent)
         }
         return checkedSize(out, extent: extent, stage: "aperture")
     }
