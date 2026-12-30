@@ -104,6 +104,12 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var hasUltraWide = false
     /// 当前是否在用超广角镜头（.5）
     @Published var isUltraWideActive = false
+    /// 自动微距生效中（Fu 2026-12-31）：主摄对焦到最近限位
+    /// 仍合不上焦（主体太近）时自动切超广角镜头并裁切到
+    /// 当前显示倍率（1× 构图不变，超广角最近对焦约 2cm），
+    /// 与官方自动微距同原理；主体远离自动切回主摄。
+    /// UI 据此在变焦胶囊旁显示花朵徽标，点徽标手动关闭。
+    @Published var isMacroActive = false
     /// 当前拍摄画幅（宽/高），UI 顶栏画幅图标设置，拍后编辑页
     /// 据此裁切。主线程写、会话/Live 队列读，锁保护（P0）。
     var captureAspectStorage: CGFloat? = 3.0 / 4.0
@@ -345,6 +351,17 @@ final class CameraManager: NSObject, ObservableObject {
     var currentPosition: AVCaptureDevice.Position = .back
     /// 超广角激活状态的会话队列副本（帧/变焦回调里读取，避免跨线程读 @Published）
     var currentUltraWide = false
+    /// 自动微距会话队列状态：生效标志/手动关闭后的抑制
+    /// （主体远离后解除，不跟用户抢）/近远判定连续采样数/
+    /// 生效时刻（切入后 1.5 秒宽限，防对焦未稳误退）
+    var macroActive = false
+    var macroSuppressed = false
+    var macroNearSamples = 0
+    var macroFarSamples = 0
+    var macroEngagedAt: TimeInterval = 0
+    var queueHasUltraWide = false
+    /// 微距判定采样节流（帧队列独占，0.2 秒一次）
+    var lastMacroSampleTime: Double = 0
     /// 最近一帧（供风格抽屉生成实时缩略图），帧回调线程写、主线程读，加锁
     let frameLock = NSLock()
     var lastFrame: CIImage?
@@ -837,6 +854,7 @@ final class CameraManager: NSObject, ObservableObject {
         self.device = device
         BootLog.write("configure: input added \(device.localizedName)")
         let ultraWide = Self.device(type: .builtInUltraWideCamera, position: .back) != nil
+        queueHasUltraWide = ultraWide
         DispatchQueue.main.async { self.hasUltraWide = ultraWide }
 
         videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String:
@@ -1673,6 +1691,7 @@ final class CameraManager: NSObject, ObservableObject {
         if Thread.isMainThread {
             position = optimisticPosition
             isUltraWideActive = false
+            isMacroActive = false
             pendingZoomPublish?.cancel(); pendingZoomPublish = nil
             lastZoomPublishAt = Date().timeIntervalSince1970
             zoom = 1.0
@@ -1697,10 +1716,15 @@ final class CameraManager: NSObject, ObservableObject {
                 return
             }
             self.currentUltraWide = false
+            self.macroActive = false
+            self.macroSuppressed = false
+            self.macroNearSamples = 0
+            self.macroFarSamples = 0
             self.lastZoomApplied = 0
             DispatchQueue.main.async {
                 self.position = newPosition
                 self.isUltraWideActive = false
+                self.isMacroActive = false
                 self.zoom = 1.0
             }
             if newPosition == .front {
@@ -1760,6 +1784,141 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+
+    // MARK: 自动微距（官方同原理：近摄切超广角裁切）
+
+    /// 微距判定（会话队列，帧回调 0.2 秒采样派发）：
+    /// lensPosition 0=最近对焦限位、1=无限远。主摄在
+    /// 1× 附近持续顶到最近限位（<=0.05 连续 3 次约
+    /// 0.6 秒）说明主体近于主摄最近对焦距离，切超广角
+    /// 微距；微距中 lensPosition 持续 >=0.6（主体远离
+    /// 约 5 次 1 秒）切回主摄。迟滞+宽限防来回跳。
+    /// 录制中/AEAF 锁定/纯视频/前置不自动切换；手动
+    /// 关闭后抑制到主体远离（lensPosition>=0.35）解除。
+    func checkMacro(lensPosition: Float,
+                    deviceType: AVCaptureDevice.DeviceType) {
+        guard isConfigured, queueHasUltraWide,
+              currentPosition == .back, !isSwitchingLens,
+              !movieOutput.isRecording, !queueAeAfLocked
+        else { return }
+        // 纯视频不保留微距（录制管线不换镜头）；Live/照片可
+        if queueVideoMode, !queueLiveMode {
+            if macroActive { exitMacro(suppress: false) }
+            return
+        }
+        if macroActive {
+            guard deviceType == .builtInUltraWideCamera,
+                  Date().timeIntervalSince1970 - macroEngagedAt > 1.5
+            else { return }
+            if lensPosition >= 0.6 {
+                macroFarSamples += 1
+                if macroFarSamples >= 5 { exitMacro(suppress: false) }
+            } else {
+                macroFarSamples = 0
+            }
+            return
+        }
+        if macroSuppressed {
+            if lensPosition >= 0.35 { macroSuppressed = false }
+            macroNearSamples = 0
+            return
+        }
+        guard deviceType == .builtInWideAngleCamera,
+              !currentUltraWide,
+              queueDisplayZoom >= 0.8, queueDisplayZoom <= 1.6
+        else { macroNearSamples = 0; return }
+        if lensPosition <= 0.05 {
+            macroNearSamples += 1
+            if macroNearSamples >= 3 { engageMacro() }
+        } else {
+            macroNearSamples = 0
+        }
+    }
+
+    /// 切入微距（会话队列）：换超广角输入，变焦系数设为
+    /// 显示倍率/0.5 使构图与切入前一致（1× 时系数 2）；
+    /// isUltraWideActive 保持 false，变焦胶囊仍停在 1×，
+    /// 只亮花朵徽标，与官方表现一致。
+    func engageMacro() {
+        guard !macroActive, !isSwitchingLens,
+              let uw = Self.device(type: .builtInUltraWideCamera,
+                                   position: .back)
+        else { return }
+        isSwitchingLens = true
+        defer { isSwitchingLens = false }
+        let display = queueDisplayZoom
+        guard replaceInput(with: uw, position: .back) else {
+            macroNearSamples = 0
+            return
+        }
+        currentUltraWide = true
+        macroActive = true
+        macroNearSamples = 0
+        macroFarSamples = 0
+        macroEngagedAt = Date().timeIntervalSince1970
+        applyMacroZoomFactor(display: display)
+        configureContinuousFocus(uw)
+        let tier = PhotoResolution(
+            rawValue: min(queueResolution.rawValue,
+                          PhotoResolution.mp24.rawValue))
+            ?? queueResolution
+        DispatchQueue.main.async {
+            self.isMacroActive = true
+            self.displayResolution = tier
+        }
+        BootLog.write("macro engaged display=\(display)")
+    }
+
+    /// 退出微距（会话队列）：换回主摄，显示倍率不变；
+    /// suppress=true 为手动关闭，主体远离前不再自动切入。
+    func exitMacro(suppress: Bool) {
+        guard macroActive, !isSwitchingLens else { return }
+        isSwitchingLens = true
+        defer { isSwitchingLens = false }
+        let display = queueDisplayZoom
+        guard let wide = Self.bestDevice(position: .back),
+              replaceInput(with: wide, position: .back) else {
+            macroFarSamples = 0
+            return
+        }
+        currentUltraWide = false
+        macroActive = false
+        macroSuppressed = suppress
+        macroNearSamples = 0
+        macroFarSamples = 0
+        applyMacroZoomFactor(display: display)
+        configureContinuousFocus(wide)
+        DispatchQueue.main.async {
+            self.isMacroActive = false
+            self.displayResolution = self.resolution
+        }
+        BootLog.write("macro exited suppress=\(suppress) display=\(display)")
+    }
+
+    /// 微距切入/退出后按显示倍率设物理变焦系数（会话队列）：
+    /// 超广角系数=显示/0.5，主摄系数=显示；同步记账防
+    /// setZoom 的 0.01 合并把后续同值请求吞掉。
+    func applyMacroZoomFactor(display: CGFloat) {
+        guard let device else { return }
+        let factor = currentUltraWide ? display / 0.5 : display
+        let clamped = min(max(factor, 1.0),
+                          min(device.activeFormat.videoMaxZoomFactor, 10))
+        do {
+            try device.lockForConfiguration()
+            device.videoZoomFactor = clamped
+            device.unlockForConfiguration()
+        } catch {}
+        lastZoomApplied = clamped
+        queueDisplayZoom = currentUltraWide ? clamped * 0.5 : clamped
+        publishZoom(queueDisplayZoom)
+    }
+
+    /// 手动关闭微距（点花朵徽标）：切回主摄并抑制自动
+    /// 切入，主体远离后自动解除抑制，与官方点按关闭一致。
+    func disableMacroManually() {
+        sessionQueue.async { self.exitMacro(suppress: true) }
+    }
+
     /// 按显示倍率变焦（变焦胶囊 .5/1×/2/5 与捏合共用，原生手感）：
     /// <.8 切超广角镜头，>=.8 切回主摄再变焦；无超广角时最低 1×。
     /// 镜头切换中丢弃重复请求，防捏合反复重配卡顿/闪退。
@@ -1767,6 +1926,41 @@ final class CameraManager: NSObject, ObservableObject {
                         optimisticZoom: Bool = true) {
         guard state == .running else { return }
         let clampedTarget = min(max(target, hasUltraWide && position == .back ? 0.5 : 1.0), 10)
+        // 微距中手动变焦衔接：捏合（optimisticZoom=false）
+        // 在 0.8–2× 内留在超广角上裁切变焦不退出微距；
+        // 点按档位/捏合超出则退出微距并抑制自动切入，
+        // .5 档直接转普通超广角不换镜头。
+        if isMacroActive {
+            if !optimisticZoom, clampedTarget >= 0.8,
+               clampedTarget <= 2 {
+                setZoom(clampedTarget / 0.5)
+                return
+            }
+            if clampedTarget < 0.8 {
+                isMacroActive = false
+                isUltraWideActive = true
+                pendingZoomPublish?.cancel(); pendingZoomPublish = nil
+                lastZoomPublishAt = Date().timeIntervalSince1970
+                zoom = clampedTarget
+                sessionQueue.async {
+                    self.macroActive = false
+                    self.macroSuppressed = true
+                }
+                setZoom(clampedTarget / 0.5)
+                return
+            }
+            isMacroActive = false
+            pendingZoomPublish?.cancel(); pendingZoomPublish = nil
+            lastZoomPublishAt = Date().timeIntervalSince1970
+            zoom = clampedTarget
+            displayResolution = resolution
+            sessionQueue.async {
+                self.exitMacro(suppress: true)
+                // exitMacro 按旧显示倍率恢复系数，随后补设目标
+                self.setZoom(clampedTarget)
+            }
+            return
+        }
         let wantUltraWide = clampedTarget < 0.8 && position == .back && hasUltraWide
         let wasUltraWide = isUltraWideActive
         // 录制中禁换物理镜头（样本尺寸突变会让 writer/
@@ -2504,6 +2698,21 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
         // 与油润暗光提示；变化 <5% 不发布防 UI 抖动
         let sampleTime = CMSampleBufferGetPresentationTimeStamp(
             sampleBuffer).seconds
+        // 自动微距采样：0.2 秒读一次 lensPosition 派发会话
+        // 队列判定（不在帧队列读 queue* 状态）；纯视频帧
+        // 回调提前返回前也要采，微距退出靠它触发
+        if sampleTime - lastMacroSampleTime >= 0.2
+            || sampleTime < lastMacroSampleTime {
+            lastMacroSampleTime = sampleTime
+            if let device {
+                let lensPosition = device.lensPosition
+                let deviceType = device.deviceType
+                sessionQueue.async {
+                    self.checkMacro(lensPosition: lensPosition,
+                                    deviceType: deviceType)
+                }
+            }
+        }
         if sampleTime - lastISOSampleTime >= 1
             || sampleTime < lastISOSampleTime {
             lastISOSampleTime = sampleTime

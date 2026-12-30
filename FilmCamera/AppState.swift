@@ -199,7 +199,11 @@ enum Haptics {
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastLivePlayAt > 0.15 else { return }
         lastLivePlayAt = now
-        engineTransient(intensity: 0.9, sharpness: 0.6)
+        // 单次 medium（Fu 2026-12-31：相册长按感觉震
+        // 三次——旧版引擎瞬态+medium 两路叠加，松手
+        // stopLive 再补一记 light）。只留这一记，与
+        // 拍照快门同 generator、同 intensity
+        mediumGenerator.prepare()
         mediumGenerator.impactOccurred(intensity: 1.0)
         mediumGenerator.prepare()
     }

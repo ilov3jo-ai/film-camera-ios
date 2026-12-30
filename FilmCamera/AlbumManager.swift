@@ -2387,7 +2387,8 @@ private struct PhotoViewerPage: View, Equatable {
     /// player 保留预载不销毁，播放层随 livePlaying
     /// 撤下，静图手势/分页/下滑立即恢复
     private func stopLive() {
-        if livePlaying { Haptics.impact(.light) }
+        // 松手/播完不震（Fu 2026-12-31：长按全程只
+        // 开始播时震一次，旧版这里补的 light 是第三记）
         withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { liveScale = 1 }
         liveHolding = false
         livePlayer?.pause()

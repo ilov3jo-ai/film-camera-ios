@@ -185,11 +185,68 @@ struct ContentView: View {
     private var glassSpring: Animation { .panelSpring }
 
     var body: some View {
-        observedView
+        cameraControlView
             // 全 App 点选按压反馈统一（选中态过渡见 Animation.tapSelect）
             .buttonStyle(TapPressButtonStyle())
             // 外观（跟随系统/浅色/深色）全 App 生效，设置页可改
             .appAppearance()
+    }
+
+    /// 相机控制键（iPhone 16 机身侧键，iOS 18+ 系统接口
+    /// onCameraCaptureEvent）：按下即走与屏幕快门完全同一
+    /// 套动作——照片拍、Live 拍 Live、视频开始/停止录制、
+    /// 定时倒计时中按下取消。相册/设置/编辑/引导打开时
+    /// 禁用，不在非取景界面误拍；相机未运行/切分辨率中
+    /// 与屏幕快门同样的禁用条件。旧系统无此键直接透传。
+    @ViewBuilder
+    private var cameraControlView: some View {
+        if #available(iOS 18.0, *) {
+            observedView
+                .onCameraCaptureEvent(
+                    isEnabled: camera.state == .running
+                        && !camera.isSwitchingResolution
+                        && !showAlbum && !showSettings
+                        && editingCapture == nil && !showGuide
+                ) { event in
+                    switch event.phase {
+                    case .began:
+                        // 按下即拍（官方相机手感），快门下沉
+                        // 动效与震动同屏幕快门 touch down
+                        shutterPressed = true
+                        if captureMode == .live {
+                            Haptics.livePress()
+                        } else {
+                            Haptics.impact(.medium)
+                        }
+                        fireShutter()
+                    case .ended, .cancelled:
+                        shutterPressed = false
+                    @unknown default:
+                        shutterPressed = false
+                    }
+                }
+        } else {
+            observedView
+        }
+    }
+
+    /// 快门动作唯一入口：屏幕大快门与相机控制键共用，
+    /// 模式分发/定时逻辑只此一份，不各写一套走偏。
+    private func fireShutter() {
+        if captureMode == .live {
+            // 点按即拍 Live（Fu 定版）
+            camera.captureLivePhoto()
+        } else if captureMode == .video {
+            camera.toggleRecording()
+        } else if countdownRemaining != nil {
+            // 倒计时中再点快门 = 取消定时
+            cancelCountdown()
+            showToast("定时已取消")
+        } else if timerSeconds > 0 {
+            startCountdown()
+        } else {
+            camera.capturePhoto()
+        }
     }
 
     /// 修饰符链拆分（避免编译器类型检查超时）：每段不超过约 6 个修饰符。
@@ -2180,7 +2237,9 @@ struct ContentView: View {
     /// 点按或横滑选档，最右「关」返回默认，双击面板亦关。
     /// 预览实时虚化（Vision 掩膜），成片真实深度。
     private var apertureOverlay: some View {
-        let segment: CGFloat = 40
+        // Fu 反馈整条太长：每段 40→36，八段等宽，
+        // 总宽 328→296，数字中心间距仍严格均匀
+        let segment: CGFloat = 36
         let pad: CGFloat = 4
         let stops = Self.apertureStops
         let selectedIndex = stops.firstIndex {
@@ -2242,7 +2301,29 @@ struct ContentView: View {
             // 前置不用 1× 胶囊：扩/收视野+旋转取景框双钮在取景内
             EmptyView()
         } else {
-            backZoomCapsule
+            HStack(spacing: 10) {
+                // 自动微距花朵徽标（官方同款）：生效时出现在
+                // 变焦胶囊左侧，点按手动关闭并抑制自动切入
+                if camera.isMacroActive {
+                    Button {
+                        camera.disableMacroManually()
+                        Haptics.impact(.light)
+                        showToast("微距已关闭")
+                    } label: {
+                        Image(systemName: "camera.macro")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(Color.sunset)
+                            .frame(width: 40, height: 40)
+                            .liquidGlassSurface(cornerRadius: 20,
+                                                interactive: true)
+                    }
+                    .accessibilityLabel("自动微距已开启，点按关闭")
+                    .transition(.scale.combined(with: .opacity))
+                }
+                backZoomCapsule
+            }
+            .animation(.spring(response: 0.35, dampingFraction: 0.85),
+                       value: camera.isMacroActive)
         }
     }
 
@@ -2413,23 +2494,10 @@ struct ContentView: View {
             Spacer()
             // 大快门：照片=白圆，视频=红圆录制键（录制中变方块）
             Button {
-                if captureMode == .live {
-                    // 点按即拍 Live（Fu 定版）：松手触发，
-                    // 按下动效/震动由下方 PressReporting 保留
-                    camera.captureLivePhoto()
-                } else if captureMode == .video {
-                    camera.toggleRecording()
-                } else if countdownRemaining != nil {
-                    // 倒计时中再点快门 = 取消定时
-                    cancelCountdown()
-                    showToast("定时已取消")
-                } else if timerSeconds > 0 {
-                    startCountdown()
-                } else {
-                    camera.capturePhoto()
-                }
-                // 震动改 touch down 触发（续批四十九），
-                // 松手动作不再重复震
+                // 与相机控制键共用 fireShutter（松手触发；
+                // 按下动效/震动由下方 PressReporting 保留，
+                // 震动 touch down 触发，松手不再重复震）
+                fireShutter()
             } label: {
                 // 原生式快门：完整外圈环 + 内圆，不用液态玻璃（会缺一块/变形）
                 ZStack {

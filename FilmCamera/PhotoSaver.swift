@@ -12,13 +12,48 @@ enum PhotoSaver {
     private static let counterLock = NSLock()
     private static let counterKey = "photoFilenameCounter"
 
-    /// 下一个原生风格文件名基名，如 IMG_0001。序号存 UserDefaults，
-    /// 每次保存递增；超过 9999 继续 IMG_10000，不回绕重名。
+    /// 下一个原生风格文件名基名，如 IMG_0001。延续系统相册
+    /// 数量（Fu 2026-12-31）：每次取号前扫系统相册最近
+    /// 100 张的 IMG_XXXX 原文件名，取系统最大值与本地计数器
+    /// 的较大者 +1，系统相机拍到 IMG_5231 后本 App 下一张
+    /// 就是 IMG_5232，不再从 IMG_0001 独立计数。本地计数器
+    /// 仍持久化兜底（无相册权限/受限授权扫不到时不回退重名）；
+    /// 超过 9999 继续 IMG_10000，不回绕。系统已删掉的最大号
+    /// 无法得知（私有计数器不可读），那种情况下可能复用已删
+    /// 序号，与系统自身删后行为一致，不影响现有照片。
     static func nextBaseFilename() -> String {
         counterLock.lock(); defer { counterLock.unlock() }
-        let next = UserDefaults.standard.integer(forKey: counterKey) + 1
+        let local = UserDefaults.standard.integer(forKey: counterKey)
+        let next = max(local, systemMaxFilenameNumber()) + 1
         UserDefaults.standard.set(next, forKey: counterKey)
         return String(format: "IMG_%04d", next)
+    }
+
+    /// 系统相册最近照片 IMG_XXXX 的最大序号；无权限返回 0。
+    /// 只扫最近 100 张（按创建时间倒序）：系统计数器单调
+    /// 递增，最大值必在最近照片里，全库扫描在万张相册上
+    /// 每次保存都跑太贵。PHAssetResource 读原文件名不下
+    /// 载数据，100 张量级毫秒级。
+    private static func systemMaxFilenameNumber() -> Int {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return 0 }
+        let options = PHFetchOptions()
+        options.sortDescriptors = [
+            NSSortDescriptor(key: "creationDate", ascending: false)]
+        options.fetchLimit = 100
+        let assets = PHAsset.fetchAssets(with: options)
+        var maxNumber = 0
+        assets.enumerateObjects { asset, _, _ in
+            for resource in PHAssetResource.assetResources(for: asset) {
+                let name = resource.originalFilename.uppercased()
+                guard name.hasPrefix("IMG_") else { continue }
+                let digits = name.dropFirst(4).prefix { $0.isNumber }
+                if let number = Int(digits), number > maxNumber {
+                    maxNumber = number
+                }
+            }
+        }
+        return maxNumber
     }
 
     /// 给配对视频写 content identifier（透传导出不重编码画面）；
