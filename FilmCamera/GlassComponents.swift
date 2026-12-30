@@ -1214,7 +1214,7 @@ struct StyleThumbnailStrip: View, Equatable {
         // 编辑页也带 LUT 身份：LUT 后到必重生成（旧版不带，
         // 无 LUT 版/失败版被 key 钉死不再重试=灰格）
         let cubeKey = cubeCache.values.reduce(0) { $0 ^ $1.id.hashValue }
-        return precache ? "precache-\(refreshToken)-\(baseKey)-" + cubeKey
+        return precache ? "precache-\(refreshToken)-\(baseKey)-" + "\(cubeKey)"
             : "\(refreshToken)-\(baseKey)-\(cubeKey)-\(Int(adj.paletteTone))-\(Int(adj.paletteColor))"
     }
 
