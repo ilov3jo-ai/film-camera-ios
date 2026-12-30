@@ -729,12 +729,12 @@ struct AlbumView: View {
                     .frame(maxWidth: 340)
                     .liquidGlass(cornerRadius: GlassRadius.small,
                                  clearGlass: true)
-                    .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
+                    .shadow(color: .black.opacity(0.22), radius: 10, y: 5)
                     .padding(.horizontal, 20)
                     // 底栏高约 72（含上下边距），卡片底边
                     // 再抬 24 间距，完整露在底栏上方
                     .padding(.bottom, 96)
-                    .transition(.scale(scale: 0.92, anchor: .bottom)
+                    .transition(.scale(scale: 0.95, anchor: .bottom)
                         .combined(with: .opacity))
                 }
             }
@@ -1654,13 +1654,13 @@ private struct PhotoViewerView: View {
                     .frame(width: 264)
                     .liquidGlass(cornerRadius: GlassRadius.small,
                                  clearGlass: true)
-                    .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
+                    .shadow(color: .black.opacity(0.22), radius: 10, y: 5)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
                        alignment: .topTrailing)
                 .padding(.top, 69)
                 .padding(.trailing, 18)
-                .transition(.scale(scale: 0.92, anchor: .topTrailing)
+                .transition(.scale(scale: 0.95, anchor: .topTrailing)
                     .combined(with: .opacity))
                 .zIndex(5)
             }
@@ -1921,7 +1921,7 @@ private struct PhotoViewerView: View {
                 if value.translation.height > 50 { showInfo = false }
             })
         }
-        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .transition(.panelRise)
     }
 
     private func infoBadge(_ title: String, icon: String) -> some View {

@@ -119,9 +119,11 @@ extension Animation {
     static var tapSelect: Animation {
         .spring(response: 0.26, dampingFraction: 0.88)
     }
-    /// 面板/菜单呼出收起（与玻璃形变同一节奏）
+    /// 面板/菜单呼出收起（与玻璃形变同一节奏）：
+    /// 响应略快、阻尼略高，大面积 clear 玻璃少过冲
+    /// 回摆，落定干脆且少几帧折射合成（弹窗流畅批）
     static var panelSpring: Animation {
-        .spring(response: 0.34, dampingFraction: 0.86)
+        .spring(response: 0.32, dampingFraction: 0.90)
     }
     /// 整页呈现（相册/编辑/设置/样片）：系统呈现动画之上再叠一层
     /// 淡入+轻微上浮落定，页面内容不再硬切出现
@@ -133,11 +135,21 @@ extension Animation {
 /// 全 App 统一的出现/消失过渡（面板/菜单/浮层共用，不再各写各的）：
 /// 底部面板上浮、顶栏菜单下坠展开、居中浮层淡入缩放。
 extension AnyTransition {
-    /// 底部面板（胶片抽屉/六点面板）：自底部上浮 + 淡入
+    /// 底部面板（胶片抽屉/六点面板/信息卡）：短距上浮
+    /// + 淡入。不再 move(edge:.bottom) 整高行程——大
+    /// 面板要走几百 pt 才落定，体感拖沓且 clear 玻璃
+    /// 全程折射合成；36pt 上浮配合弹簧已有升起感。
     static var panelRise: AnyTransition {
         .asymmetric(
-            insertion: .move(edge: .bottom).combined(with: .opacity),
-            removal: .move(edge: .bottom).combined(with: .opacity))
+            insertion: .offset(y: 36).combined(with: .opacity),
+            removal: .offset(y: 28).combined(with: .opacity))
+    }
+    /// 面板内内容切换（页签/调色板/展开区）：更短的
+    /// 14pt 上浮 + 淡入，不再整高 move 抢面板动画
+    static var contentRise: AnyTransition {
+        .asymmetric(
+            insertion: .offset(y: 14).combined(with: .opacity),
+            removal: .offset(y: 10).combined(with: .opacity))
     }
     /// 顶栏二级菜单（续批七十）：自按钮下方区域粘性弹出——
     /// 以卡片顶边为锚弹性展开（像从下方粘出来），与按钮
@@ -146,12 +158,14 @@ extension AnyTransition {
         .asymmetric(
             // 不带负向偏移（续批七十三）：旧版入场上移 4pt
             // 吃掉与按钮的 10-12pt 空隙，体感黏按钮
-            insertion: .scale(scale: 0.88, anchor: .top).combined(with: .opacity),
-            removal: .scale(scale: 0.94, anchor: .top).combined(with: .opacity))
+            // 缩放幅度收小（0.88->0.94）：clear 玻璃大
+            // 缩放时文字重栅格化发糊/掉帧，小缩放更顺
+            insertion: .scale(scale: 0.94, anchor: .top).combined(with: .opacity),
+            removal: .scale(scale: 0.97, anchor: .top).combined(with: .opacity))
     }
     /// 居中浮层（引导/倒计时）：淡入 + 轻缩放
     static var fadeScale: AnyTransition {
-        .scale(scale: 0.94).combined(with: .opacity)
+        .scale(scale: 0.97).combined(with: .opacity)
     }
 }
 
@@ -1758,7 +1772,7 @@ struct CameraSampleSheet: View {
                 }
             }
         }
-        .transition(.opacity.combined(with: .move(edge: .top)))
+        .transition(.opacity.combined(with: .offset(y: -10)))
     }
 
     /// 风格横滑条：当前相机全部风格可达（阵容跟随 FilmStock，
@@ -1816,7 +1830,7 @@ struct CameraSampleSheet: View {
                 }
             }
         }
-        .transition(.opacity.combined(with: .move(edge: .top)))
+        .transition(.opacity.combined(with: .offset(y: -10)))
     }
 
     /// 效果渲染：原生 = 原片 + 锐化；油润 = 原片无锐化；

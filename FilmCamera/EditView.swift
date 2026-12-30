@@ -413,8 +413,7 @@ struct EditView: View {
                             withAnimation(.tapSelect) { showsPalette = false }
                         }
                     })
-                    .transition(.opacity.combined(
-                        with: .move(edge: .bottom)))
+                    .transition(.contentRise)
             } else {
                 ScrollView(showsIndicators: true) {
                     panelContent
@@ -422,8 +421,7 @@ struct EditView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
                         .id(panelTab)
-                        .transition(.opacity.combined(
-                            with: .move(edge: .bottom)))
+                        .transition(.contentRise)
                 }
                 .frame(height: height)
             }

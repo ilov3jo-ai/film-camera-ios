@@ -462,6 +462,13 @@ struct ContentView: View {
                         // 层级淡化：一级菜单（顶栏/底部）被二级面板压住时淡化
                         AnyView(topBar)
                             .opacity(showFilmDrawer || showControlPanel || showGuide ? 0.3 : 1)
+                            // 淡化动画只挂顶栏自身，不挂整个
+                            // VStack——旧版整棵动画会连带取景
+                            // 预览逐帧重布局，弹窗升起掉帧
+                            .animation(glassSpring,
+                                       value: showFilmDrawer
+                                           || showControlPanel
+                                           || showGuide)
                             .allowsHitTesting(!(showFilmDrawer || showControlPanel || showGuide))
                         AnyView(preview(width: geo.size.width,
                                 height: max(240, geo.size.height - 58 - 156)))
@@ -474,38 +481,41 @@ struct ContentView: View {
                             AnyView(bottomControls)
                         }
                     }
-                    .animation(glassSpring, value: anyPanelOpen)
                 }
 
+                // 显隐动画作用域只收在浮层子树：旧版挂根
+                // 视图时弹窗一开，取景/顶栏/底栏的布局与
+                // 透明度变化全被同一弹簧逐帧动画，掉帧源
                 panelOverlays
+                    .animation(glassSpring, value: topMenu)
+                    .animation(glassSpring, value: showFilmDrawer)
+                    .animation(glassSpring, value: showControlPanel)
+                    .animation(glassSpring, value: showGuide)
                 // 浮层层级审计：面板 5/6、顶栏菜单 7、引导 10；
                 // 倒计时/提示/错误条恒在面板之上不被压住（8/9）
                 countdownOverlay.zIndex(8)
                 toastOverlay.zIndex(9)
+                    .animation(glassSpring, value: toast)
                 errorBanner.zIndex(9)
+                    .animation(glassSpring, value: camera.errorMessage)
         }
         // 续批四十八：触发钮（顶栏/六点）与二级菜单/抽屉/面板
         // 同一 GlassEffectContainer 作用域，morph 融合不断；
         // 取景/快门/缩略图不套 glassEffect，容器不给它们加玻璃。
         // 内层变焦/模式胶囊自有容器为其子作用域（单滑块融合）。
         .liquidGlassContainer(spacing: 8)
-        // 面板/菜单/浮层显隐统一弹簧：即使个别状态改动没包
-        // withAnimation（如 Live 关闭时顺手收防抖菜单、点齿轮
-        // 收菜单），过渡也不硬切
-        .animation(glassSpring, value: topMenu)
-        .animation(glassSpring, value: showFilmDrawer)
-        .animation(glassSpring, value: showControlPanel)
-        .animation(glassSpring, value: showAperture)
-        .animation(glassSpring, value: showGuide)
-        .animation(glassSpring, value: toast)
-        .animation(glassSpring, value: camera.errorMessage)
+        // 面板/菜单显隐弹簧作用域已收进浮层子树（见
+        // panelOverlays），根视图不再挂全场景动画；
+        // 各开关入口本就包 withAnimation(glassSpring)
         .environment(\.colorScheme, .dark)
     }
 
     @ViewBuilder private var panelOverlays: some View {
         if let topMenu {
+            // 过渡只留卡片自身一层（topMenuPanel 内）：
+            // 旧版外层整屏 ZStack 再叠一层 menuDrop，
+            // 缩放/透明度双倍叠加（0.88^2），动效发闷
             AnyView(topMenuPanel(topMenu))
-                .transition(.menuDrop)
                 .zIndex(7)
         }
 
@@ -540,7 +550,7 @@ struct ContentView: View {
                     .padding(.top, 64)
                 Spacer()
             }
-            .transition(.move(edge: .top).combined(with: .opacity))
+            .transition(.offset(y: -18).combined(with: .opacity))
             .allowsHitTesting(false)
         }
     }
@@ -563,7 +573,7 @@ struct ContentView: View {
                 .padding(.horizontal, 20).padding(.top, 70)
                 Spacer()
             }
-            .transition(.move(edge: .top).combined(with: .opacity))
+            .transition(.offset(y: -18).combined(with: .opacity))
         }
     }
 
@@ -1249,7 +1259,7 @@ struct ContentView: View {
         .padding(18)
         .frame(width: menu.cardWidth)
         .liquidGlassSurface(cornerRadius: GlassRadius.large)
-        .shadow(color: .black.opacity(0.20), radius: 14, y: 6)
+        .shadow(color: .black.opacity(0.16), radius: 10, y: 5)
         // 续批七十：不挂 morphID，菜单与顶栏按钮不连体融合
         .contentShape(RoundedRectangle(cornerRadius: GlassRadius.large, style: .continuous))
         .onTapGesture {}
@@ -2007,7 +2017,8 @@ struct ContentView: View {
             }
             if showAperture && camera.state == .running {
                 apertureOverlay
-                    .transition(.opacity)
+                    .transition(.fadeScale)
+                    .animation(glassSpring, value: showAperture)
             }
             if showFocusExposure, let focusPoint,
                camera.state == .running, captureMode == .photo {
@@ -2941,7 +2952,7 @@ struct ContentView: View {
             }
             .frame(maxHeight: 640)
             .liquidGlassSurface(cornerRadius: GlassRadius.large)
-            .shadow(color: .black.opacity(0.20), radius: 14, y: 6)
+            .shadow(color: .black.opacity(0.16), radius: 10, y: 5)
             .glassMorphID("filmDrawer", in: glassNamespace)
             .padding(.horizontal, 10).padding(.bottom, 8)
         }
@@ -2991,7 +3002,7 @@ struct ContentView: View {
         } else if drawerShowsPalette {
             // 自定义二维调色板，取景实时预览
             PalettePadView(adj: $adj).equatable()
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                .transition(.contentRise)
         } else {
             VStack(spacing: 14) {
                 StyleThumbnailStrip(
@@ -3013,7 +3024,7 @@ struct ContentView: View {
                         .frame(width: 36, alignment: .trailing)
                 }
             }
-            .transition(.opacity.combined(with: .move(edge: .bottom)))
+            .transition(.contentRise)
         }
     }
 
@@ -3074,7 +3085,7 @@ struct ContentView: View {
                 }
             }
             .liquidGlassSurface(cornerRadius: GlassRadius.large)
-            .shadow(color: .black.opacity(0.20), radius: 14, y: 6)
+            .shadow(color: .black.opacity(0.16), radius: 10, y: 5)
             .glassMorphID("controlPanel", in: glassNamespace)
             // 预设切换时面板高度/内容平滑过渡（原生/油润 <-> 胶片）
             .animation(glassSpring, value: adj.originalMode)
@@ -3160,12 +3171,12 @@ struct ContentView: View {
                     // 大空面板；取消恢复进入前调色板值并回
                     // 紧凑小面板，完成保留并回紧凑小面板
                     AnyView(controlPaletteBody)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .transition(.contentRise)
                 } else if adj.originalMode {
                     // 原生/油润预设只留最少项（锐化），防抖/HDR/Live/
                     // 像素/画幅都在主界面顶部调整，不重复堆选项
                     AnyView(originalPanel)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .transition(.contentRise)
                 } else {
                     // 机型栏在最上，先选机型再看预览/调参数
                     AnyView(cameraStripSection)
@@ -3179,7 +3190,7 @@ struct ContentView: View {
                         // （强度/质感/画质/画幅/导入），
                         // 外层滚动，下拉把手收回紧凑
                         AnyView(controlPanelBody)
-                            .transition(.opacity.combined(with: .move(edge: .bottom)))
+                            .transition(.contentRise)
                     }
                 }
 
