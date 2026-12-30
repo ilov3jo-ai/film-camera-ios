@@ -104,17 +104,32 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var hasUltraWide = false
     /// 当前是否在用超广角镜头（.5）
     @Published var isUltraWideActive = false
-    /// 自动微距生效中（Fu 2026-12-31）：主摄对焦到最近限位
-    /// 仍合不上焦（主体太近）时自动切超广角镜头并裁切到
-    /// 当前显示倍率（1× 构图不变，超广角最近对焦约 2cm），
-    /// 与官方自动微距同原理；主体远离自动切回主摄。
-    /// UI 花朵图标常驻变焦胶囊左侧（Fu 2026-12-31）：
-    /// 开启（自动微距允许触发）呈日落橙，关闭呈正常配色；
-    /// 点按切换开关，关闭后不再自动触发，持久化记住。
+    /// 微距两档（Fu 2026-12-31 定版）：自动=主摄对焦到
+    /// 最近限位仍合不上焦（主体太近）时自动切超广角镜头
+    /// 并裁切到当前显示倍率（1× 构图不变，超广角最近
+    /// 对焦约 2cm），与官方自动微距同原理，主体远离自动
+    /// 切回主摄；关=永不自动触发，生效中立即切回主摄。
+    /// 不设强制开档。顶栏花朵图标在闪光与 HDR 中间，
+    /// 点按呼出自动/关两档弹窗（与顶栏其他弹窗同款）；
+    /// 模式持久化记住（旧布尔开关迁移：关->关，开/无->自动；
+    /// 短暂三档版存的 on 迁移为自动）。
+    enum MacroMode: String {
+        case auto, off
+        static var persisted: MacroMode {
+            if let raw = UserDefaults.standard
+                .string(forKey: "macroMode") {
+                if raw == "on" { return .auto }
+                if let mode = MacroMode(rawValue: raw) {
+                    return mode
+                }
+            }
+            let legacy = UserDefaults.standard
+                .object(forKey: "macroAutoEnabled") as? Bool
+            return legacy == false ? .off : .auto
+        }
+    }
     @Published var isMacroActive = false
-    @Published var isMacroAutoEnabled: Bool =
-        UserDefaults.standard.object(forKey: "macroAutoEnabled")
-            as? Bool ?? true
+    @Published var macroMode: MacroMode = .persisted
     /// 当前拍摄画幅（宽/高），UI 顶栏画幅图标设置，拍后编辑页
     /// 据此裁切。主线程写、会话/Live 队列读，锁保护（P0）。
     var captureAspectStorage: CGFloat? = 3.0 / 4.0
@@ -360,11 +375,11 @@ final class CameraManager: NSObject, ObservableObject {
     /// （主体远离后解除，不跟用户抢）/近远判定连续采样数/
     /// 生效时刻（切入后 1.5 秒宽限，防对焦未稳误退）
     var macroActive = false
-    /// 自动微距总开关的会话队列副本（与持久化同源初始化，
-    /// toggleMacroAuto 同步更新）：关=永不自动切入
-    var macroAutoEnabled: Bool =
-        UserDefaults.standard.object(forKey: "macroAutoEnabled")
-            as? Bool ?? true
+    /// 微距两档的会话队列副本（与持久化同源初始化，
+    /// setMacroMode 同步更新）：关=永不切入，自动=近切远回
+    var queueMacroMode: MacroMode = .persisted
+    /// 微距切入失败后的重试时刻，防每 0.2 秒反复换镜头
+    var macroNextEngageAttempt: TimeInterval = 0
     var macroSuppressed = false
     var macroNearSamples = 0
     var macroFarSamples = 0
@@ -1811,17 +1826,18 @@ final class CameraManager: NSObject, ObservableObject {
               currentPosition == .back, !isSwitchingLens,
               !movieOutput.isRecording, !queueAeAfLocked
         else { return }
-        // 用户自助关闭自动微距：永不自动切入（Fu 2026-12-31）
-        if !macroAutoEnabled {
+        // 关：永不切入，生效中立即切回（Fu 2026-12-31）
+        if queueMacroMode == .off {
             macroNearSamples = 0
             if macroActive { exitMacro(suppress: false) }
             return
         }
-        // 纯视频不保留微距（录制管线不换镜头）；Live/照片可
+        // 纯视频不保留微距（录制管线不换镜头）；Live/照片可。
         if queueVideoMode, !queueLiveMode {
             if macroActive { exitMacro(suppress: false) }
             return
         }
+        // 自动：以下近切入/远切回判定
         if macroActive {
             guard deviceType == .builtInUltraWideCamera,
                   Date().timeIntervalSince1970 - macroEngagedAt > 1.5
@@ -1856,16 +1872,29 @@ final class CameraManager: NSObject, ObservableObject {
     /// isUltraWideActive 保持 false，变焦胶囊仍停在 1×，
     /// 只亮花朵徽标，与官方表现一致。
     func engageMacro() {
-        guard macroAutoEnabled, !macroActive, !isSwitchingLens,
+        guard queueMacroMode != .off, !macroActive,
+              !isSwitchingLens, currentPosition == .back,
+              queueHasUltraWide, !movieOutput.isRecording,
+              !(queueVideoMode && !queueLiveMode),
+              Date().timeIntervalSince1970
+                >= macroNextEngageAttempt,
               let uw = Self.device(type: .builtInUltraWideCamera,
                                    position: .back)
         else { return }
         isSwitchingLens = true
         defer { isSwitchingLens = false }
-        let display = queueDisplayZoom
-        guard replaceInput(with: uw, position: .back) else {
-            macroNearSamples = 0
-            return
+        // 显示倍率钳进微距可用区（自动切入本就在
+        // 0.8–1.6×，此钳制仅作兜底）。
+        let display = queueDisplayZoom < 0.8
+            ? 1.0 : min(queueDisplayZoom, 2.0)
+        // 已在普通超广角（.5 档）时不换输入，只转微距态
+        if !currentUltraWide {
+            guard replaceInput(with: uw, position: .back) else {
+                macroNearSamples = 0
+                macroNextEngageAttempt =
+                    Date().timeIntervalSince1970 + 1.0
+                return
+            }
         }
         currentUltraWide = true
         macroActive = true
@@ -1880,9 +1909,10 @@ final class CameraManager: NSObject, ObservableObject {
             ?? queueResolution
         DispatchQueue.main.async {
             self.isMacroActive = true
+            self.isUltraWideActive = false
             self.displayResolution = tier
         }
-        BootLog.write("macro engaged display=\(display)")
+        BootLog.write("macro engaged mode=\(queueMacroMode.rawValue) display=\(display)")
     }
 
     /// 退出微距（会话队列）：换回主摄，显示倍率不变；
@@ -1929,25 +1959,37 @@ final class CameraManager: NSObject, ObservableObject {
         publishZoom(queueDisplayZoom)
     }
 
-    /// 点按常驻花朵图标切换自动微距总开关（Fu 2026-12-31）：
-    /// 关闭=若微距生效中立即切回主摄，且之后不再自动触发
-    /// （持久化，下次启动仍关）；开启=恢复自动判定，主体
-    /// 足够近时自动切入。返回切换后的开关状态供 UI 提示。
+    /// 顶栏微距弹窗两档（Fu 2026-12-31 定版）：自动=
+    /// 靠近切入远离切回；关=生效中立即切回且永不自动
+    /// 触发。持久化记住，同步写旧布尔键兼容旧包。
+    /// 返回设置后的模式供 UI 提示。
     @discardableResult
-    func toggleMacroAuto() -> Bool {
-        isMacroAutoEnabled.toggle()
-        let enabled = isMacroAutoEnabled
-        UserDefaults.standard.set(enabled, forKey: "macroAutoEnabled")
+    func setMacroMode(_ mode: MacroMode) -> MacroMode {
+        // 点已选档不重复下发
+        guard macroMode != mode else { return mode }
+        macroMode = mode
+        UserDefaults.standard.set(mode.rawValue,
+                                  forKey: "macroMode")
+        UserDefaults.standard.set(mode != .off,
+                                  forKey: "macroAutoEnabled")
         sessionQueue.async {
-            self.macroAutoEnabled = enabled
+            self.queueMacroMode = mode
             self.macroNearSamples = 0
+            self.macroFarSamples = 0
             self.macroSuppressed = false
-            if !enabled, self.macroActive {
-                self.exitMacro(suppress: false)
+            self.macroNextEngageAttempt = 0
+            switch mode {
+            case .auto:
+                // 生效中保持，之后按距离自动切回/切入
+                break
+            case .off:
+                if self.macroActive {
+                    self.exitMacro(suppress: false)
+                }
             }
         }
-        BootLog.write("macro auto enabled=\(enabled)")
-        return enabled
+        BootLog.write("macro mode=\(mode.rawValue)")
+        return mode
     }
 
     /// 按显示倍率变焦（变焦胶囊 .5/1×/2/5 与捏合共用，原生手感）：
@@ -1959,11 +2001,18 @@ final class CameraManager: NSObject, ObservableObject {
         let clampedTarget = min(max(target, hasUltraWide && position == .back ? 0.5 : 1.0), 10)
         // 微距中手动变焦衔接：捏合（optimisticZoom=false）
         // 在 0.8–2× 内留在超广角上裁切变焦不退出微距；
-        // 点按档位/捏合超出则退出微距并抑制自动切入，
-        // .5 档直接转普通超广角不换镜头。
+        // 其余点按档位/捏合超出则退出微距并抑制自动
+        // 切入，.5 档直接转普通超广角不换镜头。
         if isMacroActive {
-            if !optimisticZoom, clampedTarget >= 0.8,
-               clampedTarget <= 2 {
+            if clampedTarget >= 0.8, clampedTarget <= 2,
+               !optimisticZoom {
+                if optimisticZoom {
+                    pendingZoomPublish?.cancel()
+                    pendingZoomPublish = nil
+                    lastZoomPublishAt =
+                        Date().timeIntervalSince1970
+                    zoom = clampedTarget
+                }
                 setZoom(clampedTarget / 0.5)
                 return
             }

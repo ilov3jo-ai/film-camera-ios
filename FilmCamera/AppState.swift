@@ -572,7 +572,7 @@ enum CaptureMode: String, CaseIterable {
 /// 点顶栏按钮在顶栏正下方展开液态玻璃选择卡，一次只开一个、互不重叠；
 /// 再点同一按钮或点菜单外区域收起，点其他顶栏按钮直接切换。
 enum TopMenu: Equatable, Hashable {
-    case stabilization, flash, aspect, format, hdr, torch, videoFormat
+    case stabilization, flash, macro, aspect, format, hdr, torch, videoFormat
     /// 玻璃形变 id：顶栏按钮（菜单关时）与菜单卡（开时）
     /// 同 id 互斥出现，呼出/收起液态形变
     var morphID: String { "topMenu-\(self)" }
@@ -581,7 +581,7 @@ enum TopMenu: Equatable, Hashable {
     var alignment: Alignment {
         switch self {
         // HDR 紧跟闪光灯后（顶栏靠左），选择卡同样靠左展开
-        case .stabilization, .flash, .torch, .hdr: return .leading
+        case .stabilization, .flash, .macro, .torch, .hdr: return .leading
         case .aspect: return .center
         case .format, .videoFormat: return .trailing
         }
@@ -591,7 +591,7 @@ enum TopMenu: Equatable, Hashable {
         case .videoFormat: return 292
         case .stabilization, .aspect: return 320
         case .format: return 292
-        case .flash, .hdr, .torch: return 264
+        case .flash, .macro, .hdr, .torch: return 264
         }
     }
 }

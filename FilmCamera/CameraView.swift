@@ -1224,6 +1224,7 @@ struct ContentView: View {
         switch menu {
         case .stabilization: stabilizationMenuCard
         case .flash: flashMenuCard
+        case .macro: macroMenuCard
         case .aspect: aspectMenuCard
         case .format: formatPanelCard
         case .hdr: hdrMenuCard
@@ -1292,6 +1293,41 @@ struct ContentView: View {
                     showToast("闪光灯自动"); closeTopMenu()
                 }
             }
+        }
+    }
+
+    /// 微距弹窗（Fu 2026-12-31 定版）：与闪光/HDR 同款
+    /// 顶栏液态玻璃选择卡，点顶栏花朵呼出，两档自动/关：
+    /// 自动靠近切入远离切回，关生效中立即切回且不再
+    /// 自动触发。不设强制开档。
+    private var macroMenuCard: some View {
+        menuCard(.macro, title: "微距",
+                 note: macroMenuNote) {
+            menuSegments {
+                segmentButton("自动",
+                              selected: camera.macroMode == .auto) {
+                    camera.setMacroMode(.auto)
+                    showToast("自动微距")
+                    closeTopMenu()
+                }
+                segmentButton("关",
+                              selected: camera.macroMode == .off) {
+                    camera.setMacroMode(.off)
+                    showToast("微距已关闭，不再自动触发")
+                    closeTopMenu()
+                }
+            }
+        }
+    }
+
+    private var macroMenuNote: String {
+        switch camera.macroMode {
+        case .auto:
+            return camera.isMacroActive
+                ? "自动微距生效中，远离主体自动切回"
+                : "靠近主体时自动切微距，远离自动切回"
+        case .off:
+            return "已关闭，不会自动触发微距"
         }
     }
 
@@ -1390,7 +1426,7 @@ struct ContentView: View {
     }
 
 
-    // MARK: 顶栏（照片闪光/HDR/画幅/格式；Live 帧率/防抖；视频常亮/格式）
+    // MARK: 顶栏（照片闪光/微距/HDR/画幅/格式；Live 微距/帧率/防抖；视频常亮/格式）
 
     private var topBar: some View {
         HStack(spacing: 12) {
@@ -1401,6 +1437,10 @@ struct ContentView: View {
                 if camera.isLiveSynthesizing {
                     Text("Live中").font(.caption.bold())
                         .foregroundStyle(Color.sunset)
+                        .transition(.opacity)
+                }
+                if camera.position != .front {
+                    macroTopButton
                         .transition(.opacity)
                 }
                 videoFormatTopButton
@@ -1427,10 +1467,13 @@ struct ContentView: View {
                 videoFormatTopButton
                     .transition(.opacity)
             } else {
-                // 照片档无 Live 图标（Fu 定版）：闪光灯移到
-                // 原 Live 位置（HDR 之后）
-                hdrTopButton
+                // 照片档顶栏（Fu 2026-12-31 定版）：闪光最前，
+                // 微距小图标在闪光与 HDR 中间，其后画幅/格式
                 flashTopButton
+                if camera.position != .front {
+                    macroTopButton
+                }
+                hdrTopButton
                 aspectTopButton
                 formatTopButton
                 Spacer(minLength: 0)
@@ -1547,6 +1590,59 @@ struct ContentView: View {
             .contentShape(Rectangle())
         }
         .accessibilityLabel("闪光灯，点开选择")
+    }
+
+    /// 微距小图标（Fu 2026-12-31）：顶栏闪光与 HDR 中间，
+    /// 后置常驻。自动未生效呈日落橙花，生效中橙底黑花，
+    /// 关呈正常配色加斜杠；点按呼出自动/关两档弹窗。
+    private var macroTopButton: some View {
+        Button {
+            toggleTopMenu(.macro)
+        } label: {
+            ZStack {
+                if camera.isMacroActive {
+                    Circle()
+                        .fill(Color.sunset)
+                        .frame(width: 28, height: 28)
+                }
+                Image(systemName: "camera.macro")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(
+                        camera.isMacroActive
+                            ? AppTheme.onAccent
+                            : camera.macroMode == .auto
+                                ? Color.sunset
+                                : Color.appPrimaryText)
+                if camera.macroMode == .off {
+                    Capsule()
+                        .fill(Color.appPrimaryText)
+                        .frame(width: 20, height: 2)
+                        .rotationEffect(.degrees(-45))
+                }
+            }
+            .frame(width: 44, height: 44)
+            .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(macroAccessibilityLabel)
+        .accessibilityAddTraits(
+            camera.macroMode != .off
+                ? [.isButton, .isSelected] : .isButton)
+        .animation(.spring(response: 0.35, dampingFraction: 0.85),
+                   value: camera.isMacroActive)
+        .animation(.spring(response: 0.35, dampingFraction: 0.85),
+                   value: camera.macroMode)
+    }
+
+    private var macroAccessibilityLabel: String {
+        switch camera.macroMode {
+        case .auto:
+            return camera.isMacroActive
+                ? "自动微距生效中，点开选择"
+                : "自动微距，点开选择"
+        case .off:
+            return "微距已关闭，点开选择"
+        }
     }
 
     /// 开始倒计时：大数字逐秒显示，结束自动拍（复用 capturePhoto）
@@ -2302,56 +2398,9 @@ struct ContentView: View {
             // 前置不用 1× 胶囊：扩/收视野+旋转取景框双钮在取景内
             EmptyView()
         } else {
-            HStack(spacing: 10) {
-                // 微距花朵图标常驻变焦胶囊左侧（Fu 2026-12-31）：
-                // 自动微距开启呈日落橙（生效中橙底黑花更醒目），
-                // 自助关闭呈正常配色加斜杠且不再自动触发；
-                // 点按切换开关。后置常驻不随生效状态出现/消失
-                Button {
-                    let enabled = camera.toggleMacroAuto()
-                    Haptics.impact(.light)
-                    showToast(enabled
-                        ? "自动微距已开启"
-                        : "自动微距已关闭，不再自动触发")
-                } label: {
-                    ZStack {
-                        Image(systemName: "camera.macro")
-                            .font(.system(size: 17,
-                                          weight: .semibold))
-                            .foregroundStyle(
-                                camera.isMacroActive
-                                    ? AppTheme.onAccent
-                                    : camera.isMacroAutoEnabled
-                                        ? Color.sunset
-                                        : Color.appPrimaryText)
-                        if !camera.isMacroAutoEnabled {
-                            Capsule()
-                                .fill(Color.appPrimaryText)
-                                .frame(width: 22, height: 2)
-                                .rotationEffect(.degrees(-45))
-                        }
-                    }
-                    .frame(width: 40, height: 40)
-                    .liquidGlassSurface(
-                        cornerRadius: 20,
-                        tint: camera.isMacroActive
-                            ? Color.sunset : nil,
-                        interactive: true)
-                }
-                .accessibilityLabel(camera.isMacroAutoEnabled
-                    ? (camera.isMacroActive
-                        ? "微距生效中，点按关闭自动微距"
-                        : "自动微距已开启，点按关闭")
-                    : "自动微距已关闭，点按开启")
-                .accessibilityAddTraits(
-                    camera.isMacroAutoEnabled
-                        ? [.isButton, .isSelected] : .isButton)
-                backZoomCapsule
-            }
-            .animation(.spring(response: 0.35, dampingFraction: 0.85),
-                       value: camera.isMacroActive)
-            .animation(.spring(response: 0.35, dampingFraction: 0.85),
-                       value: camera.isMacroAutoEnabled)
+            // 微距图标已移顶栏闪光与 HDR 中间（Fu 2026-12-31），
+            // 变焦胶囊单独居中，不再左侧挂花朵钮
+            backZoomCapsule
         }
     }
 
