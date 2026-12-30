@@ -1744,7 +1744,8 @@ final class FilmProcessor {
                 rawValue: kCGImageDestinationLossyCompressionQuality
                     as String): quality]
         guard let data = try? context.heifRepresentation(
-                of: base, format: .RGBA8,
+                of: base.withUprightOrientationProperty(),
+                format: .RGBA8,
                 colorSpace: Self.sRGBSpace, options: options),
               !data.isEmpty else { return nil }
         return data
@@ -1825,7 +1826,7 @@ final class FilmProcessor {
             // 无需版本门控；旧版误门控 iOS 18）
             .hdrGainMapImage: gain]
         let data = try? context.heifRepresentation(
-            of: base, format: .RGBA8,
+            of: base.withUprightOrientationProperty(), format: .RGBA8,
             colorSpace: Self.sRGBSpace, options: options)
         guard let data, !data.isEmpty else { return nil }
         _ = processInput(matching: image, clear: true)
@@ -1978,7 +1979,8 @@ final class FilmProcessor {
         // 无水印/时间戳时直接 CIContext 写 JPEG，避免 48MP 全图转 UIImage 爆内存
         guard let draw else {
             return try? context.jpegRepresentation(
-                of: cropped, colorSpace: Self.sRGBSpace,
+                of: cropped.withUprightOrientationProperty(),
+                colorSpace: Self.sRGBSpace,
                 options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality])
         }
         guard let cg = context.createCGImage(cropped, from: extent) else { return nil }
@@ -2320,5 +2322,20 @@ extension CIImage {
     func settingStringProperties(_ properties: [String: Any]) -> CIImage {
         settingProperties(Dictionary(uniqueKeysWithValues:
             properties.map { (AnyHashable($0.key), $0.value) }))
+    }
+
+    /// 编码前方向归一：成片像素已在解码时按 EXIF 转正，
+    /// properties 里若还留着拍摄方向（横拍倒置侧 =3、
+    /// 竖拍 =6/8），编码器再写进文件，相册解码二次旋转
+    /// ——横图倒置/竖图横置。顶层与 TIFF 子字典方向
+    /// 一并置 1，像素与标记永远一致，只转一次。
+    func withUprightOrientationProperty() -> CIImage {
+        var props = properties
+        props[kCGImagePropertyOrientation as String] = 1
+        var tiff = (props[kCGImagePropertyTIFFDictionary as String]
+                    as? [String: Any]) ?? [:]
+        tiff[kCGImagePropertyTIFFOrientation as String] = 1
+        props[kCGImagePropertyTIFFDictionary as String] = tiff
+        return settingStringProperties(props)
     }
 }

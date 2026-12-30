@@ -119,10 +119,10 @@ enum Haptics {
         generator.prepare()
         generator.impactOccurred(intensity: 1.0)
     }
-    /// Live 快门按下震：重震+通知双路同发。旧版只发
-    /// heavy impact 且 prepare 后立刻 impact，引擎冷启动
-    /// 时首震被吞（Fu 真机无震）；现通知路常驻 generator
-    /// 并行兜底，进 Live 已 prime 预热（见 CameraView）。
+    /// Live 快门按下震：与拍照完全一致，单次 medium
+    /// impact（Fu 2026-12-31：旧版引擎+heavy+通知三路
+    /// 叠加震动太多、按钮不干脆，要求力度次数同拍照）。
+    /// 进 Live 已 prime 预热（见 CameraView）。
     // Core Haptics 引擎（爸爸转发排查第 2 类）：UIFeedback
     // 在录音会话下会被系统抑制（已在 VideoRecorder 显式
     // setAllowHaptics...true），引擎路再兜一层。supports
@@ -178,11 +178,12 @@ enum Haptics {
         // allowHaptics 可能被重置回默认 false 把震动吞掉
         try? AVAudioSession.sharedInstance()
             .setAllowHapticsAndSystemSoundsDuringRecording(true)
-        engineTransient(intensity: 1.0, sharpness: 0.7)
-        heavyGenerator.impactOccurred(intensity: 1.0)
-        notificationGenerator.notificationOccurred(.success)
-        heavyGenerator.prepare()
-        notificationGenerator.prepare()
+        // 单次 medium，与拍照快门 Haptics.impact(.medium)
+        // 同 generator、同 intensity，不再叠加引擎/heavy/
+        // 通知三路（Fu：震动太多不干脆，同拍照即可）
+        mediumGenerator.prepare()
+        mediumGenerator.impactOccurred(intensity: 1.0)
+        mediumGenerator.prepare()
     }
     /// 相册 Live 播放震（爸爸转发排查第 2 类）：与相机
     /// livePress 分离防抖——相机 0.3 秒共享防抖会把相册

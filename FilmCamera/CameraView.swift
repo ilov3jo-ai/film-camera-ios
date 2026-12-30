@@ -11,54 +11,6 @@ import CoreLocation
 
 // 主取景界面（拆包：自 ContentView.swift 纯结构迁移，逻辑不变）
 
-/// 光圈专用滑杆：原生 Slider 在 iOS 26 是大椭圆玻璃拇指，
-/// 小弹窗里占比过大（Fu 真机图）；自绘 14pt 小圆拇指，
-/// 关（最右）时轨道整条灰，开时拇指左侧落日橙。
-private struct ApertureSlider: View {
-    @Binding var value: Double
-    var range: ClosedRange<Double>
-    var isOff: Bool
-    var onEditingChanged: (Bool) -> Void
-
-    var body: some View {
-        GeometryReader { geo in
-            let thumb: CGFloat = 14
-            let usable = max(1, geo.size.width - thumb)
-            let fraction = CGFloat((value - range.lowerBound)
-                                   / (range.upperBound - range.lowerBound))
-            let clamped = min(max(fraction, 0), 1)
-            let centerX = thumb / 2 + clamped * usable
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.white.opacity(0.28))
-                    .frame(height: 3)
-                if !isOff {
-                    Capsule()
-                        .fill(Color.sunset)
-                        .frame(width: centerX, height: 3)
-                }
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: thumb, height: thumb)
-                    .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
-                    .offset(x: centerX - thumb / 2)
-            }
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { drag in
-                        onEditingChanged(true)
-                        let x = min(max(drag.location.x - thumb / 2, 0), usable)
-                        value = range.lowerBound
-                            + Double(x / usable)
-                            * (range.upperBound - range.lowerBound)
-                    }
-                    .onEnded { _ in onEditingChanged(false) })
-        }
-    }
-}
-
 /// 拍摄页：按原生相机排布——顶栏小图标、全屏取景（网格/水平仪/变焦胶囊）、
 /// 曝光补偿 / 大快门 / 六点面板、相册缩略图 / 模式胶囊 / 翻转。
 /// Live 防抖在 Live 顶栏；纯视频顶栏只有常亮灯/格式/设置。
@@ -154,12 +106,8 @@ struct ContentView: View {
     /// 切走时只还原自己写的那份，用户手调的曝光不动
     @State private var oilyDefaultEVApplied = false
     @State private var apertureHideToken = 0
-    /// 光圈滑杆拖动中的连续值（对数）：拖动时拇指跟手不被
-    /// 档位吸附拽回，否则拖不到最右的「关」回不了默认；
-    /// 松手清空，拇指落到吸附档位
-    @State private var apertureDragValue: Double?
     /// 上次排曝光条隐藏的时间（引用盒子，赋值不触发重渲染）：
-    /// 滑杆每帧都排一个 asyncAfter 是无谓的定时器堆积
+    /// 横滑选档每帧都排一个 asyncAfter 是无谓的定时器堆积
     @State private var apertureHideBox = ApertureHideBox()
     /// 捏合变焦基准倍率
     @State private var pinchBaseZoom: CGFloat?
@@ -373,6 +321,10 @@ struct ContentView: View {
                 }
             }
             .onChange(of: showAlbum) { _, open in
+                // 横屏相册：进相册解锁横屏（网格/大图/Live
+                // 跟随旋转），关相册锁回竖屏取景并转回
+                OrientationLock.set(open ? .allButUpsideDown
+                                         : .portrait)
                 if !open { loadLatestAlbumThumbnail() }
             }
             // 相册内删除/导入/编辑保存即时刷新左下缩略图，
@@ -2160,7 +2112,7 @@ struct ContentView: View {
     }
 
     /// 光圈面板自动收起（按钮呼出给 6s 慢慢调；
-    /// 拖动滑杆/双击归零都重新计时，拖到一半不消失）
+    /// 选档/双击归零都重新计时，调到一半不消失）
     private func scheduleApertureHide(after delay: TimeInterval = 3.5) {
         // 拖动中每帧调用：1 秒内只排一次（隐藏时刻最多提前
         // 不到 1 秒，松手后仍有约 5 秒可调，不影响操作）
@@ -2192,7 +2144,6 @@ struct ContentView: View {
 
     /// 双击光圈面板关闭虚化（ƒ/16 全清晰）
     private func resetAperture() {
-        apertureDragValue = nil
         withAnimation(.tapSelect) {
             adj.aperture = 16
             camera.apertureValue = 16
@@ -2202,90 +2153,87 @@ struct ContentView: View {
         scheduleApertureHide()
     }
 
-    /// 光圈面板：横滑杆 ƒ/1.4...ƒ/8/关（对数刻度档位吸附），
-    /// 双击关闭。预览实时虚化（Vision 掩膜），成片真实深度。
-    private var apertureOverlay: some View {
-        VStack {
-            Spacer()
-            VStack(spacing: 0) {
-                HStack(spacing: 6) {
-                    Text("光圈").font(.caption2.bold())
-                    Spacer(minLength: 0)
-                    Text(apertureLabel(adj.aperture))
-                        .font(.caption2.bold().monospacedDigit())
-                        .foregroundStyle(adj.aperture < 15.9
-                                         ? Color.sunset
-                                         : Color.appPrimaryText)
-                    // 一键返回默认（关虚化）：双击面板空白太难
-                    // 发现、滑杆拖到最右又被吸附拽回，Fu 反馈
-                    // 不能返回默认——给显式按钮，点一下回 ƒ/16
-                    if adj.aperture < 15.9 {
-                        Button {
-                            resetAperture()
-                        } label: {
-                            HStack(spacing: 2) {
-                                Image(systemName: "arrow.counterclockwise")
-                                    .font(.system(size: 8, weight: .bold))
-                                Text("默认·关").font(.caption2.bold())
-                            }
-                            .foregroundStyle(Color.sunset)
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(Capsule().fill(Color.sunset.opacity(0.16)))
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("光圈返回默认，关闭虚化")
-                    }
-                }
-                .foregroundStyle(Color.appPrimaryText)
-                .frame(width: 140, height: 16)
-                ApertureSlider(value: Binding(
-                    get: { apertureDragValue ?? log2(adj.aperture) },
-                    set: { v in
-                        apertureDragValue = v
-                        let raw = pow(2.0, v)
-                        let snapped = Self.apertureStops.min {
-                            abs(log2($0 / raw)) < abs(log2($1 / raw))
-                        } ?? 16
-                        if snapped != adj.aperture {
-                            adj.aperture = snapped
-                            camera.apertureValue = snapped
-                            Haptics.impact(.light)
-                        }
-                        scheduleApertureHide(after: 6)
-                    }),
-                    range: (log2(1.4) ... log2(16.0)),
-                    isOff: adj.aperture >= 15.9,
-                    onEditingChanged: { editing in
-                        if !editing { apertureDragValue = nil }
-                    })
-                    .frame(width: 140, height: 22)
-                HStack {
-                    Text("ƒ/1.4").font(.caption2)
-                    Spacer()
-                    // 右端「关」也可点：一键回默认 ƒ/16
-                    Button {
-                        resetAperture()
-                    } label: {
-                        Text("关").font(.caption2.bold())
-                            .padding(.horizontal, 4).padding(.vertical, 1)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("关闭光圈虚化，返回默认")
-                }
-                .foregroundStyle(Color.appPrimaryText)
-                .frame(width: 140, height: 14)
-                .offset(y: -3) // 底部ƒ/1.4、关上移，不贴底不被拇指遮
+    /// 胶囊分段选档：点按/横滑都走这里，跨档轻震；
+    /// 最右「关」即返回默认（关虚化），已关时再点不重复提示
+    private func selectAperture(_ stop: Double) {
+        if stop >= 15.9 {
+            if adj.aperture < 15.9 {
+                resetAperture()
+            } else {
+                scheduleApertureHide(after: 6)
             }
-            .padding(.vertical, 3).padding(.horizontal, 14) // 外框168x58：内容140+左右14，整体收窄
-            .liquidGlassSurface(cornerRadius: GlassRadius.small, interactive: true)
+            return
+        }
+        if stop != adj.aperture {
+            withAnimation(.tapSelect) {
+                adj.aperture = stop
+                camera.apertureValue = stop
+            }
+            Haptics.impact(.light)
+        }
+        scheduleApertureHide(after: 6)
+    }
+
+    /// 光圈面板：胶囊分段 ƒ/1.4...ƒ/8/关（Fu 选定样式三，
+    /// 替掉别扭的横滑杆小弹窗）。单行胶囊与变焦/模式胶囊
+    /// 同高（轨道 48、选中泡 38），选中档落日橙泡；
+    /// 点按或横滑选档，最右「关」返回默认，双击面板亦关。
+    /// 预览实时虚化（Vision 掩膜），成片真实深度。
+    private var apertureOverlay: some View {
+        let segment: CGFloat = 40
+        let pad: CGFloat = 4
+        let stops = Self.apertureStops
+        let selectedIndex = stops.firstIndex {
+            abs($0 - adj.aperture) < 0.01
+        } ?? stops.count - 1
+        return VStack {
+            Spacer()
+            ZStack(alignment: .leading) {
+                // 选中泡：随档位弹簧滑动，不套玻璃折射文字
+                Capsule()
+                    .fill(Color.sunset)
+                    .frame(width: segment - 2, height: 38)
+                    .offset(x: pad + 1 + CGFloat(selectedIndex) * segment)
+                HStack(spacing: 0) {
+                    ForEach(stops, id: \.self) { stop in
+                        Text(stop >= 15.9 ? "关" : apertureLabel(stop)
+                                .replacingOccurrences(of: "ƒ/", with: ""))
+                            .font(.footnote.weight(.semibold)
+                                .monospacedDigit())
+                            .foregroundStyle(
+                                abs(stop - adj.aperture) < 0.01
+                                    ? AppTheme.onAccent
+                                    : Color.appPrimaryText)
+                            .frame(width: segment, height: 48)
+                            .contentShape(Rectangle())
+                            .accessibilityLabel(stop >= 15.9
+                                ? "关，返回默认全清晰"
+                                : "光圈\(apertureLabel(stop))")
+                            .accessibilityAddTraits(
+                                abs(stop - adj.aperture) < 0.01
+                                    ? [.isButton, .isSelected] : .isButton)
+                    }
+                }
+                .padding(.horizontal, pad)
+            }
+            .frame(width: segment * CGFloat(stops.count) + pad * 2,
+                   height: 48)
+            .liquidGlassSurface(cornerRadius: 24, interactive: true)
+            .contentShape(Capsule())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { drag in
+                        let index = min(max(Int(
+                            (drag.location.x - pad) / segment), 0),
+                            stops.count - 1)
+                        selectAperture(stops[index])
+                    })
             .padding(.bottom, 79) // 与下方控件统一留 11pt 空隙（续批七十三）
+            .accessibilityElement(children: .contain)
+            .accessibilityHint("光圈胶囊分段，左大光圈虚化强，右关返回默认，双击关闭")
         }
         .simultaneousGesture(
             TapGesture(count: 2).onEnded { resetAperture() })
-        .accessibilityElement(children: .contain)
-        .accessibilityHint("光圈滑杆，左大光圈虚化强，右关，双击关闭")
     }
 
     /// 变焦胶囊 .5 / 1× / 2 / 5（按设备镜头：无超广角不显示 .5，前置只有 1×）
@@ -2335,12 +2283,13 @@ struct ContentView: View {
                 .overlay(Capsule().strokeBorder(
                     AppTheme.trackStroke, lineWidth: 1))
                 .frame(width: width, height: trackHeight)
-            // 气泡在文字下层：文字不参与玻璃折射，
-            // 静态上下边不再出现字的倒影
-            LiquidDragBubble(width: bubbleWidth, height: 38 * capsuleScale,
-                             dragging: zoomDragging,
-                             stretchX: 1.26)
-                .offset(x: (zoomDragX ?? restX) - bubbleWidth / 2)
+            // 透镜文字：玻璃在下只折射背景，放大副本裁进
+            // 气泡内，上下边缘不透字（LiquidLensText）
+            LiquidLensText(width: width, height: trackHeight,
+                           bubbleWidth: bubbleWidth,
+                           bubbleHeight: 38 * capsuleScale,
+                           centerX: zoomDragX ?? restX,
+                           dragging: zoomDragging, stretchX: 1.26) {
             HStack(spacing: spacing) {
                 ForEach(Array(stops.enumerated()), id: \.offset) { i, stop in
                     Text(stop == 0.5 ? ".5" : stop == 1 ? "1×" : "\(Int(stop))")
@@ -2352,9 +2301,8 @@ struct ContentView: View {
                 }
             }
             .padding(.horizontal, pad)
-            .compositingGroup()
-            .zIndex(2)
-            .allowsHitTesting(false)
+            .frame(width: width, height: trackHeight)
+            }
         }
         .frame(width: width, height: trackHeight)
         .contentShape(Capsule())
@@ -2419,7 +2367,7 @@ struct ContentView: View {
     private var shutterRow: some View {
         HStack {
             // 光圈钮只在照片档（Fu：曝光按钮改回光圈，曝光
-            // 三杆面板删）。点按呼出/收起光圈滑杆；开虚化时
+            // 三杆面板删）。点按呼出/收起光圈胶囊；开虚化时
             // 显示 ƒ 值并变落日橙。Live/视频占位保快门居中。
             if captureMode != .photo {
                 Color.clear.frame(width: 56, height: 56)
@@ -2459,7 +2407,7 @@ struct ContentView: View {
             .simultaneousGesture(TapGesture(count: 2).onEnded {
                 if adj.aperture < 15.9 { resetAperture() }
             })
-            .accessibilityLabel("光圈调节，点开滑杆，双击关闭")
+            .accessibilityLabel("光圈调节，点开胶囊分段，双击关闭")
             }
 
             Spacer()
@@ -2655,11 +2603,13 @@ struct ContentView: View {
                 .overlay(Capsule().strokeBorder(
                     AppTheme.trackStroke, lineWidth: 1))
                 .frame(width: width, height: height + pad * 2)
-            // 气泡在文字下层：文字不参与玻璃折射去倒影
-            LiquidDragBubble(width: bubbleWidth, height: 38 * capsuleScale,
-                             dragging: modeDragging,
-                             stretchX: 1.24)
-                .offset(x: (modeDragX ?? centers[current]) - bubbleWidth / 2)
+            // 透镜文字：玻璃在下只折射背景，放大副本裁进
+            // 气泡内，上下边缘不透字（LiquidLensText）
+            LiquidLensText(width: width, height: height + pad * 2,
+                           bubbleWidth: bubbleWidth,
+                           bubbleHeight: 38 * capsuleScale,
+                           centerX: modeDragX ?? centers[current],
+                           dragging: modeDragging, stretchX: 1.24) {
             HStack(spacing: spacing) {
                 ForEach(Array(modes.enumerated()), id: \.offset) { i, mode in
                     Text(mode.rawValue)
@@ -2672,9 +2622,7 @@ struct ContentView: View {
                 }
             }
             .padding(pad)
-            .compositingGroup()
-            .zIndex(2)
-            .allowsHitTesting(false)
+            }
         }
         .frame(width: width, height: height + pad * 2)
         .opacity(isLocked ? 0.65 : 1)

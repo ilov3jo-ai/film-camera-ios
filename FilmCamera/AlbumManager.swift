@@ -628,9 +628,12 @@ struct AlbumView: View {
     @State private var dragTouchCancelled = false
     @State private var suppressTapUntil = Date.distantPast
 
-    private let columns = [GridItem(.flexible(), spacing: 3),
-                           GridItem(.flexible(), spacing: 3),
-                           GridItem(.flexible(), spacing: 3)]
+    /// 网格列数随宽度（横屏相册）：竖屏 3 列、横屏
+    /// 6 列，格子大小与竖屏接近，不横屏变巨格
+    private func columns(forWidth width: CGFloat) -> [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: 3),
+              count: width > 600 ? 6 : 3)
+    }
     private static let imageExtensions: Set<String> =
         ["jpg", "jpeg", "heic", "heif", "png"]
 
@@ -977,9 +980,11 @@ struct AlbumView: View {
             .padding(28)
             Spacer()
         } else {
+            GeometryReader { gridGeo in
             ScrollViewReader { proxy in
             ScrollView {
-                LazyVGrid(columns: columns, spacing: 3) {
+                LazyVGrid(columns: columns(forWidth: gridGeo.size.width),
+                          spacing: 3) {
                     ForEach(items, id: \.path) { url in
                         AlbumThumbnailView(
                             url: url,
@@ -1035,6 +1040,7 @@ struct AlbumView: View {
             // 有照片整片黑、空相册才是浅色）
             .background(Color.appBackground)
             .contentShape(Rectangle())
+            }
         }
     }
     /// 滑动拖选（系统相册式，续批三十八重写）：普通模式
@@ -2135,7 +2141,8 @@ private struct PhotoViewerPage: View, Equatable {
     @State private var livePlaying = false
     /// 手指仍按住：播完循环重播，松手才停（续批六十八）
     @State private var liveHolding = false
-    /// 长按计时令牌：按下起表 0.35 秒，松手/移动作废
+    /// 长按计时令牌：按下起表 0.22 秒（轻触发，爸爸反馈
+    /// 0.35 秒需刻意用力按），松手/大移动作废
     @State private var livePressToken = UUID()
     @State private var livePressArmed = false
     @State private var liveScale: CGFloat = 1
@@ -2182,17 +2189,19 @@ private struct PhotoViewerPage: View, Equatable {
                         // 长按识别即播（爸爸反馈）：旧
                         // onLongPressGesture perform 被手势链
                         // 拖到松手才触发，长按不松不播、松手
-                        // 才震动播放。改按下即起表 0.35 秒，
-                        // 到点仍按住且没移动就震动+播放，
-                        // 松手停播（原生逻辑）；移动超 10pt
-                        // 作废，让位分页/下滑/放大平移
+                        // 才震动播放。改按下即起表 0.22 秒
+                        // 轻触发（原 0.35 秒+移动超 10pt 作废，
+                        // 手指稍滚就取消、感觉需刻意用力按），
+                        // 到点仍按住就震动+播放，松手停播
+                        // （原生逻辑）；移动超 20pt 才作废，
+                        // 让位分页/下滑/放大平移
                         .simultaneousGesture(
                             DragGesture(minimumDistance: 0)
                                 .onChanged { value in
                                     let moved = hypot(
                                         value.translation.width,
                                         value.translation.height)
-                                    if moved > 10 {
+                                    if moved > 20 {
                                         livePressToken = UUID()
                                         livePressArmed = false
                                         if livePlaying { stopLive() }
@@ -2204,7 +2213,7 @@ private struct PhotoViewerPage: View, Equatable {
                                     let token = UUID()
                                     livePressToken = token
                                     DispatchQueue.main.asyncAfter(
-                                        deadline: .now() + 0.35) {
+                                        deadline: .now() + 0.22) {
                                         guard livePressToken == token,
                                               livePressArmed else { return }
                                         BootLog.write("album live longPress recognized liveURL=\(liveURL != nil) scale=\(scale) playing=\(livePlaying)")

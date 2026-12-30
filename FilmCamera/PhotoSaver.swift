@@ -429,13 +429,14 @@ enum PhotoSaver {
             CIImageRepresentationOption(
                 rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.98]
         if let heif = try? FilmProcessor.shared.context.heifRepresentation(
-                of: image, format: .RGBA8,
+                of: image.withUprightOrientationProperty(), format: .RGBA8,
                 colorSpace: FilmProcessor.sRGBSpace, options: quality),
            !heif.isEmpty {
             return (heif, "HEIC")
         }
         if let jpeg = try? FilmProcessor.shared.context.jpegRepresentation(
-                of: image, colorSpace: FilmProcessor.sRGBSpace,
+                of: image.withUprightOrientationProperty(),
+                colorSpace: FilmProcessor.sRGBSpace,
                 options: quality), !jpeg.isEmpty {
             return (jpeg, "JPG")
         }
@@ -706,13 +707,15 @@ enum PhotoSaver {
             // 方向以文件自身为准原样保留：处理成片像素已转正且
             // 方向=1/缺失，直通原文件方向在 EXIF 里。旧版强制
             // =1 会把直通原文件转错 90°。缺失时补 1。
+            // TIFF 子字典方向强制与顶层一致：HEIC 方向同时
+            // 存在于容器 irot 与 EXIF 两处，两处不一致时
+            // 不同解码器各认一处/双重旋转（横拍倒置根源），
+            // 只留一个真值。
             if props[kCGImagePropertyOrientation] == nil {
                 props[kCGImagePropertyOrientation] = 1
             }
-            if tiff[kCGImagePropertyTIFFOrientation] == nil {
-                tiff[kCGImagePropertyTIFFOrientation] =
-                    props[kCGImagePropertyOrientation]
-            }
+            tiff[kCGImagePropertyTIFFOrientation] =
+                props[kCGImagePropertyOrientation]
             if let comment, !comment.isEmpty {
                 tiff[kCGImagePropertyTIFFImageDescription] = comment
                 exif[kCGImagePropertyExifUserComment] = comment

@@ -234,8 +234,47 @@ extension Color {
     }
 }
 
+/// 界面方向锁（横屏相册）：Info.plist 放开横屏只是上限，
+/// 实际允许方向由此锁决定——默认恒竖屏（取景/设置/编辑
+/// 不被横屏打乱，成片方向仍走设备方向传感器，与界面
+/// 方向无关）；进 APP 相册解锁横屏看图，关相册锁回
+/// 竖屏并主动请求转回，不等用户把手机转正。
+enum OrientationLock {
+    static var mask: UIInterfaceOrientationMask = .portrait
+
+    static func set(_ newMask: UIInterfaceOrientationMask) {
+        guard mask != newMask else { return }
+        mask = newMask
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene }).first
+        else { return }
+        scene.keyWindow?.rootViewController?
+            .setNeedsUpdateOfSupportedInterfaceOrientations()
+        // 锁回竖屏时若正横屏，主动请求几何更新转回；
+        // 解锁时不强制方向，用户转手机系统自动跟随
+        if newMask == .portrait {
+            scene.requestGeometryUpdate(
+                .iOS(interfaceOrientations: .portrait))
+        }
+    }
+}
+
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        OrientationLock.mask
+    }
+}
+
 @main
 struct FilmCameraApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self)
+    private var appDelegate
     @State private var showLaunch = true
     init() {
         BootLog.start()

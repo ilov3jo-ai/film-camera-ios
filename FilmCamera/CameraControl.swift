@@ -2685,14 +2685,19 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         }
         var oriented = ci
         let exifOrientation = (photo.metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.intValue
-        // 兜底（仅 EXIF 缺失/=1 且新鲜方向为竖拍、像素却仍横向时）：
+        // 兜底（仅 EXIF 缺失/=1 且新鲜方向非 0°、像素仍横向时）：
         // 说明连接角度没写进 EXIF，解码器无从转正，按拍摄瞬间方向补转
-        // 一次。EXIF 有值时绝不补转（解码已应用），平放无新鲜方向时
+        // 一次。竖拍 90/270 补转 90°，横拍倒置侧 180 补转 180°
+        // （旧版只兜竖拍，横屏拍相册里倒置横图、方向错的根源）。
+        // EXIF 有值时绝不补转（解码已应用），平放无新鲜方向时
         // 也不猜，防把本来正确的图转错。
         if (exifOrientation == nil || exifOrientation == 1),
            oriented.extent.width > oriented.extent.height,
-           let fresh = pendingFreshCaptureAngle, fresh == 90 || fresh == 270 {
-            oriented = oriented.oriented(forExifOrientation: fresh == 90 ? 6 : 8)
+           let fresh = pendingFreshCaptureAngle,
+           fresh == 90 || fresh == 270 || fresh == 180 {
+            oriented = oriented.oriented(
+                forExifOrientation: fresh == 90 ? 6
+                    : fresh == 270 ? 8 : 3)
             BootLog.write("orientation fallback rotate freshAngle=\(fresh) exif=\(String(describing: exifOrientation))")
         }
         let snap = frameStateSnapshot
@@ -2704,7 +2709,8 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             && !((exifOrientation == nil || exifOrientation == 1)
                  && ci.extent.width > ci.extent.height
                  && (pendingFreshCaptureAngle == 90
-                     || pendingFreshCaptureAngle == 270))
+                     || pendingFreshCaptureAngle == 270
+                     || pendingFreshCaptureAngle == 180))
         if manualMirror {
             // 连接不支持镜像时的回退：手动翻成与预览一致的镜像自拍
             oriented = oriented.transformed(by: CGAffineTransform(scaleX: -1, y: 1)
@@ -2728,8 +2734,11 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             let gainProperties = gain.properties
             if (exifOrientation == nil || exifOrientation == 1),
                ci.extent.width > ci.extent.height,
-               let fresh = pendingFreshCaptureAngle, fresh == 90 || fresh == 270 {
-                gain = gain.oriented(forExifOrientation: fresh == 90 ? 6 : 8)
+               let fresh = pendingFreshCaptureAngle,
+               fresh == 90 || fresh == 270 || fresh == 180 {
+                gain = gain.oriented(
+                    forExifOrientation: fresh == 90 ? 6
+                        : fresh == 270 ? 8 : 3)
             }
             if manualMirror {
                 gain = gain.transformed(
@@ -2768,8 +2777,10 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             if (exifOrientation == nil || exifOrientation == 1),
                ci.extent.width > ci.extent.height,
                let fresh = pendingFreshCaptureAngle,
-               fresh == 90 || fresh == 270 {
-                a = a.oriented(forExifOrientation: fresh == 90 ? 6 : 8)
+               fresh == 90 || fresh == 270 || fresh == 180 {
+                a = a.oriented(
+                    forExifOrientation: fresh == 90 ? 6
+                        : fresh == 270 ? 8 : 3)
             }
             if manualMirror {
                 a = a.transformed(
@@ -2856,9 +2867,9 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         guard resolvedSettings.uniqueID == currentCaptureID else { return }
         if error == nil {
             pendingLiveURL = outputFileURL
-            // 双震挂 movie 回调完成（Fu 定版）：片段真正
-            // 落盘才震，不定时猜；静图交付震动照常
-            Haptics.doubleLight()
+            // 片段完成不再额外震（Fu 2026-12-31：实况
+            // 震动太多不干脆，力度次数同拍照——只剩按下
+            // 单次 medium + 保存成功震，与拍照一致）
             BootLog.write("systemLive movie done duration=\(duration.seconds) displayTime=\(photoDisplayTime.seconds)")
         } else {
             expectingLive = false

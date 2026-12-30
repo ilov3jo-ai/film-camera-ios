@@ -397,51 +397,6 @@ struct LiquidDragBubble: View {
                     .overlay(Capsule().strokeBorder(
                         Color.white.opacity(0.35), lineWidth: 1))
             }
-            // 玻璃反射层（爸爸 2026-12-30 确认加回）：
-            // 反射由本层自绘高光产生，不采样文字层——
-            // 顶部镜面亮带 + 左上斜向流光 + 边缘轮廓光
-            // + 底部回光，全部压在气泡边缘/上部，中心
-            // 保持通透不盖字；文字仍在气泡上层且隔离
-            // 容器不动，故有玻璃反射、无字影碎片。
-            // 拖动时反射略增强，松手回落。
-            if !reduceTransparency {
-                Capsule()
-                    .fill(LinearGradient(
-                        colors: [Color.white.opacity(stretched ? 0.34 : 0.24),
-                                 Color.white.opacity(0.06),
-                                 Color.clear,
-                                 Color.white.opacity(stretched ? 0.14 : 0.08)],
-                        startPoint: .top, endPoint: .bottom))
-                    .overlay(
-                        Capsule().strokeBorder(
-                            LinearGradient(
-                                colors: [Color.white.opacity(stretched ? 0.85 : 0.65),
-                                         Color.white.opacity(0.18),
-                                         Color.white.opacity(0.45)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing),
-                            lineWidth: 1))
-                    .overlay(alignment: .top) {
-                        // 顶部镜面亮带：椭圆高光贴上缘
-                        Ellipse()
-                            .fill(Color.white.opacity(stretched ? 0.50 : 0.36))
-                            .frame(width: width * 0.62, height: height * 0.34)
-                            .blur(radius: 5)
-                            .offset(y: -height * 0.16)
-                    }
-                    .overlay {
-                        // 左上斜向流光：窄亮带斜切气泡
-                        Capsule()
-                            .fill(LinearGradient(
-                                colors: [Color.clear,
-                                         Color.white.opacity(stretched ? 0.28 : 0.18),
-                                         Color.clear],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing))
-                            .mask(Capsule())
-                    }
-                    .clipShape(Capsule())
-            }
             }
         }
         .frame(width: width, height: height)
@@ -450,12 +405,76 @@ struct LiquidDragBubble: View {
         .onChange(of: dragging) { _, now in
             // 拖动左右折射：横向拉伸加宽左右折射带，
             // 弹簧略增过冲，边缘玻璃感更明显；隔离容器
-            // 不动，文字仍在气泡上层不进折射源，无字碎片
+            // 官方透镜：文字在气泡下被折射放大变形
             withAnimation(.spring(response: 0.26,
                                   dampingFraction: 0.50)) {
                 stretched = now
             }
         }
+        .allowsHitTesting(false)
+    }
+}
+
+/// 导航透镜文字（防上下透字）：玻璃气泡在文字下层只折射
+/// 背景，永不采样字形；透镜放大靠文字副本实现——原文字层
+/// 在气泡处挖洞（destinationOut），放大副本以气泡中心为
+/// 锚缩放并严格裁进气泡内缩 3pt 的胶囊。字形碎片被裁剪
+/// 边界物理截断，上下/左右边缘不可能透出残字；拖动时
+/// 气泡在两档之间，洞与副本同步跟手，呈官方透镜观感。
+/// 静止放大 1.10、拖动 1.18，弹簧与气泡拉伸同参。
+struct LiquidLensText<Content: View>: View {
+    var width: CGFloat
+    var height: CGFloat
+    var bubbleWidth: CGFloat
+    var bubbleHeight: CGFloat
+    var centerX: CGFloat
+    var dragging: Bool
+    var stretchX: CGFloat = 1.24
+    @ViewBuilder var content: Content
+    private var lensW: CGFloat { bubbleWidth * (dragging ? stretchX : 1) }
+    private var lensH: CGFloat { bubbleHeight * (dragging ? 1.12 : 1) }
+    var body: some View {
+        ZStack(alignment: .leading) {
+            LiquidDragBubble(width: bubbleWidth, height: bubbleHeight,
+                             dragging: dragging, stretchX: stretchX)
+                .offset(x: centerX - bubbleWidth / 2)
+            content
+                .mask {
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(Color.white)
+                        Capsule()
+                            .frame(width: max(lensW - 2, 0),
+                                   height: max(lensH - 2, 0))
+                            .offset(x: centerX - (lensW - 2) / 2,
+                                    y: (height - (lensH - 2)) / 2)
+                            .blendMode(.destinationOut)
+                    }
+                    .compositingGroup()
+                    .frame(width: width, height: height,
+                           alignment: .leading)
+                }
+            content
+                .scaleEffect(dragging ? 1.18 : 1.10,
+                             anchor: UnitPoint(
+                                x: width > 0 ? centerX / width : 0.5,
+                                y: 0.5))
+                .mask {
+                    ZStack(alignment: .leading) {
+                        Color.clear
+                        Capsule()
+                            .frame(width: max(lensW - 6, 0),
+                                   height: max(lensH - 6, 0))
+                            .offset(x: centerX - (lensW - 6) / 2,
+                                    y: (height - (lensH - 6)) / 2)
+                    }
+                    .frame(width: width, height: height,
+                           alignment: .leading)
+                }
+                .accessibilityHidden(true)
+        }
+        .frame(width: width, height: height, alignment: .leading)
+        .animation(.spring(response: 0.26, dampingFraction: 0.50),
+                   value: dragging)
         .allowsHitTesting(false)
     }
 }
@@ -2156,9 +2175,10 @@ struct NativeEditTabBar: View, Equatable {
                 .overlay(Capsule().strokeBorder(
                     AppTheme.trackStroke, lineWidth: 1))
                 .frame(width: width, height: 48)
-            LiquidDragBubble(width: bubbleWidth, height: 38,
-                             dragging: dragging, stretchX: 1.20)
-                .offset(x: (dragX ?? centers[current]) - bubbleWidth / 2)
+            LiquidLensText(width: width, height: 48,
+                           bubbleWidth: bubbleWidth, bubbleHeight: 38,
+                           centerX: dragX ?? centers[current],
+                           dragging: dragging, stretchX: 1.20) {
             HStack(spacing: spacing) {
                 ForEach(Array(tabs.enumerated()), id: \.offset) { i, tab in
                     Text(tab.label)
@@ -2173,10 +2193,7 @@ struct NativeEditTabBar: View, Equatable {
                 }
             }
             .padding(pad)
-            // 文字独立合成层+提至气泡上方，不进折射源
-            .compositingGroup()
-            .zIndex(2)
-            .allowsHitTesting(false)
+            }
         }
         .frame(width: width, height: 48)
         .contentShape(Capsule())
