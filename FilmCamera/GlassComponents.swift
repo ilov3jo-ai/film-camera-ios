@@ -821,30 +821,51 @@ struct LevelOverlayHost: View {
     }
 }
 
-struct HistogramOverlayHost: View {
-    @ObservedObject var store: HistogramStore
+/// 录制计时观察隔离层：只有本视图订阅每秒发布，
+/// ContentView 持 CameraManager 引用不因计时重算整页
+struct RecordingClockHost: View {
+    @ObservedObject var clock: RecordingClock
     var body: some View {
-        HistogramBarsView(bins: store.bins).equatable()
-            .frame(width: 118, height: 44)
-            .padding(8)
-            .liquidGlass(cornerRadius: GlassRadius.capsule, clearGlass: true)
+        Text(String(format: "%d:%02d",
+                    clock.seconds / 60, clock.seconds % 60))
+            .font(.subheadline.bold().monospacedDigit())
+            .foregroundStyle(Color.appPrimaryText)
     }
 }
 
-/// 直方图柱（只依赖 bins，Equatable 跳过无关重渲染）
+struct HistogramOverlayHost: View {
+    @ObservedObject var store: HistogramStore
+    var body: some View {
+        // 不要液态框：只显示 RGB 柱体本身，不加玻璃底、描边或内边距。
+        // 尺寸沿用原小窗总占位，去框后不引发布局跳动。
+        HistogramBarsView(data: store.data).equatable()
+            .frame(width: 134, height: 60)
+    }
+}
+
+/// RGB 直方图柱（只依赖三通道数据，Equatable 跳过无关重渲染）。
+/// 三通道半透明叠加，重叠处自然混色；不绘制任何容器框。
 struct HistogramBarsView: View, Equatable {
-    var bins: [Double]
+    var data: HistogramData
     var body: some View {
         Canvas { context, size in
-            guard !bins.isEmpty else { return }
-            let barWidth = size.width / CGFloat(bins.count)
-            for (i, value) in bins.enumerated() {
-                let height = max(1, CGFloat(value) * size.height)
-                let rect = CGRect(x: CGFloat(i) * barWidth,
-                                  y: size.height - height,
-                                  width: max(1, barWidth - 1), height: height)
-                context.fill(Path(rect),
-                             with: .color(Color.appPrimaryText.opacity(0.85)))
+            guard !data.isEmpty else { return }
+            let channels: [([Double], Color)] = [
+                (data.blue, .blue),
+                (data.green, .green),
+                (data.red, .red),
+            ]
+            for (bins, color) in channels {
+                let barWidth = size.width / CGFloat(bins.count)
+                for (i, value) in bins.enumerated() {
+                    let height = max(1, CGFloat(value) * size.height)
+                    let rect = CGRect(x: CGFloat(i) * barWidth,
+                                      y: size.height - height,
+                                      width: max(1, barWidth - 1),
+                                      height: height)
+                    context.fill(Path(rect),
+                                 with: .color(color.opacity(0.58)))
+                }
             }
         }
     }

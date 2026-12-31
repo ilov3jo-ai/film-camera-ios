@@ -275,7 +275,8 @@ struct ContentView: View {
             }
             .task(id: showHistogram) { await histogramLoop() }
             .task { await idlePreviewLoop() }
-            .onChange(of: adj) { _, _ in noteInteraction() }
+            // adj 的 noteInteraction 并入段 2 的 adj onChange，
+            // 滑杆拖动每步少一次整结构体 Equatable 比对
             .onChange(of: focusPoint) { _, _ in noteInteraction() }
             .onChange(of: anyPanelOpen) { _, _ in noteInteraction() }
             .onChange(of: scenePhase) { _, phase in
@@ -327,6 +328,7 @@ struct ContentView: View {
                 camera.setOriginalMode(adj.originalMode, sharpeningEnabled: v)
             }
             .onChange(of: adj) { _, _ in
+                noteInteraction()
                 camera.setLiveFilter(stock: stock, adj: adj, cubeLUT: cubeLUT)
             }
             .onChange(of: cubeCache.count) { _, _ in
@@ -749,7 +751,7 @@ struct ContentView: View {
         camera.apertureValue = adj.aperture
     }
 
-    /// 直方图小窗数据：开启时每 0.7 秒用取景帧快照后台算亮度分布
+    /// 直方图小窗数据：开启时每 0.7 秒用取景帧快照后台算 RGB 分布
     /// 记一次操作并退出闲置降频（主线程调用）
     private func noteInteraction() {
         interactionBox.lastScheduledAt =
@@ -783,35 +785,52 @@ struct ContentView: View {
                 // 旧版在主线程取快照，每 0.7 秒卡一小下；
                 // snapshotFrame 自带锁保护，可任意线程调
                 let cam = camera
-                let bins: [Double] = await Task.detached(priority: .utility) {
-                    guard let frame = cam.snapshotFrame() else { return [] }
-                    var image = frame
-                    if image.extent.width > 96 {
-                        let scale = 96 / image.extent.width
-                        image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                let histogram: HistogramData = await Task.detached(priority: .utility) {
+                    guard let frame = cam.snapshotFrame(),
+                          frame.extent.width > 0,
+                          frame.extent.height > 0 else { return HistogramData() }
+                    // 明确渲染为 RGBA8，避免依赖 CGImage 的通道排列猜 R/G/B。
+                    let width = 96
+                    let height = max(1, Int((CGFloat(width)
+                        * frame.extent.height / frame.extent.width).rounded()))
+                    let image = frame
+                        .transformed(by: CGAffineTransform(
+                            translationX: -frame.extent.origin.x,
+                            y: -frame.extent.origin.y))
+                        .transformed(by: CGAffineTransform(
+                            scaleX: CGFloat(width) / frame.extent.width,
+                            y: CGFloat(height) / frame.extent.height))
+                    var pixels = [UInt8](repeating: 0,
+                                         count: width * height * 4)
+                    FilmProcessor.shared.context.render(
+                        image, toBitmap: &pixels, rowBytes: width * 4,
+                        bounds: CGRect(x: 0, y: 0,
+                                       width: width, height: height),
+                        format: .RGBA8,
+                        colorSpace: FilmProcessor.sRGBSpace)
+
+                    var red = [Double](repeating: 0, count: 32)
+                    var green = [Double](repeating: 0, count: 32)
+                    var blue = [Double](repeating: 0, count: 32)
+                    for i in stride(from: 0, to: pixels.count, by: 4) {
+                        red[min(31, Int(pixels[i]) * 32 / 256)] += 1
+                        green[min(31, Int(pixels[i + 1]) * 32 / 256)] += 1
+                        blue[min(31, Int(pixels[i + 2]) * 32 / 256)] += 1
                     }
-                    guard let cg = FilmProcessor.shared.context.createCGImage(
-                        image, from: image.extent),
-                          let cfData = cg.dataProvider?.data else { return [] }
-                    let data = cfData as Data
-                    let bpp = max(1, cg.bitsPerPixel / 8)
-                    var counts = [Double](repeating: 0, count: 32)
-                    var i = 0
-                    while i + 2 < data.count {
-                        let lum = (0.2126 * Double(data[i]) + 0.7152 * Double(data[i + 1])
-                                   + 0.0722 * Double(data[i + 2])) / 255
-                        counts[min(31, Int(lum * 32))] += 1
-                        i += bpp * 4
-                    }
-                    let peak = counts.max() ?? 1
-                    return counts.map { $0 / max(peak, 1) }
+                    // 三通道共用峰值：保留通道间相对强弱。
+                    let peak = max(red.max() ?? 0,
+                                   green.max() ?? 0,
+                                   blue.max() ?? 0, 1)
+                    return HistogramData(
+                        red: red.map { $0 / peak },
+                        green: green.map { $0 / peak },
+                        blue: blue.map { $0 / peak })
                 }.value
                 // 变化不明显就不发布：发布只重绘直方图小窗
                 // （HistogramOverlayHost 隔离订阅），静态场景免重渲染
-                if !bins.isEmpty,
-                   bins.count != histogramStore.bins.count
-                    || zip(bins, histogramStore.bins).contains(where: { abs($0 - $1) > 0.02 }) {
-                    histogramStore.bins = bins
+                if !histogram.isEmpty,
+                   histogram.differs(from: histogramStore.data) {
+                    histogramStore.data = histogram
                 }
             }
             try? await Task.sleep(nanoseconds: 700_000_000)
@@ -1465,10 +1484,7 @@ struct ContentView: View {
                 if camera.isRecording {
                     HStack(spacing: 6) {
                         Circle().fill(.red).frame(width: 10, height: 10)
-                        Text(String(format: "%d:%02d", camera.recordingSeconds / 60,
-                                    camera.recordingSeconds % 60))
-                            .font(.subheadline.bold().monospacedDigit())
-                            .foregroundStyle(Color.appPrimaryText)
+                        RecordingClockHost(clock: camera.recordingClock)
                     }
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .liquidGlass(cornerRadius: 999)
@@ -1616,19 +1632,13 @@ struct ContentView: View {
                         .frame(width: 28, height: 28)
                 }
                 Image(systemName: "camera.macro")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(
                         camera.isMacroActive
                             ? AppTheme.onAccent
                             : camera.macroMode == .auto
                                 ? Color.sunset
                                 : Color.appPrimaryText)
-                if camera.macroMode == .off {
-                    Capsule()
-                        .fill(Color.appPrimaryText)
-                        .frame(width: 20, height: 2)
-                        .rotationEffect(.degrees(-45))
-                }
             }
             .frame(width: 44, height: 44)
             .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
@@ -2224,18 +2234,18 @@ struct ContentView: View {
         let x = point.x + 56 <= width - 20
             ? point.x + 56 : max(point.x - 56, 20)
         return ZStack {
-            // 竖直曝光线总长 70pt（爸爸定），太阳拖动
-            // 行程 ±35 始终落在线上
+            // 竖直曝光线总长 120pt（爸爸定，对齐系统
+            // 约 120 多），太阳拖动行程 ±60 始终落在线上
             Rectangle()
                 .fill(Color.sunset.opacity(0.85))
-                .frame(width: 1, height: 70)
+                .frame(width: 1, height: 120)
                 .position(x: x, y: point.y)
                 .allowsHitTesting(false)
             Image(systemName: "sun.max.fill")
             .font(.system(size: 20, weight: .semibold))
             .foregroundStyle(Color.sunset)
             .shadow(color: .black.opacity(0.45), radius: 2)
-            .frame(width: 52, height: 72)
+            .frame(width: 52, height: 122)
             .contentShape(Rectangle())
             .position(x: x, y: point.y + focusExposureSunOffset)
             // 全局坐标：太阳跟手移动时本地坐标会漂移反馈
@@ -2247,17 +2257,17 @@ struct ContentView: View {
                     }
                     let start = focusExposureDragStart
                         ?? camera.exposureBias
-                    // 上拖变亮、下拖变暗；70pt 走满全程
+                    // 上拖变亮、下拖变暗；120pt 走满全程
                     let limits = camera.exposureBiasLimits
                     let span = max(limits.upperBound
                                    - limits.lowerBound, 0.1)
                     let delta = Float(-value.translation.height
-                                      / 70) * span
+                                      / 120) * span
                     camera.setExposureBias(
                         min(max(start + delta, limits.lowerBound),
                             limits.upperBound))
                     focusExposureSunOffset = min(
-                        max(value.translation.height, -35), 35)
+                        max(value.translation.height, -60), 60)
                 }
                 .onEnded { _ in
                     focusExposureDragStart = nil
@@ -3951,10 +3961,15 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
     func updateUIView(_ view: UIView, context: Context) {
         // 只在参数真变时写 coordinator（apply 内部逐项比对），
         // colorspace 只在直通/HDR 状态切换时重设，不逐次重建
+        // previewFPS/idlePreview 必须一并传：旧版漏传走
+        // 默认值 60/false，每次 update 都把 coordinator
+        // 已存的降频档冲回并 bump paramsVersion，同一帧
+        // 被迫重跑管线、降频门也失效（流畅专项修复）
         let spaceChanged = context.coordinator.apply(
             stock: stock, adj: adj, cubeLUT: cubeLUT, zebra: zebra,
             rawPreview: rawPreview, focusPoint: focusPoint,
             hdrPreview: hdrPreview, brightPreview: brightPreview,
+            previewFPS: previewFPS, idlePreview: idlePreview,
             reducedPreview: reducedPreview)
         if spaceChanged, let metalLayer = view.layer as? CAMetalLayer {
             // 视频直通/HDR 预览走 extended linear P3 显示 EDR 高亮；
@@ -4122,6 +4137,7 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
         /// 1 秒缓存，标签最多秒级刷新
         private var timingLabel = ""
         private var timingLabelKey = ""
+        private var timingLabelAt: TimeInterval = 0
         // 性能专项帧统计：呈现帧的 CPU 编码耗时累计，
         // 每 600 帧汇总一行日志（均值>12ms 才写，
         // 正常流畅时零日志），真机定位卡顿档位不靠猜
@@ -4344,11 +4360,17 @@ struct FilmPreviewView: UIViewRepresentable, Equatable {
                 let modeKey = snap.rawPreview ? "video/raw"
                     : snap.adj.aperture < 15.9
                         ? "photo-aperture" : "photo"
-                let key = modeKey + currentStock.id
-                    + FrameTiming.thermalLabel()
-                if key != timingLabelKey {
-                    timingLabelKey = key
-                    timingLabel = "\(modeKey)/\(FrameTiming.thermalLabel()) stock=\(currentStock.id)"
+                // 标签最多秒级刷新：主线程每帧不再加锁
+                // 读热标签+拼 key，模式/风格切换最迟
+                // 1 秒进新桶（统计口径不变）
+                if now - timingLabelAt >= 1 {
+                    timingLabelAt = now
+                    let key = modeKey + currentStock.id
+                        + FrameTiming.thermalLabel()
+                    if key != timingLabelKey {
+                        timingLabelKey = key
+                        timingLabel = "\(modeKey)/\(FrameTiming.thermalLabel()) stock=\(currentStock.id)"
+                    }
                 }
                 FrameTiming.recordBatch([
                     (.filter, (compositeStart - filterStart) * 1000),

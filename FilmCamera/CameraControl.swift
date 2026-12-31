@@ -59,7 +59,9 @@ final class CameraManager: NSObject, ObservableObject {
     /// 只建议不自动切档（像素是用户选择，不擅自改），
     /// ISO 回落到阈值 0.8 倍以下自动解除（迟滞防闪烁）
     @Published var oilyDarkHint = false
-    @Published var currentShutterSeconds: Double = 1.0/250
+    /// 无 UI 订阅（只作手动定格记录）：不发布，
+    /// 免每次曝光同步触发整个拍摄页重算（流畅专项）
+    var currentShutterSeconds: Double = 1.0/250
     /// 照片模式不再拍 Live（Fu 定版：Live 只在 Live 档），
     /// 恒 false，保留字段供旧调用点兼容
     @Published var livePhotoEnabled = false
@@ -163,7 +165,14 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var isLiveMode = false
     @Published var isLiveSynthesizing = false
     @Published var isRecording = false
-    @Published var recordingSeconds = 0
+    /// 录制计时独立仓（流畅专项）：每秒发布只刷顶栏
+    /// 计时小窗，不再重算整个拍摄页；recordingSeconds
+    /// 转发保留旧调用点口径
+    let recordingClock = RecordingClock()
+    var recordingSeconds: Int {
+        get { recordingClock.seconds }
+        set { recordingClock.seconds = newValue }
+    }
     @Published var videoFormat: VideoFormatOption = .hd30
     /// 当前视频格式是否真正以 HDR（HLG/Dolby Vision）录制，降级 SDR 时为 false
     @Published var videoHDRActive = false
@@ -396,6 +405,10 @@ final class CameraManager: NSObject, ObservableObject {
     /// 封顶 60fps，不让 UI 管线高频跑；
     /// lastFrame/Live 环形缓冲不受节流影响，静图恒最新帧
     var lastPreviewCallbackTime: Double = 0
+    /// 帧计时标签缓存（帧队列独占）：模式/热状态不变
+    /// 不逐帧拼字符串（热标签本身 1 秒缓存）
+    var captureTimingLabel = ""
+    var captureTimingLabelKey = ""
     /// ISO 采样节流（帧队列独占，续批五十）：每秒读一次
     /// device.iso 发布 currentISO + 油润暗光提示判定，
     /// 不逐帧跨线程读、不逐帧触发 UI 重算
@@ -2183,7 +2196,11 @@ final class CameraManager: NSObject, ObservableObject {
         let clamped = min(max(queueExposureBias, lower), upper)
         queueExposureBias = clamped
         DispatchQueue.main.async {
-            self.exposureBiasLimits = lower...upper
+            // 同值不重复发布：曝光拖动每步都走到这里，
+            // 范围没变也发布会让整个拍摄页跟手重算
+            if self.exposureBiasLimits != lower...upper {
+                self.exposureBiasLimits = lower...upper
+            }
         }
         // 油润 -0.3EV 只叠加到设备下发值：用户滑杆值
         // queueExposureBias/发布值不变（滑杆不跳、切走
@@ -2816,14 +2833,21 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
                     && snap.photoTierRaw >= 24
                     && iso >= (lastOilyDarkHint
                                ? threshold * 0.8 : threshold)
+                // currentISO 的 UI 用途只有预览降级阈值
+                // （>=1600）与暗光提示文案：只在跨阈值或
+                // 提示翻转时发布精确值，旧版 ISO 变化 >5%
+                // 每秒发布、整个拍摄页每秒重算（流畅专项）
+                let degrade = LumenConstants.previewDegradeISO
                 let isoChanged = lastPublishedISO == 0
-                    || abs(iso - lastPublishedISO)
-                        / lastPublishedISO > 0.05
+                    || (iso >= degrade)
+                        != (lastPublishedISO >= degrade)
                 if isoChanged || hint != lastOilyDarkHint {
                     lastPublishedISO = iso
                     lastOilyDarkHint = hint
                     DispatchQueue.main.async {
-                        if isoChanged { self.currentISO = iso }
+                        if isoChanged || hint {
+                            self.currentISO = iso
+                        }
                         if self.oilyDarkHint != hint {
                             self.oilyDarkHint = hint
                             if hint {
@@ -2886,16 +2910,9 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
         // 省电自适应：照片/Live 常态 60，发热 fair 45、
         // serious/critical/低电量 30，回调与呈现同档
         // （CameraView previewFPS 同口径）；视频按档位不变
-        let thermalCap: Double
-        switch ProcessInfo.processInfo.thermalState {
-        case .critical, .serious:
-            thermalCap = 30
-        case .fair:
-            thermalCap = 45
-        default:
-            thermalCap = ProcessInfo.processInfo
-                .isLowPowerModeEnabled ? 30 : 60
-        }
+        // 热状态/低电量 1 秒缓存（FrameTiming），
+        // 帧回调不再逐帧读 ProcessInfo 两属性
+        let thermalCap = FrameTiming.previewFPSCap()
         let previewFPS = snap.videoMode && !snap.liveMode
             ? snap.videoFormat.fps : thermalCap
         let minInterval = 0.9 / max(previewFPS, 1)
@@ -2903,10 +2920,18 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate,
             || frameTime < lastPreviewCallbackTime {
             lastPreviewCallbackTime = frameTime
             onFrame?(image)
+            let modeKey = snap.liveMode ? "live"
+                : snap.videoMode ? "video" : "photo"
+            let key = modeKey + FrameTiming.thermalLabel()
+            if key != captureTimingLabelKey {
+                captureTimingLabelKey = key
+                captureTimingLabel =
+                    "\(modeKey)/\(FrameTiming.thermalLabel())"
+            }
             FrameTiming.record(
                 .capture,
                 ms: (Date().timeIntervalSince1970 - captureStart) * 1000,
-                label: "\(snap.liveMode ? "live" : snap.videoMode ? "video" : "photo")/\(FrameTiming.thermalLabel())")
+                label: captureTimingLabel)
         }
         // 系统 Live 不再喂手动环形缓冲（合成代码保留作
         // 回退，恢复需切回旧管线）；预览帧照常供取景

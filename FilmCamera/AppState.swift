@@ -281,10 +281,39 @@ final class LevelMonitor: ObservableObject {
     }
 }
 
+/// RGB 直方图数据：三通道共用同一峰值归一化，
+/// 保留红、绿、蓝之间的相对强弱，不把弱通道单独拉满。
+struct HistogramData: Equatable {
+    var red: [Double] = []
+    var green: [Double] = []
+    var blue: [Double] = []
+
+    var isEmpty: Bool {
+        red.isEmpty || green.isEmpty || blue.isEmpty
+    }
+
+    /// 任一通道变化超过阈值才值得重绘小窗。
+    func differs(from other: HistogramData, threshold: Double = 0.02) -> Bool {
+        guard red.count == other.red.count,
+              green.count == other.green.count,
+              blue.count == other.blue.count else { return true }
+        return zip(red, other.red).contains { abs($0 - $1) > threshold }
+            || zip(green, other.green).contains { abs($0 - $1) > threshold }
+            || zip(blue, other.blue).contains { abs($0 - $1) > threshold }
+    }
+}
+
 /// 直方图数据仓：发布只被 HistogramOverlayHost 观察，
-/// ContentView 不订阅，bins 更新不再重算整个拍摄页
+/// ContentView 不订阅，数据更新不再重算整个拍摄页
 final class HistogramStore: ObservableObject {
-    @Published var bins: [Double] = []
+    @Published var data = HistogramData()
+}
+
+/// 录制计时仓：每秒发布只被 RecordingClockHost 观察，
+/// 不再经 CameraManager 的 @Published 触发整个拍摄页
+/// 每秒重算（流畅专项状态隔离，显示口径不变）
+final class RecordingClock: ObservableObject {
+    @Published var seconds = 0
 }
 
 /// 全部风格缩略图的内存缓存：只生成一次（192px 小图，十余张内存可忽略），

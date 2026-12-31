@@ -110,26 +110,45 @@ enum FrameTiming {
     /// 本就秒级变化，缓存不影响分桶口径
     private static var cachedThermal = "nominal"
     private static var cachedThermalAt: TimeInterval = 0
+    /// 预览帧率上限与热标签同缓存：常态 60、fair 45、
+    /// serious/critical/低电量 30（与 CameraView
+    /// previewFPS 同口径），帧回调不再逐帧读 ProcessInfo
+    private static var cachedFPSCap: Double = 60
 
-    static func thermalLabel() -> String {
+    private static func refreshThermalCacheIfNeeded() {
         let now = CFAbsoluteTimeGetCurrent()
         lock.lock()
-        if now - cachedThermalAt < 1 {
-            let v = cachedThermal; lock.unlock(); return v
-        }
+        let fresh = now - cachedThermalAt < 1
         lock.unlock()
+        guard !fresh else { return }
         let v: String
+        let cap: Double
         switch ProcessInfo.processInfo.thermalState {
-        case .fair: v = "fair"
-        case .serious: v = "serious"
-        case .critical: v = "critical"
+        case .fair: v = "fair"; cap = 45
+        case .serious: v = "serious"; cap = 30
+        case .critical: v = "critical"; cap = 30
         default:
-            v = ProcessInfo.processInfo
-                .isLowPowerModeEnabled ? "lowpower" : "nominal"
+            let low = ProcessInfo.processInfo
+                .isLowPowerModeEnabled
+            v = low ? "lowpower" : "nominal"
+            cap = low ? 30 : 60
         }
-        lock.lock(); cachedThermal = v; cachedThermalAt = now
+        lock.lock()
+        cachedThermal = v; cachedFPSCap = cap
+        cachedThermalAt = now
         lock.unlock()
-        return v
+    }
+
+    static func thermalLabel() -> String {
+        refreshThermalCacheIfNeeded()
+        lock.lock(); defer { lock.unlock() }
+        return cachedThermal
+    }
+
+    static func previewFPSCap() -> Double {
+        refreshThermalCacheIfNeeded()
+        lock.lock(); defer { lock.unlock() }
+        return cachedFPSCap
     }
 
     static func record(_ stage: Stage, ms: Double, label: String) {

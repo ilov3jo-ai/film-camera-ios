@@ -1705,6 +1705,12 @@ final class FilmProcessor {
 
     /// 过曝斑马纹：亮度 >0.95 区域叠红白斜纹（仅预览，不进成片）
     func applyZebra(_ img: CIImage, extent: CGRect) -> CIImage {
+        // 掩膜必须钳到 0...1（Fu 2026-12-31 一片白修复）：
+        // 旧版 (亮度-0.95)×20 未钳制，非过曝区掩膜为大负值，
+        // 再经 multiply 抠 alpha + sourceOver 合成，负 alpha
+        // 把背景放大顶成全屏白。现掩膜钳制后走官方
+        // CIBlendWithMask：掩膜 0 处原图、1 处斜纹，
+        // 0.95→1.0 渐入带不变。
         var mask = img.applyingFilter("CIColorMatrix", parameters: [
             "inputRVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
             "inputGVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
@@ -1716,20 +1722,35 @@ final class FilmProcessor {
             "inputGVector": CIVector(x: 0, y: 20, z: 0, w: 0),
             "inputBVector": CIVector(x: 0, y: 0, z: 20, w: 0),
             "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)])
+        mask = mask.applyingFilter("CIColorClamp", parameters: [
+            "inputMinComponents": CIVector(x: 0, y: 0, z: 0, w: 1),
+            "inputMaxComponents": CIVector(x: 1, y: 1, z: 1, w: 1)])
+            .cropped(to: extent)
         guard let stripes = CIFilter(name: "CIStripesGenerator", parameters: [
             "inputCenter": CIVector(x: extent.midX, y: extent.midY),
-            "inputColor0": CIColor(red: 1, green: 0.1, blue: 0.1, alpha: 0.85),
-            "inputColor1": CIColor(red: 1, green: 1, blue: 1, alpha: 0.85),
+            "inputColor0": CIColor(red: 1, green: 0.1, blue: 0.1, alpha: 1),
+            "inputColor1": CIColor(red: 1, green: 1, blue: 1, alpha: 1),
             "inputWidth": max(6, extent.width * 0.012),
             "inputSharpness": 1])?.outputImage else { return img }
-        let rotated = stripes.transformed(by: CGAffineTransform(rotationAngle: .pi / 4))
-        let zebraLayer = rotated.applyingFilter("CIMultiplyBlendMode",
-            parameters: [kCIInputBackgroundImageKey: mask]).cropped(to: extent)
-        // mask 黑处 multiply 后为黑，用 screen 前先按 mask 抠 alpha
-        let keyed = zebraLayer.applyingFilter("CIColorMatrix", parameters: [
-            "inputAVector": CIVector(x: 0.33, y: 0.33, z: 0.33, w: 0)])
-        return keyed.applyingFilter("CISourceOverCompositing",
-            parameters: [kCIInputBackgroundImageKey: img]).cropped(to: extent)
+        // 斜纹绕画面中心转 45°（旧版绕原点转，条纹整体
+        // 偏移）；先裁对角线方块再转，旋转后仍全覆盖画面
+        let diag = hypot(extent.width, extent.height)
+        let square = CGRect(x: extent.midX - diag / 2,
+                            y: extent.midY - diag / 2,
+                            width: diag, height: diag)
+        let cosA = CGFloat(cos(Double.pi / 4))
+        let sinA = CGFloat(sin(Double.pi / 4))
+        let cx = extent.midX, cy = extent.midY
+        let rotateAboutCenter = CGAffineTransform(
+            a: cosA, b: sinA, c: -sinA, d: cosA,
+            tx: cx - (cosA * cx - sinA * cy),
+            ty: cy - (sinA * cx + cosA * cy))
+        let rotated = stripes.cropped(to: square)
+            .transformed(by: rotateAboutCenter)
+            .cropped(to: extent)
+        return rotated.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: img,
+            kCIInputMaskImageKey: mask]).cropped(to: extent)
     }
 
     // MARK: - 自定义二维调色板（色调/颜色/调色板强度）
