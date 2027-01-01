@@ -73,15 +73,31 @@ enum ExportImageNormalizer {
         return image.jpegData(compressionQuality: 0.98) ?? data
     }
 
-    /// 文件缩略图/看图降采样（ImageIO，不全图进内存）
+    /// 文件缩略图/看图降采样（ImageIO，不全图进内存）。
+    /// 先试文件内嵌缩略图（HEIC/JPEG 自带，免全图解码，
+    /// 相册网格加载快一个量级）；内嵌图尺寸够目标九成才
+    /// 用，不够再走 FromImageAlways 现解，画质不降。
+    /// ShouldCacheImmediately 让解码在本后台线程完成，
+    /// 不把首次渲染解码留给主线程滚动掉帧。
     static func downsampledImage(url: URL, maxPixelSize: CGFloat) -> UIImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
             return nil
         }
+        let embeddedOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true]
+        if let cg = CGImageSourceCreateThumbnailAtIndex(
+            source, 0, embeddedOptions as CFDictionary),
+           CGFloat(max(cg.width, cg.height)) >= maxPixelSize * 0.9 {
+            return UIImage(cgImage: cg)
+        }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize]
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true]
         guard let cg = CGImageSourceCreateThumbnailAtIndex(
             source, 0, options as CFDictionary) else { return nil }
         return UIImage(cgImage: cg)
