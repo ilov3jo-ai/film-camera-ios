@@ -494,6 +494,195 @@ enum PhotoSaver {
 
     // MARK: EXIF GPS 嵌入 / 读取（APP 内相册文件自带地点，导出不丢）
 
+    /// 无损元数据拷贝：CGImageDestinationCopyImageSource
+    /// 原样复制像素码流（HEIF gain map 随行），只合并
+    /// 新元数据。字段经 CGImageMetadataSetValueMatching-
+    /// ImageProperty 桥接到 EXIF/TIFF/GPS 字典。写完回读
+    /// 校验，任一关键项不齐返回 nil，调用方回退重编码。
+    private static func losslessEmbedding(
+        location: CLLocation?, comment: String?,
+        captureMetadata: [String: Any]?,
+        liveIdentifier: String?,
+        source: CGImageSource, type: CFString, count: Int,
+        originalData: Data) -> Data? {
+        // MakerApple 17（Live 配对标识）无桥接字典，
+        // 需新写标识时直接回退重编码，不赌
+        guard liveIdentifier == nil else { return nil }
+        let metadata = CGImageMetadataCreateMutable()
+        func set(_ dict: CFString, _ key: CFString, _ value: Any) {
+            _ = CGImageMetadataSetValueMatchingImageProperty(
+                metadata, dict, key, value as CFTypeRef)
+        }
+        // 拍摄参数（captureMetadata 的 TIFF/EXIF 子字典）：
+        // 方向/像素尺寸不带（以成片文件自身为准），
+        // 焦距哨兵/超界不写（宁缺勿错，同重编码路口径）
+        var lensOverride: String?
+        if let captureMetadata {
+            let src = normalizedKeys(captureMetadata)
+            let tiff = normalizedKeys(
+                src[kCGImagePropertyTIFFDictionary as String])
+            for (k, v) in tiff
+            where k != (kCGImagePropertyTIFFOrientation as String) {
+                set(kCGImagePropertyTIFFDictionary,
+                    k as CFString, v)
+            }
+            let exif = normalizedKeys(
+                src[kCGImagePropertyExifDictionary as String])
+            for (k, v) in exif {
+                if k == (kCGImagePropertyExifFocalLenIn35mmFilm
+                            as String),
+                   let f = (v as? NSNumber)?.doubleValue {
+                    guard f > 0, f <= 400 else { continue }
+                    set(kCGImagePropertyExifDictionary,
+                        k as CFString, Int(f.rounded()))
+                    continue
+                }
+                if k == (kCGImagePropertyExifFocalLength as String),
+                   let f = (v as? NSNumber)?.doubleValue,
+                   !(f > 0 && f <= 400) { continue }
+                if k == (kCGImagePropertyExifPixelXDimension
+                            as String)
+                    || k == (kCGImagePropertyExifPixelYDimension
+                                as String) { continue }
+                set(kCGImagePropertyExifDictionary,
+                    k as CFString, v)
+            }
+            if let lens = exif[kCGImagePropertyExifLensModel
+                                  as String] as? String,
+               !lens.contains("摄像头") {
+                lensOverride = chineseLensModel(
+                    existing: lens,
+                    focal35: (exif[kCGImagePropertyExifFocalLenIn35mmFilm
+                                      as String] as? NSNumber)?
+                        .doubleValue,
+                    physical: (exif[kCGImagePropertyExifFocalLength
+                                       as String] as? NSNumber)?
+                        .doubleValue,
+                    fNumber: (exif[kCGImagePropertyExifFNumber
+                                      as String] as? NSNumber)?
+                        .doubleValue)
+            }
+        }
+        // 文件已有英文镜头名（直通原文件）同样改中文
+        if lensOverride == nil,
+           let existing = shootingInfo(from: originalData).lensModel,
+           !existing.contains("摄像头") {
+            let info = shootingInfo(from: originalData)
+            lensOverride = chineseLensModel(
+                existing: existing,
+                focal35: info.focalLength35MM,
+                physical: info.focalLengthMM,
+                fNumber: info.fNumber)
+        }
+        if let lensOverride {
+            set(kCGImagePropertyExifDictionary,
+                kCGImagePropertyExifLensModel, lensOverride)
+            set(kCGImagePropertyExifDictionary,
+                kCGImagePropertyExifLensMake, "Apple")
+        }
+        if let comment, !comment.isEmpty {
+            set(kCGImagePropertyExifDictionary,
+                kCGImagePropertyExifUserComment, comment)
+            set(kCGImagePropertyTIFFDictionary,
+                kCGImagePropertyTIFFImageDescription, comment)
+        }
+        if let location {
+            let coord = location.coordinate
+            let utc = DateFormatter()
+            utc.locale = Locale(identifier: "en_US_POSIX")
+            utc.timeZone = TimeZone(secondsFromGMT: 0)
+            utc.dateFormat = "yyyy:MM:dd"
+            let dateStamp = utc.string(from: location.timestamp)
+            utc.dateFormat = "HH:mm:ss"
+            let gps = kCGImagePropertyGPSDictionary
+            set(gps, kCGImagePropertyGPSVersion, [2, 3, 0, 0])
+            set(gps, kCGImagePropertyGPSLatitude,
+                abs(coord.latitude))
+            set(gps, kCGImagePropertyGPSLatitudeRef,
+                coord.latitude >= 0 ? "N" : "S")
+            set(gps, kCGImagePropertyGPSLongitude,
+                abs(coord.longitude))
+            set(gps, kCGImagePropertyGPSLongitudeRef,
+                coord.longitude >= 0 ? "E" : "W")
+            set(gps, kCGImagePropertyGPSAltitude,
+                abs(location.altitude))
+            set(gps, kCGImagePropertyGPSAltitudeRef,
+                location.altitude >= 0 ? 0 : 1)
+            set(gps, kCGImagePropertyGPSDateStamp, dateStamp)
+            set(gps, kCGImagePropertyGPSTimeStamp,
+                utc.string(from: location.timestamp))
+            set(gps, kCGImagePropertyGPSHPositioningError,
+                location.horizontalAccuracy)
+            if location.speed >= 0 {
+                set(gps, kCGImagePropertyGPSSpeed,
+                    location.speed * 3.6)
+                set(gps, kCGImagePropertyGPSSpeedRef, "K")
+            }
+            if location.course >= 0 {
+                set(gps, kCGImagePropertyGPSImgDirection,
+                    location.course)
+                set(gps, kCGImagePropertyGPSImgDirectionRef, "T")
+            }
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+                out as CFMutableData, type, count, nil)
+        else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageDestinationMetadata: metadata,
+            kCGImageDestinationMergeMetadata: true,
+        ]
+        var error: Unmanaged<CFError>?
+        guard CGImageDestinationCopyImageSource(
+                dest, source, options as CFDictionary, &error),
+              out.length > 0 else { return nil }
+        let result = out as Data
+        // 回读校验：关键项不齐即回退重编码
+        if let comment, !comment.isEmpty,
+           userComment(from: result) != comment { return nil }
+        if let location {
+            guard let got = gpsLocation(from: result),
+                  abs(got.coordinate.latitude
+                      - location.coordinate.latitude) < 1e-4,
+                  abs(got.coordinate.longitude
+                      - location.coordinate.longitude) < 1e-4
+            else { return nil }
+        }
+        let before = shootingInfo(from: originalData)
+        let after = shootingInfo(from: result)
+        if before.pixelWidth != after.pixelWidth
+            || before.pixelHeight != after.pixelHeight {
+            return nil
+        }
+        // HDR gain map 必须随行：原图有、拷贝后没有即回退
+        func hasGainMap(_ data: Data) -> Bool {
+            guard let gain = CIImage(data: data, options: [
+                    .auxiliaryHDRGainMap: true])
+            else { return false }
+            return gain.extent.width > 0 && gain.extent.height > 0
+        }
+        if hasGainMap(originalData), !hasGainMap(result) {
+            return nil
+        }
+        if let lens = after.lensModel,
+           !lens.contains("摄像头") { return nil }
+        if captureMetadata != nil {
+            // captureMetadata 里有的拍摄参数，成片必须读得回
+            let want = shootingInfo(fromMetadata: captureMetadata)
+            if want.model != nil, after.model == nil { return nil }
+            if want.iso != nil, after.iso == nil { return nil }
+            if want.fNumber != nil, after.fNumber == nil {
+                return nil
+            }
+            if want.exposureTimeSeconds != nil,
+               after.exposureTimeSeconds == nil { return nil }
+            if want.lensModel != nil, after.lensModel == nil {
+                return nil
+            }
+        }
+        return result
+    }
+
     /// 一次重编码同时写 GPS + 滤镜名（EXIF UserComment +
     /// TIFF ImageDescription）：相册上滑信息卡靠它显示
     /// 「哪个滤镜拍的」快速对比，导出系统相册也随文件走。
@@ -573,6 +762,24 @@ enum PhotoSaver {
               let type = CGImageSourceGetType(source) else { return data }
         let count = CGImageSourceGetCount(source)
         guard count > 0 else { return data }
+        // 拍照提速：先走无损元数据拷贝（像素码流原样复制、
+        // 只换元数据），省掉整张 24/48MP 第二次重编码——
+        // 旧链路 renderHEIF 编一次、这里为写 GPS/滤镜名/
+        // 拍摄参数再编一次，是保存耗时大头。无损路写完
+        // 逐项回读校验（GPS/说明/镜头中文名/拍摄参数/
+        // Live 标识/像素尺寸），任一不齐自动回退下方
+        // 重编码旧路，正确性不靠赌 ImageIO 桥接行为。
+        let embedStart = CFAbsoluteTimeGetCurrent()
+        if let lossless = losslessEmbedding(
+            location: validLocation, comment: comment,
+            captureMetadata: captureMetadata,
+            liveIdentifier: liveIdentifierToWrite,
+            source: source, type: type, count: count,
+            originalData: data) {
+            BootLog.write("metadata embed lossless ms=\(Int((CFAbsoluteTimeGetCurrent() - embedStart) * 1000)) bytes=\(data.count)->\(lossless.count)")
+            return lossless
+        }
+        BootLog.write("metadata embed lossless fallback to reencode")
         var gps: [CFString: Any]?
         if let location = validLocation {
             let coord = location.coordinate

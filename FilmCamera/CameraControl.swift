@@ -153,6 +153,9 @@ final class CameraManager: NSObject, ObservableObject {
     /// 快门声音（设置页）
     var shutterSound = true
     @Published var isCapturing = false
+    /// 整机提速：上一张处理中再按快门不吞掉，排队一张，
+    /// 上一张释放快门后立即自动拍（单槽状态不变，不做多张队列）
+    private var queuedCaptureWantLive: Bool?
     /// AE/AF 长按锁定（续批四十九）：锁定后场景变化不自动
     /// 恢复连续对焦/测光，点按取景或切模式解锁
     @Published var aeAfLocked = false
@@ -246,6 +249,9 @@ final class CameraManager: NSObject, ObservableObject {
     var captureTimeout: DispatchWorkItem?
     /// 当前拍摄的 uniqueID：超时/失败后迟到的回调凭此丢弃，防串到下一张
     var currentCaptureID: Int64?
+    /// 快门按下时刻（拍照提速计时：按下->静图回调完成，
+    /// 与保存段日志拼全链路，真机定位瓶颈段）
+    var capturePressAt: TimeInterval = 0
     /// 会话队列副本：避免帧/会话线程跨线程读 @Published（数据竞态）
     var queueResolution: PhotoResolution = .mp24
     var queueRawEnabled = false
@@ -1150,6 +1156,22 @@ final class CameraManager: NSObject, ObservableObject {
             ? .mp48 : .mp24
     }
 
+    /// 当前模式下的像素上限：实况开防抖时封顶 24MP。
+    /// 系统相机在 48MP（HEIF Max）下本就不提供 Live Photo，
+    /// 48MP format 的 photoLive 连接 active 防抖恒 off
+    /// （Fu 真机提示「主摄 48MP 格式不支持防抖」），不是
+    /// 探针误判。开防抖自动实际切 24MP（偏好档不改），
+    /// 关防抖/退实况按偏好恢复 48MP。
+    func effectiveTierCap(for device: AVCaptureDevice)
+        -> PhotoResolution {
+        let cap = Self.tierCap(for: device)
+        if queueLiveMode, queueLiveStabilization != .off,
+           cap.rawValue > PhotoResolution.mp24.rawValue {
+            return .mp24
+        }
+        return cap
+    }
+
     /// 按当前镜头重申像素档（会话队列、调用方 begin/commit
     /// 内）：偏好档先按镜头上限钳制，达不到逐档回退可达
     /// 最高档，actualPhotoTier 与 maxPhotoDimensions 同步
@@ -1160,7 +1182,7 @@ final class CameraManager: NSObject, ObservableObject {
     @discardableResult
     func applyPhotoTier(device: AVCaptureDevice,
                                 reason: String) -> PhotoResolution {
-        let cap = Self.tierCap(for: device)
+        let cap = effectiveTierCap(for: device)
         let wanted = PhotoResolution(
             rawValue: min(queueResolution.rawValue, cap.rawValue))
             ?? .mp12
@@ -1237,6 +1259,26 @@ final class CameraManager: NSObject, ObservableObject {
             : []
     }
 
+    /// 拍照提速（会话队列调用，输出已挂会话后才有意义）：
+    /// 零快门延迟（环形缓冲取按下瞬间帧）+ 响应式采集
+    /// （上一张处理中即可开始下一张采集），两者都不降
+    /// 画质（WWDC23 同口径，Deep Fusion 最高质量保留）。
+    /// 快速采集优先（连拍自动降 quality->balanced）会
+    /// 降画质，明确不开。支持标志随 format/镜头变化，
+    /// reconcile 定版时重申，值相同不重复下发。
+    func enableResponsiveCapture() {
+        guard session.outputs.contains(photoOutput) else { return }
+        if photoOutput.isZeroShutterLagSupported,
+           !photoOutput.isZeroShutterLagEnabled {
+            photoOutput.isZeroShutterLagEnabled = true
+        }
+        if photoOutput.isResponsiveCaptureSupported,
+           !photoOutput.isResponsiveCaptureEnabled {
+            photoOutput.isResponsiveCaptureEnabled = true
+        }
+        BootLog.verbose("responsiveCapture zeroLag=\(photoOutput.isZeroShutterLagSupported)/\(photoOutput.isZeroShutterLagEnabled) responsive=\(photoOutput.isResponsiveCaptureSupported)/\(photoOutput.isResponsiveCaptureEnabled)")
+    }
+
     /// 照片/Live 配置定版（会话队列调用，自带 begin/commit）：
     /// 照片档不拍 Live（Fu 定版）；Live 档是照片管线变体，
     /// 在此最终配置下探针 isLivePhotoCaptureSupported，
@@ -1286,7 +1328,7 @@ final class CameraManager: NSObject, ObservableObject {
         // 重申；全相符才走快速路径不加延迟。旧版只比
         // actualPhotoTier 记忆值，记忆与实际尺寸脱节时
         // 拍照兜底不重配，卡 12MP 自愈不了。
-        let cap = Self.tierCap(for: currentDevice)
+        let cap = effectiveTierCap(for: currentDevice)
         let wantedTier = min(queueResolution.rawValue, cap.rawValue)
         if forceSearch || actualPhotoTier.rawValue != wantedTier
             || photoTierDimMismatch {
@@ -1294,6 +1336,7 @@ final class CameraManager: NSObject, ObservableObject {
                            reason: "reconcile:\(reason)")
         }
         photoOutput.maxPhotoQualityPrioritization = .quality
+        enableResponsiveCapture()
         configureDepthDelivery()
         applyConnectionSettings()
         // 防抖先定版再探针：Live 预览与 photoLive 片段连接
@@ -1418,7 +1461,7 @@ final class CameraManager: NSObject, ObservableObject {
                 var text = actualTier == target
                     ? String(format: "已切换 \(target.label)（%d×%d · %.0fMP）",
                              dim.width, dim.height, mp)
-                    : "偏好 \(target.label)，当前实际 \(actualTier.label)（Live 约束，关 Live 恢复）"
+                    : "偏好 \(target.label)，当前实际 \(actualTier.label)（实况防抖约束，关防抖恢复）"
                 if liveOK { text += " · Live 开" }
                 if stabUnavailable {
                     text += " · Live 防抖不可用"
@@ -1600,8 +1643,17 @@ final class CameraManager: NSObject, ObservableObject {
             default: lensName = "主摄"
             }
             let tierLabel = actualPhotoTier.label
+            // 偏好 48MP 但实况防抖实际切了 24MP：明示自动切档，
+            // 不让用户以为还在 48MP 拍
+            let autoDowngraded48 = queueLiveMode
+                && queueResolution == .mp48
+                && actualPhotoTier == .mp24
             DispatchQueue.main.async {
-                if self.queueLiveMode, actual.rawValue < selected.rawValue {
+                if autoDowngraded48, actual != .off,
+                   actual.rawValue >= selected.rawValue {
+                    self.onStabilizationMessage?(
+                        "48MP 不支持实况防抖，已自动切 24MP · 防抖\(actual.label)")
+                } else if self.queueLiveMode, actual.rawValue < selected.rawValue {
                     self.onStabilizationMessage?(
                         capped4K60
                         ? "4K60 防抖最高二级，已按\(actual.label)生效"
@@ -2152,7 +2204,7 @@ final class CameraManager: NSObject, ObservableObject {
                       let device = self.device,
                       self.session.outputs.contains(self.photoOutput)
                 else { return }
-                let cap = Self.tierCap(for: device)
+                let cap = self.effectiveTierCap(for: device)
                 let wanted = min(self.queueResolution.rawValue,
                                  cap.rawValue)
                 if self.actualPhotoTier.rawValue != wanted
@@ -2597,13 +2649,20 @@ final class CameraManager: NSObject, ObservableObject {
     /// wantLive=true 仅 Live 档点按：系统一次拍静图+带
     /// 声音片段；照片档 wantLive=false 只拍静图
     func capturePhoto(wantLive: Bool = false) {
-        guard !isCapturing, !isSwitchingResolution, !isVideoMode else { return }
+        if isCapturing {
+            // 处理中按下：排队一张（连按只留最后一次意图），
+            // 不再静默吞掉；释放快门时自动执行
+            queuedCaptureWantLive = wantLive
+            return
+        }
+        guard !isSwitchingResolution, !isVideoMode else { return }
         guard !wantLive || isLiveMode else { return }
         if isInterrupted {
             errorMessage = "相机被系统打断，恢复后即可拍摄"
             return
         }
         guard thermalCaptureGate() else { return }
+        capturePressAt = CFAbsoluteTimeGetCurrent()
         isCapturing = true
         // 系统 Live 在飞锁：复用合成锁挡模式切换，movie
         // 回调/完成/超时/失败各路径统一解锁（见下方）
@@ -2630,8 +2689,7 @@ final class CameraManager: NSObject, ObservableObject {
             guard self.session.isRunning,
                   self.photoOutput.connection(with: .video)?.isActive == true else {
                 DispatchQueue.main.async {
-                    self.isCapturing = false
-                    self.isLiveSynthesizing = false
+                    self.releaseShutterAndRunQueued()
                     self.errorMessage = "相机尚未就绪，请稍后再试"
                 }
                 return
@@ -2655,14 +2713,14 @@ final class CameraManager: NSObject, ObservableObject {
             // 拍摄前只发布 active 实际档，不再改 preferred：
             // reconcile 已在开 Live 前定版，临拍改 preferred
             // 会打断 Live 预录/翻转 Live 支持
-            self.publishActualStabilization()
-            BootLog.write("capture stabilization live=\(liveReady) photoLiveActive=\(self.photoLiveActiveStabilizationMode.rawValue) previewActive=\(self.videoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1)")
+            if wantLive { self.publishActualStabilization() }
+            BootLog.verbose("capture stabilization live=\(liveReady) photoLiveActive=\(self.photoLiveActiveStabilizationMode.rawValue) previewActive=\(self.videoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1)")
             // 原生/油润/胶片采集口径明示：三者恒 .quality
             // 最高融合不降档（降档曾致油润画质差一截）；
             // 区别只在油润设备曝光 -0.3EV（见
             // applyExposureBiasToDevice）与后处理去锐化
             // （FilmProcessor originalMode&&!sharpening）。
-            BootLog.write("capture preset=\(self.queueOilyPreset ? "oily" : self.queueOriginalMode ? "native" : "film") tier=\(self.actualPhotoTier.label) pref=\(self.queueResolution.label) maxPhoto=\(self.photoOutput.maxPhotoDimensions.width)x\(self.photoOutput.maxPhotoDimensions.height) device=\(self.device?.deviceType.rawValue ?? "nil") zoom=\(self.queueDisplayZoom)")
+            BootLog.verbose("capture preset=\(self.queueOilyPreset ? "oily" : self.queueOriginalMode ? "native" : "film") tier=\(self.actualPhotoTier.label) pref=\(self.queueResolution.label) maxPhoto=\(self.photoOutput.maxPhotoDimensions.width)x\(self.photoOutput.maxPhotoDimensions.height) device=\(self.device?.deviceType.rawValue ?? "nil") zoom=\(self.queueDisplayZoom)")
             self.pendingLocation = captureLocation
             self.pendingCropAspect = aspect
             // RAW/ProRAW：raw 像素格式 + 处理后 HEVC 双路输出，编辑页用 RAW 重新影调。
@@ -2694,7 +2752,7 @@ final class CameraManager: NSObject, ObservableObject {
             // Live 降档搜索时可能已降上限），按上限钳制。
             settings.photoQualityPrioritization =
                 self.photoOutput.maxPhotoQualityPrioritization
-            BootLog.write("photoQualityPrioritization=\(settings.photoQualityPrioritization.rawValue) (always max)")
+            BootLog.verbose("photoQualityPrioritization=\(settings.photoQualityPrioritization.rawValue) (always max)")
             if let device = self.device, device.hasFlash,
                self.photoOutput.supportedFlashModes.contains(flash) {
                 settings.flashMode = flash
@@ -2713,7 +2771,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.expectingLive = wantLive && liveReady && !flashBlocksLive
                 && self.photoOutput.isLivePhotoCaptureSupported
                 && self.photoOutput.isLivePhotoCaptureEnabled
-            BootLog.write("capture live want=\(wantLive) supported=\(self.photoOutput.isLivePhotoCaptureSupported) enabled=\(self.photoOutput.isLivePhotoCaptureEnabled) expecting=\(self.expectingLive) flashBlocksLive=\(flashBlocksLive)")
+            BootLog.verbose("capture live want=\(wantLive) supported=\(self.photoOutput.isLivePhotoCaptureSupported) enabled=\(self.photoOutput.isLivePhotoCaptureEnabled) expecting=\(self.expectingLive) flashBlocksLive=\(flashBlocksLive)")
             if wantLive && !self.expectingLive {
                 DispatchQueue.main.async {
                     self.onVideoMessage?(flashBlocksLive
@@ -2749,7 +2807,7 @@ final class CameraManager: NSObject, ObservableObject {
                             .contains($0)
                     }
                 : [AVSemanticSegmentationMatte.MatteType]()
-            BootLog.write("capture aperture=\(self.apertureValue) depth=\(settings.isDepthDataDeliveryEnabled) matte=\(settings.isPortraitEffectsMatteDeliveryEnabled) semantic=\(settings.enabledSemanticSegmentationMatteTypes.count)")
+            BootLog.verbose("capture aperture=\(self.apertureValue) depth=\(settings.isDepthDataDeliveryEnabled) matte=\(settings.isPortraitEffectsMatteDeliveryEnabled) semantic=\(settings.enabledSemanticSegmentationMatteTypes.count)")
             if self.expectingLive {
                 let url = FileManager.default.temporaryDirectory
                     .appendingPathComponent("live-\(UUID().uuidString).mov")
@@ -2774,8 +2832,7 @@ final class CameraManager: NSObject, ObservableObject {
                     self.pendingCropAspect = nil
                     self.pendingFreshCaptureAngle = nil
                     DispatchQueue.main.async {
-                        self.isCapturing = false
-                        self.isLiveSynthesizing = false
+                        self.releaseShutterAndRunQueued()
                         self.errorMessage = "拍照超时，请重试"
                     }
                 }
@@ -2784,6 +2841,17 @@ final class CameraManager: NSObject, ObservableObject {
             self.sessionQueue.asyncAfter(
                 deadline: .now() + 10, execute: timeout)
             self.photoOutput.capturePhoto(with: settings, delegate: self)
+        }
+    }
+
+    /// 释放快门并执行排队的那一按（主线程调用）。
+    /// 排队期间切了模式/视频时 capturePhoto 自身守卫会挡下。
+    private func releaseShutterAndRunQueued() {
+        isCapturing = false
+        isLiveSynthesizing = false
+        if let wantLive = queuedCaptureWantLive {
+            queuedCaptureWantLive = nil
+            capturePhoto(wantLive: wantLive)
         }
     }
 
@@ -2821,9 +2889,9 @@ final class CameraManager: NSObject, ObservableObject {
         pendingLocation = nil; pendingCropAspect = nil
         pendingFreshCaptureAngle = nil
         expectingLive = false; expectingRaw = false
+        BootLog.write("captureTiming pressToStill ms=\(Int((CFAbsoluteTimeGetCurrent() - capturePressAt) * 1000)) tier=\(actualPhotoTier.label) live=\(capture.liveURL != nil) raw=\(capture.isRAW)")
         DispatchQueue.main.async {
-            self.isCapturing = false
-            self.isLiveSynthesizing = false
+            self.releaseShutterAndRunQueued()
             self.lastCaptureInfo = String(format: "成片 %d×%d\(capture.isRAW ? " · RAW" : "")",
                                           Int(still.size.width), Int(still.size.height))
             self.onCapture?(capture)
@@ -3011,8 +3079,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                 currentCaptureID = nil
                 pendingStill = nil; pendingRawData = nil; pendingLiveURL = nil
                 DispatchQueue.main.async {
-                    self.isCapturing = false
-                    self.isLiveSynthesizing = false
+                    self.releaseShutterAndRunQueued()
                     self.errorMessage = "拍照失败：\(error.localizedDescription)"
                 }
                 return
@@ -3029,8 +3096,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                 captureTimeout?.cancel(); currentCaptureID = nil
                 pendingRawData = nil; pendingLiveURL = nil
                 DispatchQueue.main.async {
-                    self.isCapturing = false
-                    self.isLiveSynthesizing = false
+                    self.releaseShutterAndRunQueued()
                     self.errorMessage = "拍照失败，请重试"
                 }
             }
@@ -3054,8 +3120,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             captureTimeout?.cancel(); currentCaptureID = nil
             pendingRawData = nil; pendingLiveURL = nil
             DispatchQueue.main.async {
-                self.isCapturing = false
-                self.isLiveSynthesizing = false
+                self.releaseShutterAndRunQueued()
                 self.errorMessage = "照片解码失败，请重试"
             }
             return

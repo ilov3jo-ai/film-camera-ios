@@ -602,7 +602,7 @@ struct ContentView: View {
         loadLatestAlbumThumbnail()
         camera.onCapture = { capture in
             Haptics.impact(.medium)
-            updateThumbnail(from: capture.orientedImage)
+            updateThumbnail(from: capture)
             saveCaptureDirectly(capture)   // 拍完直接保存，不跳编辑页（Fu 反馈）
         }
         camera.onResolutionMessage = { message in showToast(message) }
@@ -912,9 +912,42 @@ struct ContentView: View {
     }
 
     /// 最近一张缩略图（后台降采样渲染，不卡 UI）
-    private func updateThumbnail(from image: CIImage) {
+    private func updateThumbnail(from capture: CapturedPhoto) {
         thumbnailToken += 1
         let token = thumbnailToken
+        // 拍照提速：优先取原文件内嵌缩略图（ImageIO 硬解
+        // 小图），不再拿全尺寸 orientedImage 走 CIContext
+        // 与成片滤镜/编码抢 GPU；无内嵌图才回退旧渲染路。
+        // 缩略图本就是未套滤镜的原图口径，两路一致。
+        if let data = capture.originalData {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 320,
+                    kCGImageSourceShouldCacheImmediately: true,
+                ]
+                if let source = CGImageSourceCreateWithData(
+                        data as CFData, nil),
+                   let cg = CGImageSourceCreateThumbnailAtIndex(
+                        source, 0, options as CFDictionary) {
+                    let ui = UIImage(cgImage: cg)
+                    DispatchQueue.main.async {
+                        guard thumbnailToken == token else { return }
+                        lastThumbnail = ui
+                    }
+                    return
+                }
+                renderThumbnailFallback(capture.orientedImage,
+                                        token: token)
+            }
+            return
+        }
+        renderThumbnailFallback(capture.orientedImage, token: token)
+    }
+
+    private func renderThumbnailFallback(_ image: CIImage,
+                                         token: Int) {
         // 续批四十九：缩略图不等落盘、userInitiated 立即出，
         // 保存管线在后台 detached 队列不阻塞下一张
         DispatchQueue.global(qos: .userInitiated).async {
@@ -963,6 +996,7 @@ struct ContentView: View {
         // 照片说明只写机型·滤镜（续批六十六），
         // 不再拼模式/像素/裁切机器标记与强度
         showToast("保存中…")
+        let saveStart = CFAbsoluteTimeGetCurrent()
         // 成片背压（续批五十七）：处理+编码+写库在后台
         // 槽内排队（热/低电量收紧并发），快门已释放、
         // 缩略图已先行更新，登记在 process 内即时完成
@@ -1006,6 +1040,7 @@ struct ContentView: View {
                         filterName: "原生",
                         metadata: nil,
                         liveContentIdentifier: capture.liveContentIdentifier)
+                    BootLog.write("captureTiming saveDirect ms=\(Int((CFAbsoluteTimeGetCurrent() - saveStart) * 1000))")
                     await MainActor.run {
                         Haptics.success()
                         showToast(capture.rawData != nil
@@ -1058,14 +1093,32 @@ struct ContentView: View {
                         + aux.extent.origin.y,
                     width: e.width * sx, height: e.height * sy))
             }
+            let depthCropped = croppedAux(capture.depthImage)
+            let matteCropped = croppedAux(capture.matteImage)
+            let focalMM = DepthSidecar.focalLengthMM(
+                fromMetadata: capture.metadata)
+            // 拍照提速：深度 sidecar（PNG 编码+JSON）与滤镜
+            // 处理/HEIF 编码并行，旧版串行排在编码之后；
+            // 只在有深度/抠图时才起任务，无光圈零开销
+            let sidecarTask: Task<Data?, Never>? =
+                (depthCropped != nil || matteCropped != nil)
+                ? Task.detached(priority: .utility) {
+                    DepthSidecar.make(
+                        aperture: currentAdj.aperture,
+                        focus: capture.focusPoint,
+                        depth: depthCropped,
+                        matte: matteCropped,
+                        focalLengthMM: focalMM,
+                        originalData: capture.originalData)
+                  }
+                : nil
             let processed = FilmProcessor.shared.process(
                 base, stock: currentStock, adj: currentAdj, cubeLUT: lut,
                 seed: CGFloat.random(in: 0...100),
                 focusPoint: capture.focusPoint,
-                depthImage: croppedAux(capture.depthImage),
-                matteImage: croppedAux(capture.matteImage),
-                focalLengthMM: DepthSidecar.focalLengthMM(
-                    fromMetadata: capture.metadata),
+                depthImage: depthCropped,
+                matteImage: matteCropped,
+                focalLengthMM: focalMM,
                 visionDepthFallback: true)
             // gain map 同步裁切；HDR 关不写、开必保留
             var gainMap = hdrOn ? capture.hdrGainMapImage : nil
@@ -1141,6 +1194,7 @@ struct ContentView: View {
                 return
             }
             do {
+                let sidecar: Data? = await sidecarTask?.value ?? nil
                 // 地点：拍摄瞬间定格的 capture.location（CameraManager
                 // 快门时取 LocationTracker 最新定位），无定格时退而取
                 // 保存当下最新定位（拍后数秒内，仍是拍摄地点）
@@ -1158,14 +1212,8 @@ struct ContentView: View {
                     // 相机/镜头/ISO/焦距/EV/快门写回成片 EXIF
                     metadata: capture.metadata,
                     liveContentIdentifier: capture.liveContentIdentifier,
-                    depthSidecar: DepthSidecar.make(
-                        aperture: currentAdj.aperture,
-                        focus: capture.focusPoint,
-                        depth: croppedAux(capture.depthImage),
-                        matte: croppedAux(capture.matteImage),
-                        focalLengthMM: DepthSidecar.focalLengthMM(
-                            fromMetadata: capture.metadata),
-                        originalData: capture.originalData))
+                    depthSidecar: sidecar)
+                BootLog.write("captureTiming saveProcessed ms=\(Int((CFAbsoluteTimeGetCurrent() - saveStart) * 1000))")
                 await MainActor.run {
                     Haptics.success()
                     showToast(capture.rawData != nil
@@ -1293,7 +1341,7 @@ struct ContentView: View {
     /// 防抖菜单只属于 Live 相机；纯视频模式无防抖入口。
     private var stabilizationMenuCard: some View {
         menuCard(.stabilization, title: "防抖",
-                 note: "Live 防抖默认关闭，手动开启；片段与静图同滤镜") {
+                 note: "Live 防抖默认关闭，手动开启；48MP 不支持实况防抖，开防抖自动切 24MP，关防抖恢复") {
             menuSegments {
                 ForEach(LiveStabilizationLevel.allCases) { level in
                     segmentButton(level.label,

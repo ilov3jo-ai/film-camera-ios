@@ -1194,24 +1194,33 @@ struct AlbumView: View {
                 scrollBox.offsetY = value
                 // 下拉返回（无手势版）：网格在顶部被下拉
                 // overscroll 时 minY 为正，跟随下移，拉过
-                // 100pt 松手前即返回；正常滚动 minY<=0
-                // 不写状态。多选/导出/拖选中禁用
+                // 56pt 即返回；正常滚动 minY<=0 不写状态。
+                // 阈值不能定 100：橡皮筋回弹有阻尼，手指
+                // 拉 200pt 内容也只 overscroll 约 60-80pt，
+                // 100pt 永远达不到（Fu 2027-01-01 真机
+                // 下拉关不掉相册）。多选/导出/拖选中禁用
                 guard !isSelecting, !isExportingBatch,
                       !dragSelecting else {
                     if albumPullOffset != 0 { albumPullOffset = 0 }
                     return
                 }
                 if value > 0 {
-                    let pull = min(value, 160)
+                    let pull = min(value, 120)
                     if abs(albumPullOffset - pull) > 1 {
                         albumPullOffset = pull
                     }
-                    if value > 100 { dismiss() }
+                    if value > 56, !scrollBox.pullDismissFired {
+                        scrollBox.pullDismissFired = true
+                        Haptics.impact(.medium)
+                        dismiss()
+                    }
                 } else if albumPullOffset != 0 {
                     albumPullOffset = 0
                 }
             }
             .scrollDisabled(dragSelecting)
+            // 顶部下拉 overscroll 必须能回弹，下拉返回靠它判定
+            .scrollBounceBehavior(.always)
             // 视口显式等于 GeometryReader 剩余区域，
             // 内容再多也在此区域内滚动
             .frame(width: gridGeo.size.width,
@@ -1635,6 +1644,8 @@ private final class AlbumScrollBox {
     var offsetY: CGFloat = 0
     /// 上次偏移上报时刻（算滚动速度用）
     var lastTime = Date.distantPast
+    /// 下拉返回已触发（防 overscroll 连续上报重复 dismiss）
+    var pullDismissFired = false
 }
 
 /// 网格几何引用盒子（赋值不触发 SwiftUI 刷新，见 AlbumView）：

@@ -139,12 +139,12 @@ extension CameraManager {
 
     /// Live 点按即拍 Live 动图（Fu 定版，不用长按）：
     /// 系统一次拍静图+带声音片段，静图走现有滤镜直存，
-    /// 片段原样保存。快门动效/按下震动在 CameraView
-    /// 原样保留，双震挂 movie 回调（CameraControl）。
+    /// 片段原样保存。快门动效在 CameraView 原样保留，
+    /// 按下震动单次 medium 同拍照，片段完成不再加震。
     func captureLivePhoto() {
-        guard isLiveMode, state == .running, !isCapturing,
-              !isLiveSynthesizing else { return }
+        guard isLiveMode, state == .running else { return }
         Haptics.livePress()
+        // 处理中再按：capturePhoto 内排队一张，释放后自动拍
         capturePhoto(wantLive: true)
     }
 
