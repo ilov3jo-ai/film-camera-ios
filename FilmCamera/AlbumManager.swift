@@ -472,28 +472,80 @@ enum AlbumImageCache {
     /// 可见格子撞上同一张时共享同一任务，不重复解码抢 CPU
     private static let inflightLock = NSLock()
     private static var inflight: [String: Task<UIImage?, Never>] = [:]
-    /// 解码并发闸（最多 6 路）：快速滚动时每格都起解码
-    /// 任务、无上限并行抢 CPU，可见格子反而等更久；
-    /// 限流后先解先到的，可见图出得更快
+    /// 解码并发闸（分优先级）：可见格（userInitiated）最多
+    /// 6 路且永远插队先解；预取（utility）最多 2 路、且
+    /// 有可见格在等时绝不抢跑。旧版不分优先级，打开相册
+    /// 预取 60 张先占满闸门，首屏可见格反而排队等预取
+    /// = 打开慢（Fu 2027-01-01 反馈加载慢，深优化）
     private actor DecodeGate {
-        private var running = 0
-        private var waiters: [CheckedContinuation<Void, Never>] = []
-        func acquire() async {
-            if running < 6 {
-                running += 1
-                return
-            }
-            await withCheckedContinuation { waiters.append($0) }
-        }
-        func release() {
-            if waiters.isEmpty {
-                running -= 1
+        private var runningHigh = 0
+        private var runningLow = 0
+        private var highWaiters: [CheckedContinuation<Void, Never>] = []
+        private var lowWaiters: [CheckedContinuation<Void, Never>] = []
+        private var total: Int { runningHigh + runningLow }
+        func acquire(high: Bool) async {
+            if high {
+                if total < 6, highWaiters.isEmpty {
+                    runningHigh += 1
+                    return
+                }
+                await withCheckedContinuation { highWaiters.append($0) }
             } else {
-                waiters.removeFirst().resume()
+                if total < 6, runningLow < 2,
+                   highWaiters.isEmpty, lowWaiters.isEmpty {
+                    runningLow += 1
+                    return
+                }
+                await withCheckedContinuation { lowWaiters.append($0) }
+            }
+        }
+        func release(high: Bool) {
+            if high { runningHigh -= 1 } else { runningLow -= 1 }
+            // 先放行全部等待的可见格，再轮到预取
+            while total < 6, !highWaiters.isEmpty {
+                runningHigh += 1
+                highWaiters.removeFirst().resume()
+            }
+            while total < 6, runningLow < 2,
+                  highWaiters.isEmpty, !lowWaiters.isEmpty {
+                runningLow += 1
+                lowWaiters.removeFirst().resume()
             }
         }
     }
     private static let decodeGate = DecodeGate()
+
+    /// 快速滚动标记：甩动中经过的格子不解码（解了也
+    /// 马上滚走、白抢 CPU），停稳后才解当前可见格；
+    /// 预取在快速滚动期间同样暂停。AlbumView 按滚动
+    /// 速度打点，这里只存时间戳、不触发任何刷新
+    private static let scrollLock = NSLock()
+    private static var lastFastScrollAt = Date.distantPast
+    static func noteFastScroll() {
+        scrollLock.lock()
+        lastFastScrollAt = Date()
+        scrollLock.unlock()
+    }
+    static var isFastScrolling: Bool {
+        scrollLock.lock()
+        defer { scrollLock.unlock() }
+        return Date().timeIntervalSince(lastFastScrollAt) < 0.18
+    }
+
+    /// 预取代次：相册刷新/重开时旧预取整批作废，
+    /// 不让上一批的图继续占解码闸门
+    private static var prefetchGeneration = 0
+    private static func nextPrefetchGeneration() -> Int {
+        scrollLock.lock()
+        defer { scrollLock.unlock() }
+        prefetchGeneration += 1
+        return prefetchGeneration
+    }
+    private static func isCurrentPrefetch(_ generation: Int) -> Bool {
+        scrollLock.lock()
+        defer { scrollLock.unlock() }
+        return generation == prefetchGeneration
+    }
 
     private static func key(url: URL, maxPixelSize: CGFloat) -> NSString {
         // IMG_XXXX 文件名唯一且落盘后不覆写（编辑生成新文件），
@@ -516,9 +568,23 @@ enum AlbumImageCache {
     /// 共享解码入口：缓存命中直返；进行中共享；否则后台解码
     /// 并回填缓存。主线程滚动时零文件系统调用。
     static func load(url: URL, maxPixelSize: CGFloat,
-                     priority: TaskPriority = .userInitiated) async -> UIImage? {
+                     priority: TaskPriority = .userInitiated,
+                     deferWhileFastScrolling: Bool = false) async -> UIImage? {
         if let cached = image(url: url, maxPixelSize: maxPixelSize) {
             return cached
+        }
+        // 快速甩动中先不解：格子马上滚走，解码纯属浪费；
+        // 停稳（或格子被回收取消）后再决定。缓存命中不
+        // 受影响，甩动中已缓存的图照常立刻显示
+        if deferWhileFastScrolling {
+            while isFastScrolling, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                if let cached = image(url: url,
+                                      maxPixelSize: maxPixelSize) {
+                    return cached
+                }
+            }
+            if Task.isCancelled { return nil }
         }
         return await shared(key: "\(url.path)|\(Int(maxPixelSize))",
                      priority: priority) {
@@ -571,10 +637,11 @@ enum AlbumImageCache {
             inflightLock.unlock()
             return await existing.value
         }
+        let high = priority != .utility && priority != .background
         let task = Task.detached(priority: priority) {
-            await decodeGate.acquire()
+            await decodeGate.acquire(high: high)
             let result = await work()
-            await decodeGate.release()
+            await decodeGate.release(high: high)
             return result
         }
         inflight[key] = task
@@ -586,27 +653,38 @@ enum AlbumImageCache {
         return result
     }
 
-    /// 后台预取缩略图（utility、最多 4 路并行，不抢可见
-    /// 格子的解码）：打开相册先把前几屏备好，滚动时直接
-    /// 命中缓存不闪占位。旧版串行逐张解，照片多时预取
-    /// 排队半天、滚到下面还是占位图 = 加载慢
-    static func prefetchThumbnails(urls: [URL]) {
+    /// 后台预取缩略图（深优化）：只预取首屏之后的两屏
+    /// （调用方已跳过首屏可见格，首屏只解可见的）、延迟
+    /// 起步让首屏先解完、最多 2 路、快速滚动时暂停、
+    /// 刷新时旧批作废。尺寸与格子实际像素一致，预取的
+    /// 图滚动到时直接命中缓存、不闪占位
+    static func prefetchThumbnails(urls: [URL],
+                                   maxPixelSize: CGFloat) {
+        guard !urls.isEmpty else { return }
+        let generation = nextPrefetchGeneration()
         Task.detached(priority: .utility) {
+            // 等首屏可见格先解完再开始预取
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            // 两条 lane 交错分图、各自顺序解（最多 2 路）
             await withTaskGroup(of: Void.self) { group in
-                var iterator = urls.makeIterator()
-                var running = 0
-                while running < 4, let url = iterator.next() {
-                    running += 1
+                for lane in 0..<2 {
                     group.addTask {
-                        _ = await load(url: url, maxPixelSize: 360,
-                                       priority: .utility)
-                    }
-                }
-                while await group.next() != nil {
-                    if let url = iterator.next() {
-                        group.addTask {
-                            _ = await load(url: url, maxPixelSize: 360,
-                                           priority: .utility)
+                        var index = lane
+                        while index < urls.count {
+                            // 快速滚动中暂停预取，停稳再继续；
+                            // 本批已被新刷新作废则直接放弃
+                            while isFastScrolling,
+                                  isCurrentPrefetch(generation) {
+                                try? await Task.sleep(
+                                    nanoseconds: 120_000_000)
+                            }
+                            guard isCurrentPrefetch(generation)
+                            else { return }
+                            _ = await load(
+                                url: urls[index],
+                                maxPixelSize: maxPixelSize,
+                                priority: .utility)
+                            index += 2
                         }
                     }
                 }
@@ -637,6 +715,7 @@ struct AlbumView: View {
     let stock: FilmStock
     let adj: FilmAdjustments
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.displayScale) private var displayScale
 
     @State private var items: [URL] = []
     @State private var isLoading = true
@@ -670,7 +749,6 @@ struct AlbumView: View {
     @State private var dragAnchorIndex: Int?
     @State private var dragSelectMode = true
     @State private var dragBaseSelection: Set<String> = []
-    @State private var albumPullStartOffsetY: CGFloat?
     @State private var albumPullOffset: CGFloat = 0
     @State private var suppressTapUntil = Date.distantPast
 
@@ -681,14 +759,30 @@ struct AlbumView: View {
               count: width > 600 ? 6 : 3)
     }
 
+    /// 缩略图目标像素 = 格子边长 × 屏幕 scale，按 16px
+    /// 向上取整分桶（防宽度微变导致缓存碎片）。旧版固定
+    /// 360px：竖屏格子约 128pt×3=384px 不够锐、横屏
+    /// 更不够；按格子精确生成不多解一像素也不糊
+    private func thumbPixelSize(forWidth width: CGFloat) -> CGFloat {
+        let cols: CGFloat = width > 600 ? 6 : 3
+        let cell = (width - 6 - 3 * (cols - 1)) / cols
+        guard cell > 0 else { return 400 }
+        let exact = cell * displayScale
+        return (exact / 16).rounded(.up) * 16
+    }
+
     var body: some View {
         ZStack {
             Color.appBackground.ignoresSafeArea()
             VStack(spacing: 12) {
-                header
+                // 玻璃容器只包按钮组，绝不包整页：旧版
+                // liquidGlassContainer 挂根视图，ScrollView
+                // 也在 GlassEffectContainer 内，真机滚动被
+                // 容器层吞掉（Fu 2027-01-01 两批仍不能滚）
+                header.liquidGlassContainer(spacing: 8)
                 content
                 if isSelecting {
-                    selectionBar
+                    selectionBar.liquidGlassContainer(spacing: 8)
                 }
                 if let toast {
                     Text(toast).font(.footnote).foregroundStyle(Color.appPrimaryText.opacity(0.85))
@@ -699,17 +793,17 @@ struct AlbumView: View {
             .padding(.top, 10).padding(.bottom, 12)
             .offset(y: albumPullOffset * 0.4)
         }
-        // 顶栏/多选底栏按钮组同一玻璃容器（续批四十八）；
-        // 网格缩略图不套玻璃，不受影响
-        .liquidGlassContainer(spacing: 8)
-        .contentShape(Rectangle())
-        .simultaneousGesture(albumPullDownGesture)
+        // 根视图不挂任何拖动手势、不套玻璃容器：下拉返回
+        // 改由滚动偏移（overscroll）判定，见 content 的
+        // onPreferenceChange。旧版根 simultaneous DragGesture
+        // 与 ScrollView 的 pan 抢触摸，是不能滚动的拦截层
         .appAppearance()
         .buttonStyle(TapPressButtonStyle())
         // 多选模式/选中数切换平滑过渡，不生硬跳变
         .animation(.tapSelect, value: isSelecting)
         .animation(.tapSelect, value: selectedPaths.count)
         .task { await load() }
+        .onDisappear { dragSelecting = false }
         .fullScreenCover(item: $editingCapture) { capture in
             EditView(capture: capture, cubeCache: cubeCache, stock: stock, adj: adj)
         }
@@ -942,6 +1036,8 @@ struct AlbumView: View {
     }
 
     private func exitSelection() {
+        dragSelecting = false
+        dragAnchorIndex = nil
         isSelecting = false
         selectedPaths.removeAll()
     }
@@ -1022,13 +1118,28 @@ struct AlbumView: View {
             ScrollView {
                 LazyVGrid(columns: columns(forWidth: gridGeo.size.width),
                           spacing: 3) {
-                    ForEach(items, id: \.path) { url in
+                    ForEach(Array(items.enumerated()), id: \.element.path) { index, url in
                         AlbumThumbnailView(
                             url: url,
                             isOpening: openingURL == url,
                             isSelecting: isSelecting,
-                            isSelected: selectedPaths.contains(url.path))
+                            isSelected: selectedPaths.contains(url.path),
+                            targetPixelSize: thumbPixelSize(
+                                forWidth: gridGeo.size.width))
                             .equatable()
+                            .onLongPressGesture(minimumDuration: 0.35,
+                                                maximumDistance: 10) {
+                                // 普通模式长按进多选并选中本格；
+                                // 这是 ScrollView 内的标准手势，
+                                // 手指移动即失败、滚动照常，不像
+                                // 网格层 sequenced 手势那样抢 pan
+                                guard !isSelecting, !isExportingBatch
+                                else { return }
+                                suppressTapUntil =
+                                    Date().addingTimeInterval(0.6)
+                                beginDragSelection(atIndex: index,
+                                                   dragging: false)
+                            }
                             .onTapGesture {
                                 guard Date() >= suppressTapUntil else { return }
                                 if isSelecting {
@@ -1056,7 +1167,11 @@ struct AlbumView: View {
                 }
                 .padding(.horizontal, 3)
                 .coordinateSpace(name: "albumGrid")
-                .simultaneousGesture(dragSelectGesture(proxy: proxy))
+                // 拖选 DragGesture 只在多选模式挂载；普通
+                // 模式传 nil，网格上没有任何自定义手势，
+                // ScrollView pan 独占触摸、必然可滚
+                .simultaneousGesture(isSelecting
+                    ? dragSelectGesture(proxy: proxy) : nil)
                 .background(
                     GeometryReader { geo in
                         Color.clear.preference(
@@ -1066,55 +1181,75 @@ struct AlbumView: View {
             }
             .coordinateSpace(name: "albumScroll")
             .onPreferenceChange(AlbumScrollOffsetKey.self) { value in
+                // 滚动速度打点（只写引用盒子、不触发刷新）：
+                // 甩动超过约 1000pt/s 视为快速滚动，经过的
+                // 格子与预取暂停解码，停稳后只解可见格
+                let now = Date()
+                let dt = now.timeIntervalSince(scrollBox.lastTime)
+                if dt > 0.001, dt < 0.5,
+                   abs(value - scrollBox.offsetY) / CGFloat(dt) > 1000 {
+                    AlbumImageCache.noteFastScroll()
+                }
+                scrollBox.lastTime = now
                 scrollBox.offsetY = value
+                // 下拉返回（无手势版）：网格在顶部被下拉
+                // overscroll 时 minY 为正，跟随下移，拉过
+                // 100pt 松手前即返回；正常滚动 minY<=0
+                // 不写状态。多选/导出/拖选中禁用
+                guard !isSelecting, !isExportingBatch,
+                      !dragSelecting else {
+                    if albumPullOffset != 0 { albumPullOffset = 0 }
+                    return
+                }
+                if value > 0 {
+                    let pull = min(value, 160)
+                    if abs(albumPullOffset - pull) > 1 {
+                        albumPullOffset = pull
+                    }
+                    if value > 100 { dismiss() }
+                } else if albumPullOffset != 0 {
+                    albumPullOffset = 0
+                }
             }
             .scrollDisabled(dragSelecting)
-            // 视口占满顶栏下方全部剩余高度，内容再多也
-            // 在此区域内滚动，不被父容器高度截断
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // 视口显式等于 GeometryReader 剩余区域，
+            // 内容再多也在此区域内滚动
+            .frame(width: gridGeo.size.width,
+                   height: gridGeo.size.height)
             }
             // 网格下方空白区也属 ScrollView 区域，下拉手势可达；
             // 背景跟随外观（续批四十：写死黑色时浅色模式
             // 有照片整片黑、空相册才是浅色）
             .background(Color.appBackground)
-            .contentShape(Rectangle())
             .onChange(of: gridGeo.size, initial: true) { _, size in
                 cellFrameBox.gridWidth = size.width
                 cellFrameBox.viewportHeight = size.height
+                cellFrameBox.thumbPixelSize =
+                    thumbPixelSize(forWidth: size.width)
             }
             }
         }
     }
-    /// 滑动拖选（系统相册式）：长按 0.35s 定锚点再滑动
-    /// 整段选/取消，普通与多选模式一致。
-    /// 根因修复（Fu 2027-01-01：只显示 5 排半、不能上下
-    /// 滑动）：旧版 DragGesture(minimumDistance: 0) 常挂网格
-    /// 手工判定长按，慢速起手滚动在 0.35s 内移动不足
-    /// 24pt 就被误判长按拖选 -> dragSelecting 锁死
-    /// ScrollView；多选模式更是滑动超 12pt 即锁滚动，
-    /// 下面的照片永远滚不到。现改系统 LongPress sequenced
-    /// Drag：手指移动超 10pt 长按即失败、滚动照常，
-    /// 真正按住不动 0.35s 才进拖选，拖选中锁滚动、
-    /// 近边缘自动滚动，松手抑制同触摸 tap。
+    /// 滑动拖选（系统相册式）：只在多选模式挂载（普通
+    /// 模式网格零自定义手势，滚动不被任何一层拦截——
+    /// Fu 2027-01-01 真机两批仍不能滚，拦截层就是根
+    /// DragGesture + 网格 sequenced 长按 + 整页玻璃容器）。
+    /// 进多选靠每格 onLongPressGesture；多选内拖动即
+    /// 连选、锁滚动、近边缘自动滚动，松手抑制同触摸 tap。
     private func dragSelectGesture(proxy: ScrollViewProxy) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.35, maximumDistance: 10)
-            .sequenced(before: DragGesture(
-                minimumDistance: 0,
-                coordinateSpace: .named("albumGrid")))
+        DragGesture(minimumDistance: 0,
+                    coordinateSpace: .named("albumGrid"))
             .onChanged { value in
-                guard !isExportingBatch else { return }
-                guard case .second(true, let drag?) = value else {
-                    return
-                }
+                guard isSelecting, !isExportingBatch else { return }
                 if !dragSelecting {
-                    beginDragSelection(at: drag.startLocation)
+                    beginDragSelection(at: value.startLocation)
                     guard dragSelecting else { return }
                 }
-                if let index = indexAt(drag.location),
+                if let index = indexAt(value.location),
                    index != cellFrameBox.lastDragIndex {
                     cellFrameBox.lastDragIndex = index
                     applyDragSelection(to: index)
-                    autoScrollIfNeeded(location: drag.location,
+                    autoScrollIfNeeded(location: value.location,
                                        index: index, proxy: proxy)
                 }
             }
@@ -1130,7 +1265,16 @@ struct AlbumView: View {
 
     private func beginDragSelection(at point: CGPoint) {
         guard let index = indexAt(point) else { return }
-        dragSelecting = true
+        beginDragSelection(atIndex: index, dragging: true)
+    }
+
+    /// dragging=false 为长按进多选（只选中本格、不锁
+    /// 滚动，松手后可正常滑动；拖选由多选内下一次
+    /// 拖动触发），true 为拖选进行中（锁滚动）
+    private func beginDragSelection(atIndex index: Int,
+                                    dragging: Bool) {
+        guard items.indices.contains(index) else { return }
+        dragSelecting = dragging
         isSelecting = true
         cellFrameBox.lastDragIndex = index
         dragAnchorIndex = index
@@ -1190,45 +1334,6 @@ struct AlbumView: View {
         }
     }
 
-    /// 空白处/网格顶部下拉返回拍摄：与网格滚动同时识别
-    /// （simultaneousGesture），但只认「起手时网格已在顶部」
-    /// 的竖直下拉——网格中段往回滚起手偏移为负，不触发；
-    /// 多选/批量导出中禁用，避免误退出丢选中。下拉时内容
-    /// 跟随下移（albumPullOffset），松手过阈值返回、否则弹回。
-    private var albumPullDownGesture: some Gesture {
-        DragGesture(minimumDistance: 18)
-            .onChanged { value in
-                guard !isSelecting, !isExportingBatch, !dragSelecting else { return }
-                if albumPullStartOffsetY == nil {
-                    albumPullStartOffsetY = scrollBox.offsetY
-                }
-                guard let start = albumPullStartOffsetY, start >= -6,
-                      value.translation.height > 0,
-                      abs(value.translation.height)
-                        > abs(value.translation.width) else {
-                    // 正常向上滚动不写状态，免整页每帧重算
-                    if albumPullOffset != 0 { albumPullOffset = 0 }
-                    return
-                }
-                albumPullOffset = min(value.translation.height, 160)
-            }
-            .onEnded { value in
-                let start = albumPullStartOffsetY
-                albumPullStartOffsetY = nil
-                withAnimation(.spring(response: 0.38, dampingFraction: 0.85)) {
-                    albumPullOffset = 0
-                }
-                guard !isSelecting, !isExportingBatch, !dragSelecting,
-                      let start, start >= -6,
-                      abs(value.translation.height)
-                        > abs(value.translation.width),
-                      value.translation.height > 100
-                        || value.predictedEndTranslation.height > 180
-                else { return }
-                dismiss()
-            }
-    }
-
     private func deleteSelected() {
         let targets = items.filter { selectedPaths.contains($0.path) }
         guard !targets.isEmpty else { return }
@@ -1282,8 +1387,28 @@ struct AlbumView: View {
             selectedPaths.formIntersection(fetchedPaths)
         }
         if fetched.isEmpty { exitSelection() }
-        // 预取前几屏缩略图（4 路并行），滚动直接命中缓存
-        AlbumImageCache.prefetchThumbnails(urls: Array(fetched.prefix(60)))
+        // 首屏只解可见格（格子自己 userInitiated 加载）；
+        // 预取只备首屏之后两屏，且等几何尺寸就绪后按
+        // 格子实际像素预取，尺寸对不上缓存等于白解
+        let box = cellFrameBox
+        Task {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            let cols = box.gridWidth > 600 ? 6 : 3
+            let cell = box.gridWidth > 0
+                ? (box.gridWidth - 6 - 3 * CGFloat(cols - 1))
+                    / CGFloat(cols)
+                : 128
+            let rows = box.viewportHeight > 0 && cell > 0
+                ? Int((box.viewportHeight / (cell + 3)).rounded(.up)) + 1
+                : 6
+            let firstScreen = rows * cols
+            let prefetch = Array(fetched.dropFirst(firstScreen)
+                .prefix(min(firstScreen * 2, 48)))
+            AlbumImageCache.prefetchThumbnails(
+                urls: prefetch,
+                maxPixelSize: box.thumbPixelSize > 0
+                    ? box.thumbPixelSize : 400)
+        }
     }
 
     /// 点「编辑」：读 APP 相册原图（同名 RAW/Live 伴随文件一并带上）
@@ -1372,6 +1497,22 @@ private struct AlbumThumbnailView: View, Equatable {
     var isOpening: Bool = false
     var isSelecting: Bool = false
     var isSelected: Bool = false
+    /// 格子实际像素（边长×scale 分桶），缩略图按此精确解
+    var targetPixelSize: CGFloat = 400
+
+    init(url: URL, isOpening: Bool = false,
+         isSelecting: Bool = false, isSelected: Bool = false,
+         targetPixelSize: CGFloat = 400) {
+        self.url = url
+        self.isOpening = isOpening
+        self.isSelecting = isSelecting
+        self.isSelected = isSelected
+        self.targetPixelSize = targetPixelSize
+        // 缓存命中在首帧就上图：旧版 image 初始 nil、
+        // task 里才赋值，滚回来先闪一帧占位图再出图
+        _image = State(initialValue: AlbumImageCache.image(
+            url: url, maxPixelSize: targetPixelSize))
+    }
 
     /// 输入没变的格子整棵跳过：下拉跟随/选中数变化时
     /// 不再重建全部可见格子（内部图片状态照常更新）
@@ -1381,6 +1522,7 @@ private struct AlbumThumbnailView: View, Equatable {
             && lhs.isOpening == rhs.isOpening
             && lhs.isSelecting == rhs.isSelecting
             && lhs.isSelected == rhs.isSelected
+            && lhs.targetPixelSize == rhs.targetPixelSize
     }
     @State private var image: UIImage?
     /// RAW/Live 角标只查一次文件系统（body 每帧查 = 滚动卡顿）
@@ -1448,28 +1590,34 @@ private struct AlbumThumbnailView: View, Equatable {
             }
             .clipped()
             .contentShape(Rectangle())
-            .task(id: url.path) {
+            .task(id: "\(url.path)|\(Int(targetPixelSize))") {
                 let target = url
-                // 缓存命中立刻上图，不等角标检查、不闪占位
-                if let cached = AlbumImageCache.image(
-                    url: target, maxPixelSize: 360), image !== cached {
-                    image = cached
-                }
-                // 解码走共享缓存（去重+后台 key 查询），角标
-                // 文件检查也放后台：主线程滚动零文件系统调用；
-                // 取消（格子回收换图）后旧结果不写回防串图
-                async let loaded = AlbumImageCache.load(
-                    url: target, maxPixelSize: 360)
-                let badges = await Task.detached(priority: .utility) {
+                let size = targetPixelSize
+                // 角标文件检查后台并行，绝不挡上图：旧版
+                // 先等角标再赋图，图已解好也要等文件检查
+                let badgeTask = Task.detached(priority: .utility) {
                     let base = target.deletingPathExtension()
                     return (raw: FileManager.default.fileExists(
                                 atPath: base.appendingPathExtension("DNG").path),
                             live: FileManager.default.fileExists(
                                 atPath: base.appendingPathExtension("MOV").path))
-                }.value
-                let img = await loaded
+                }
+                // 缓存命中立刻上图（init 已同步取过，这里
+                // 兜底旋转改尺寸等情况），不闪占位
+                if let cached = AlbumImageCache.image(
+                    url: target, maxPixelSize: size) {
+                    if image !== cached { image = cached }
+                } else {
+                    // 快速甩动中不解经过的格子，停稳后只解
+                    // 当前可见的；解码走共享缓存去重+优先级闸
+                    let img = await AlbumImageCache.load(
+                        url: target, maxPixelSize: size,
+                        deferWhileFastScrolling: true)
+                    guard !Task.isCancelled else { return }
+                    if let img, image !== img { image = img }
+                }
+                let badges = await badgeTask.value
                 guard !Task.isCancelled else { return }
-                if image !== img { image = img }
                 if hasRaw != badges.raw { hasRaw = badges.raw }
                 if hasLive != badges.live { hasLive = badges.live }
             }
@@ -1485,6 +1633,8 @@ private struct ViewingItem: Identifiable {
 /// 滚动偏移引用盒子（赋值不触发 SwiftUI 刷新，见 AlbumView）
 private final class AlbumScrollBox {
     var offsetY: CGFloat = 0
+    /// 上次偏移上报时刻（算滚动速度用）
+    var lastTime = Date.distantPast
 }
 
 /// 网格几何引用盒子（赋值不触发 SwiftUI 刷新，见 AlbumView）：
@@ -1492,6 +1642,9 @@ private final class AlbumScrollBox {
 private final class AlbumCellFrameBox {
     var gridWidth: CGFloat = 0
     var viewportHeight: CGFloat = 0
+    /// 当前格子缩略图像素（预取与格子共用同一尺寸，
+    /// 保证预取命中缓存）
+    var thumbPixelSize: CGFloat = 0
     /// 拖选上次已应用的格子：同格内移动不重复建选中集
     var lastDragIndex: Int?
 }

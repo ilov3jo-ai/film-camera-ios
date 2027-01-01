@@ -72,17 +72,11 @@ enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
         case .level3: return "三级"
         }
     }
-    /// 照片 Live 连接映射（强档）
-    var mode: AVCaptureVideoStabilizationMode {
-        switch self {
-        case .off: return .off
-        case .level1: return .cinematic
-        case .level2: return .cinematicExtended
-        case .level3:
-            if #available(iOS 18.0, *) { return .cinematicExtendedEnhanced }
-            return .cinematicExtended
-        }
-    }
+    /// 照片 Live 连接映射：与 videoMode 同档。
+    /// 系统 Live 片段连接只接受 standard 起步的档位，
+    /// 直接下 cinematic 强档会被系统拒收、active 恒 off，
+    /// 表现为「防抖未生效（实际关闭）」（Fu 真机反馈）
+    var mode: AVCaptureVideoStabilizationMode { videoMode }
     /// Live 连接映射（整体减弱一档，三级差距拉开）
     var videoMode: AVCaptureVideoStabilizationMode {
         switch self {
@@ -98,8 +92,9 @@ enum LiveStabilizationLevel: Int, CaseIterable, Identifiable {
             return
         }
         switch mode {
-        case .standard, .cinematic: self = .level1
-        case .cinematicExtended: self = .level2
+        case .standard: self = .level1
+        case .cinematic: self = .level2
+        case .cinematicExtended: self = .level3
         default: self = .off
         }
     }

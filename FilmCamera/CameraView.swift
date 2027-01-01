@@ -1822,14 +1822,24 @@ struct ContentView: View {
         }
 
         // 脚注跟随实际预设/风格：选原生显示「原生」、油润显示「油润」，
-        // 胶片显示当前相机 · 风格，不再残留上次风格名（如浓郁直出）
-        Text("\(currentLookName) · 当前 \(camera.maxPhotoSizeText)"
-             + (camera.lastCaptureInfo.isEmpty ? "" : " · \(camera.lastCaptureInfo)"))
-            .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.55))
-            .lineLimit(1).minimumScaleFactor(0.8)
-            .id(currentLookName)
-            .transition(.opacity)
-            .animation(.tapSelect, value: currentLookName)
+        // 胶片显示当前相机 · 风格，不再残留上次风格名（如浓郁直出）。
+        // 胶片模式下相机·风格+尺寸+成片信息拼一行超卡宽，旧版
+        // lineLimit(1) 把滤镜介绍截断显示不全（Fu 2027-01-01）；
+        // 改两行：第一行滤镜介绍、第二行尺寸信息，均不截断，
+        // 卡片高度随内容自适应长高，不被下方元素遮挡。
+        VStack(alignment: .leading, spacing: 3) {
+            Text(currentLookName)
+                .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.55))
+                .fixedSize(horizontal: false, vertical: true)
+            Text("当前 \(camera.maxPhotoSizeText)"
+                 + (camera.lastCaptureInfo.isEmpty ? "" : " · \(camera.lastCaptureInfo)"))
+                .font(.caption2).foregroundStyle(Color.appPrimaryText.opacity(0.55))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .id(currentLookName)
+        .transition(.opacity)
+        .animation(.tapSelect, value: currentLookName)
         }
         .padding(18)
         .frame(width: 292)

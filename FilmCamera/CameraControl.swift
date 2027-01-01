@@ -1296,8 +1296,8 @@ final class CameraManager: NSObject, ObservableObject {
         photoOutput.maxPhotoQualityPrioritization = .quality
         configureDepthDelivery()
         applyConnectionSettings()
-        // 防抖先定版再探针：Live 预览连接按所选等级，
-        // photoLive 连接恒 off（片段防抖系统管）；照片恒关
+        // 防抖先定版再探针：Live 预览与 photoLive 片段连接
+        // 都按所选等级上档；照片恒关
         applyStabilization(effectiveStabilization,
                            notify: false, quiet: true)
         var liveEnabled = false
@@ -1315,6 +1315,22 @@ final class CameraManager: NSObject, ObservableObject {
             BootLog.write("systemLive probe supported=\(liveEnabled) enabled=\(photoOutput.isLivePhotoCaptureEnabled) quality=\(photoOutput.maxPhotoQualityPrioritization.rawValue) tier=\(actualPhotoTier.label) maxPhoto=\(photoOutput.maxPhotoDimensions.width)x\(photoOutput.maxPhotoDimensions.height) mic=\(audioInput != nil) device=\(currentDevice.deviceType.rawValue)")
         }
         session.commitConfiguration()
+        // format/配置定版可能把 videoZoomFactor 重置回 1：
+        // 按当前显示倍率补下发，镜头档位与画面一致
+        // （Live 切档后点 .5/2/5 没效果的修复之一）
+        let zoomFactor = currentUltraWide
+            ? queueDisplayZoom / 0.5 : queueDisplayZoom
+        let clampedZoom = min(
+            max(zoomFactor, 1.0),
+            min(currentDevice.activeFormat.videoMaxZoomFactor, 10))
+        if abs(currentDevice.videoZoomFactor - clampedZoom) >= 0.01 {
+            do {
+                try currentDevice.lockForConfiguration()
+                currentDevice.videoZoomFactor = clampedZoom
+                currentDevice.unlockForConfiguration()
+            } catch {}
+            lastZoomApplied = clampedZoom
+        }
         DispatchQueue.main.async {
             self.liveStabilizationUnavailable = false
         }
@@ -1472,8 +1488,15 @@ final class CameraManager: NSObject, ObservableObject {
     func publishActualStabilization() -> LiveStabilizationLevel {
         let actual: LiveStabilizationLevel
         if queueLiveMode,
-           let conn = videoOutput.connection(with: .video),
+           let conn = photoOutput.connection(with: .video),
            conn.isVideoStabilizationSupported {
+            // 实际档认系统 Live 片段所在的 photoOutput 连接，
+            // 不拿预览连接的 active 冒充成片防抖
+            actual = LiveStabilizationLevel(
+                mode: conn.activeVideoStabilizationMode)
+        } else if queueLiveMode,
+                  let conn = videoOutput.connection(with: .video),
+                  conn.isVideoStabilizationSupported {
             actual = LiveStabilizationLevel(
                 videoMode: conn.activeVideoStabilizationMode)
         } else {
@@ -1520,9 +1543,14 @@ final class CameraManager: NSObject, ObservableObject {
             return
         }
         for item in existing where item.conn.isVideoStabilizationSupported {
+            // Live 片段由 photoOutput 拍出：photoLive 连接必须
+            // 同样上防抖（强档映射），只给预览连接上档时
+            // 取景稳、成片片段仍抖（Fu 真机反馈防抖未生效）
             let target: AVCaptureVideoStabilizationMode =
-                queueLiveMode && item.name != "photoLive"
-                ? level.videoMode : .off
+                queueLiveMode
+                ? (item.name == "photoLive" ? level.mode
+                                            : level.videoMode)
+                : .off
             if item.conn.preferredVideoStabilizationMode != target {
                 item.conn.preferredVideoStabilizationMode = target
             }
@@ -1540,34 +1568,54 @@ final class CameraManager: NSObject, ObservableObject {
         let selectedSnapshot = queueLiveStabilization
         let videoModeSnapshot = queueVideoMode
         let liveSnapshot = queueLiveEnabled
-        sessionQueue.asyncAfter(deadline: .now() + 0.5) {
-            guard self.queueLiveStabilization == selectedSnapshot,
-                  self.queueVideoMode == videoModeSnapshot,
-                  self.queueLiveEnabled == liveSnapshot else { return }
-            let actual = self.publishActualStabilization()
-            // active 可能在 commit 后延迟定版：settled 时同步
-            // 修正不可用标志，避免探针瞬时读到 off 误报隐藏
-            // 照片防抖已定版关闭，不再发布不可用标志
-            BootLog.write("stabilization settled previewActive=\(self.videoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) photoLiveActive=\(self.photoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) movieActive=\(self.movieOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) actual=\(actual.label) selected=\(selectedSnapshot.label) videoMode=\(videoModeSnapshot)")
+        func settledCheck(attempt: Int) {
+            guard queueLiveStabilization == selectedSnapshot,
+                  queueVideoMode == videoModeSnapshot,
+                  queueLiveEnabled == liveSnapshot else { return }
+            let actual = publishActualStabilization()
+            // active 定版可能慢于 0.5 秒：连接支持却读到 off
+            // 时重下发 preferred 并在 0.8 秒后复核一次，
+            // 仍 off 才判定未生效，避免误报实际关闭
+            if attempt == 0, actual == .off,
+               selectedSnapshot != .off, queueLiveMode,
+               let conn = photoOutput.connection(with: .video),
+               conn.isVideoStabilizationSupported {
+                conn.preferredVideoStabilizationMode =
+                    selectedSnapshot.mode
+                sessionQueue.asyncAfter(deadline: .now() + 0.8) {
+                    settledCheck(attempt: 1)
+                }
+                return
+            }
+            BootLog.write("stabilization settled attempt=\(attempt) previewActive=\(videoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) photoLiveActive=\(photoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) actual=\(actual.label) selected=\(selectedSnapshot.label)")
             guard notify else { return }
             let selected = selectedSnapshot
-            let capped4K60 = self.queueLiveMode
-                && self.queueVideoFormat == .uhd60
+            let capped4K60 = queueLiveMode
+                && queueVideoFormat == .uhd60
                 && selected.rawValue > LiveStabilizationLevel.level2.rawValue
+            let lensName: String
+            switch device?.deviceType {
+            case .builtInUltraWideCamera: lensName = "超广角"
+            case .builtInTelephotoCamera: lensName = "长焦"
+            default: lensName = "主摄"
+            }
+            let tierLabel = actualPhotoTier.label
             DispatchQueue.main.async {
                 if self.queueLiveMode, actual.rawValue < selected.rawValue {
-                    BootLog.write("stabilization degraded selected=\(selected.label) actual=\(actual.label) capped4K60=\(capped4K60)")
                     self.onStabilizationMessage?(
                         capped4K60
                         ? "4K60 防抖最高二级，已按\(actual.label)生效"
                         : actual == .off
-                            ? "当前镜头/格式防抖未生效（实际关闭）"
-                            : "当前镜头/格式防抖最高\(actual.label)，已按\(actual.label)生效")
+                            ? "\(lensName) \(tierLabel) 格式不支持防抖（实际关闭）"
+                            : "\(lensName) \(tierLabel) 防抖最高\(actual.label)，已按\(actual.label)生效")
                 } else if confirm, self.queueLiveMode {
                     self.onStabilizationMessage?(
                         level == .off ? "防抖已关闭" : "防抖\(actual.label)")
                 }
             }
+        }
+        sessionQueue.asyncAfter(deadline: .now() + 0.5) {
+            settledCheck(attempt: 0)
         }
     }
 
@@ -1782,7 +1830,11 @@ final class CameraManager: NSObject, ObservableObject {
             let target = min(max(value, 1),
                              min(device.activeFormat.videoMaxZoomFactor,
                                  10))
-            if abs(target - self.lastZoomApplied) < 0.01 { return }  // 捏合高频回调合并
+            // 合并判据认设备实际系数，不只认记账值：切模式/
+            // 换 format 会把 videoZoomFactor 重置回 1，记账仍
+            // 停在旧档时点同档会被吞掉、镜头切换没效果
+            if abs(target - self.lastZoomApplied) < 0.01,
+               abs(target - device.videoZoomFactor) < 0.01 { return }
             self.lastZoomApplied = target
             do {
                 try device.lockForConfiguration()
