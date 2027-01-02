@@ -160,7 +160,7 @@ extension CameraManager {
                 }
                 DispatchQueue.main.async {
                     self.onVideoMessage?(live
-                        ? self.liveStabilization == .off ? "Live 相机 · 点按拍 Live" : "Live 相机 · 防抖开 · 点按拍 Live"
+                        ? "Live 相机 · 点按拍 Live"
                         : !result.supported
                         ? "当前镜头不支持 \(format.label)，请换档位或镜头"
                         : result.hdr
@@ -413,7 +413,7 @@ extension CameraManager {
                         notify: true, confirm: true)
                 }
             }
-            onVideoMessage?("已选 \(option.label)；实况片段为系统格式，所选格式仅决定防抖封顶")
+            onVideoMessage?("已选 \(option.label)")
             return
         }
         guard isVideoMode, !isRecording else {

@@ -205,8 +205,6 @@ final class CameraManager: NSObject, ObservableObject {
     var onCapture: ((CapturedPhoto) -> Void)?
     /// 像素切换结果提示（成功/回退），UI 显示 toast
     var onResolutionMessage: ((String) -> Void)?
-    /// 防抖切换/降级提示，UI 显示 toast
-    var onStabilizationMessage: ((String) -> Void)?
     /// 视频录制/保存提示，UI 显示 toast
     var onVideoMessage: ((String) -> Void)?
 
@@ -1609,10 +1607,6 @@ final class CameraManager: NSObject, ObservableObject {
                 reason: "setResolution", notify: false, forceSearch: true)
             let dim = self.photoOutput.maxPhotoDimensions
             let actualTier = self.actualPhotoTier
-            // 防抖优先：实际档低于偏好可能是为保 Live 强防抖
-            // 降的像素，如实明示；active 防抖档位一并报
-            let stabActive = self.photoLiveActiveStabilizationMode
-            let stabUnavailable = false
             DispatchQueue.main.async {
                 self.isSwitchingResolution = false
                 self.resolution = target
@@ -1620,13 +1614,8 @@ final class CameraManager: NSObject, ObservableObject {
                 var text = actualTier == target
                     ? String(format: "已切换 \(target.label)（%d×%d · %.0fMP）",
                              dim.width, dim.height, mp)
-                    : "偏好 \(target.label)，当前实际 \(actualTier.label)（实况防抖约束，关防抖恢复）"
+                    : "偏好 \(target.label)，当前实际 \(actualTier.label)"
                 if liveOK { text += " · Live 开" }
-                if stabUnavailable {
-                    text += " · Live 防抖不可用"
-                } else if liveOK, stabActive != .off {
-                    text += " · 防抖\(LiveStabilizationLevel(mode: stabActive).label)"
-                }
                 self.onResolutionMessage?(text)
             }
         }
@@ -1686,7 +1675,7 @@ final class CameraManager: NSObject, ObservableObject {
                                     notify: true, confirm: true)
             if !liveOK {
                 DispatchQueue.main.async {
-                    self.onVideoMessage?("当前防抖档不支持系统 Live，点按只拍照片")
+                    self.onVideoMessage?("当前档位不支持系统 Live，点按只拍照片")
                 }
             }
         }
@@ -1844,44 +1833,9 @@ final class CameraManager: NSObject, ObservableObject {
                 }
             }.joined(separator: " ")
             BootLog.write("stabilization settled attempt=\(attempt) previewActive=\(session.outputs.contains(videoOutput) ? videoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1 : -1) photoLiveActive=\(session.outputs.contains(photoOutput) ? photoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1 : -1) actual=\(actual.label) selected=\(selectedSnapshot.label) effective=\(effectiveStabilization.label) target=\(retryTarget.rawValue) liveMode=\(queueLiveMode) liveEnabled=\(liveEnabled) tier=\(actualPhotoTier.label) videoFormat=\(queueVideoFormat.label) \(connText) \(formatText)")
-            guard notify else { return }
-            let selected = selectedSnapshot
-            let liveModeSnapshot = queueLiveMode
-            let capped4K60 = liveModeSnapshot
-                && queueVideoFormat == .uhd60
-                && selected.rawValue > LiveStabilizationLevel.level2.rawValue
-            let lensName: String
-            switch device?.deviceType {
-            case .builtInUltraWideCamera: lensName = "超广角"
-            case .builtInTelephotoCamera: lensName = "长焦"
-            default: lensName = "主摄"
-            }
-            let tierLabel = actualPhotoTier.label
-            // 偏好 48MP 但实况防抖实际切了 24MP：明示自动切档，
-            // 不让用户以为还在 48MP 拍
-            let autoDowngraded48 = liveModeSnapshot
-                && queueResolution == .mp48
-                && actualPhotoTier == .mp24
-            DispatchQueue.main.async {
-                if autoDowngraded48, actual != .off,
-                   actual.rawValue >= selected.rawValue {
-                    self.onStabilizationMessage?(
-                        "48MP 不支持实况防抖，已自动切 24MP · 防抖\(actual.label)")
-                } else if liveModeSnapshot,
-                          actual.rawValue < selected.rawValue {
-                    // 实际关闭优先于 4K60 封顶话术：全不支持时
-                    // 明示镜头/像素档，不拿封顶二级冒充生效
-                    self.onStabilizationMessage?(
-                        actual == .off
-                        ? "\(lensName) \(tierLabel) 格式不支持防抖（实际关闭）"
-                        : capped4K60
-                            ? "4K60 防抖最高二级，已按\(actual.label)生效"
-                            : "\(lensName) \(tierLabel) 防抖最高\(actual.label)，已按\(actual.label)生效")
-                } else if confirm, liveModeSnapshot {
-                    self.onStabilizationMessage?(
-                        level == .off ? "防抖已关闭" : "防抖\(actual.label)")
-                }
-            }
+            // 实况无手动防抖档位（Fu 定：不能防抖就不要
+            // 提示）：settled 复核只写 BootLog，不再弹
+            // 任何防抖 toast
         }
         sessionQueue.asyncAfter(deadline: .now() + 0.5) {
             settledCheck(attempt: 0)

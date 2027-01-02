@@ -755,6 +755,14 @@ struct AlbumView: View {
     /// 下拉关闭已触发：冻结跟随量、忽略探针后续回调，
     /// 防 dismiss 动画期间 offset 被回弹/复位改写跳帧闪烁
     @State private var albumDismissing = false
+    /// 整页退出位移：下拉关闭不再走 fullScreenCover 系统
+    /// 消失动画（系统下滑与 ScrollView 橡皮筋回弹反向
+    /// 叠加、背景条与相机预览硬切，是残余闪烁来源），
+    /// 改整页（含背景）从当前位置连续下滑出屏，再无
+    /// 动画 dismiss，相机预览在透明呈现背景后渐进露出
+    @State private var albumExitOffset: CGFloat = 0
+    /// 整页高度（背景 GeometryReader 实测），退出行程用
+    @State private var albumPageHeight: CGFloat = 0
     @State private var suppressTapUntil = Date.distantPast
 
     /// 网格列数随宽度（横屏相册）：竖屏 3 列、横屏
@@ -784,7 +792,15 @@ struct AlbumView: View {
                 // liquidGlassContainer 挂根视图，ScrollView
                 // 也在 GlassEffectContainer 内，真机滚动被
                 // 容器层吞掉（Fu 2027-01-01 两批仍不能滚）
+                // 下拉跟随只移顶栏、且与网格同量：网格顶部
+                // 已随 ScrollView 橡皮筋下移 overscroll，
+                // 顶栏同量下移才保持间距、整页像一张纸
+                // 跟手。旧版整页再叠 0.4 倍偏移，网格实际
+                // 移动 1.4 倍、顶栏 0.4 倍，速度不一致，
+                // 拉住下滑时来回跳动（Fu 2027-01-02）
                 header.liquidGlassContainer(spacing: 8)
+                    .offset(y: albumPullOffset)
+                    .animation(nil, value: albumPullOffset)
                 content
                 if isSelecting {
                     selectionBar.liquidGlassContainer(spacing: 8)
@@ -796,11 +812,22 @@ struct AlbumView: View {
                 }
             }
             .padding(.top, 10).padding(.bottom, 12)
-            .offset(y: albumPullOffset * 0.4)
-            // 跟随量逐帧直达，不吃页面其它隐式动画，
-            // 防下拉跟随被动画插值拖尾/跳帧
-            .animation(nil, value: albumPullOffset)
         }
+        // 整页退出位移挂在含背景的根 ZStack 上：背景与
+        // 内容同速下滑，顶部渐进露出相机预览，不再有
+        // 背景条停住、内容先走的错位闪烁
+        .offset(y: albumExitOffset)
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { albumPageHeight = geo.size.height }
+                    .onChange(of: geo.size.height) { _, h in
+                        albumPageHeight = h
+                    }
+            }
+        }
+        // 退出动画中整页不再接触摸，防二次触发/误点
+        .allowsHitTesting(!albumDismissing)
         // 根视图不挂任何拖动手势、不套玻璃容器：下拉返回
         // 由 AlbumPullProbe 只读观察 UIScrollView 的
         // contentOffset + pan 状态判定（不拦截触摸、不改
@@ -820,6 +847,7 @@ struct AlbumView: View {
             scrollBox.pullDismissFired = false
             albumDismissing = false
             if albumPullOffset != 0 { albumPullOffset = 0 }
+            if albumExitOffset != 0 { albumExitOffset = 0 }
         }
         .onDisappear {
             dragSelecting = false
@@ -1241,6 +1269,7 @@ struct AlbumView: View {
                 AlbumPullProbe(
                     isEnabled: !isSelecting && !isExportingBatch
                         && !dragSelecting,
+                    isDismissing: albumDismissing,
                     onPullChange: { overscroll in
                         handleAlbumPullChange(overscroll)
                     },
@@ -1280,10 +1309,35 @@ struct AlbumView: View {
     /// overscroll 回弹与 onDisappear 复位继续改 offset，
     /// 整页在消失动画中弹回/跳帧，Fu 真机见闪烁
     private func beginPullDismiss() {
+        guard !albumDismissing else { return }
         scrollBox.pullDismissFired = true
         albumDismissing = true
         Haptics.impact(.medium)
-        dismiss()
+        // 整页连续下滑出屏后无动画 dismiss：旧版直接
+        // dismiss() 走 fullScreenCover 系统下滑动画，
+        // 与 ScrollView 橡皮筋回弹（内容上弹）反向叠加，
+        // 网格先上跳再下走；背景不跟随 offset，顶部
+        // 背景条与相机预览在动画中硬切——残余闪烁即
+        // 此。现探针先冻结 ScrollView 回弹（见
+        // AlbumPullProbe isDismissing），整页含背景以
+        // 一条 timing 曲线滑出屏（呈现背景已设透明，
+        // 相机预览渐进露出），出屏后无动画关闭，
+        // onChange(showAlbum) 的转屏锁/缩略图刷新也
+        // 随之在出屏后才发生，不再动画中途改布局。
+        // 高度未测到时回退系统 dismiss，不卡死页面
+        guard albumPageHeight > 0 else {
+            dismiss()
+            return
+        }
+        withAnimation(.timingCurve(0.25, 0.1, 0.35, 1,
+                                   duration: 0.32)) {
+            albumExitOffset = albumPageHeight + 40
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { dismiss() }
+        }
     }
 
     private func handleAlbumPullChange(_ overscroll: CGFloat) -> Bool {
@@ -1297,8 +1351,13 @@ struct AlbumView: View {
             if albumPullOffset != 0 { albumPullOffset = 0 }
             return false
         }
+        // 跟随量逐帧直达 overscroll 本身（与网格同量），
+        // 不设死区：旧版差 >1 才更新，小步拖动时顶栏
+        // 一顿一顿跳。只在顶部 overscroll>0 时进这里，
+        // 正常上下滑 overscroll<=0、跟随量恒 0，滚动
+        // 路径完全不变
         let pull = min(overscroll, 120)
-        if abs(albumPullOffset - pull) > 1 {
+        if albumPullOffset != pull {
             albumPullOffset = pull
         }
         if overscroll > 56, !scrollBox.pullDismissFired {
@@ -1324,11 +1383,12 @@ struct AlbumView: View {
             return true
         }
         if scrollBox.pullDismissFired { return true }
-        if albumPullOffset != 0 {
-            withAnimation(.easeOut(duration: 0.25)) {
-                albumPullOffset = 0
-            }
-        }
+        // 轻拉未触发：不自己动画回零。旧版 easeOut 回零
+        // 与 ScrollView 橡皮筋弹簧回弹两套运动不同步，
+        // 顶栏与网格来回跳。现跟随量继续由探针上报的
+        // 回弹 overscroll 逐帧驱动（见 AlbumPullProbe
+        // suppressUntilReset 分支），与网格同一运动源
+        // 平滑回位到 0
         return false
     }
 
@@ -1782,6 +1842,9 @@ private struct AlbumScrollOffsetKey: PreferenceKey {
 /// 不记会话（进行中的会话以 reason=disabled 收尾）
 private struct AlbumPullProbe: UIViewRepresentable {
     var isEnabled: Bool
+    /// 整页退出中：冻结 ScrollView（停橡皮筋回弹），
+    /// 防内部内容上弹与整页下滑反向叠加闪烁
+    var isDismissing: Bool
     /// 拉动中 overscroll 上报（<=0 为回到顶部复位信号），
     /// 返回是否已触发 dismiss
     var onPullChange: (CGFloat) -> Bool
@@ -1811,6 +1874,7 @@ private struct AlbumPullProbe: UIViewRepresentable {
         context.coordinator.update(isEnabled: isEnabled,
                                    onPullChange: onPullChange,
                                    onPullRelease: onPullRelease)
+        context.coordinator.setDismissing(isDismissing)
         context.coordinator.probeMoved()
     }
 
@@ -1904,6 +1968,37 @@ private struct AlbumPullProbe: UIViewRepresentable {
             if sessionActive { endSession(reason: "dismantle") }
             detach()
             probe = nil
+        }
+
+        /// 退出冻结：停 pan 并把 contentOffset 定在当前
+        /// 值，橡皮筋回弹不再把网格上弹；重开相册
+        /// （isDismissing 复位）时解冻恢复滚动。只在
+        /// 本探针冻结过时才解冻，不与 SwiftUI 的
+        /// scrollDisabled(dragSelecting) 抢 isScrollEnabled
+        private var scrollFrozen = false
+        /// 同步冻结：触发关闭的同一帧就停回弹，不等
+        /// SwiftUI updateUIView 下一轮才 setDismissing——
+        /// 等一帧橡皮筋已把网格上弹一截、整页再下滑，
+        /// 就是一跳。只在下拉关闭触发时调用，正常滚动
+        /// 永不冻结
+        func freezeScrollView() {
+            guard let scrollView, !scrollFrozen else { return }
+            scrollFrozen = true
+            let offset = scrollView.contentOffset
+            scrollView.panGestureRecognizer.isEnabled = false
+            scrollView.setContentOffset(offset, animated: false)
+            scrollView.isScrollEnabled = false
+        }
+
+        func setDismissing(_ dismissing: Bool) {
+            guard let scrollView else { return }
+            if dismissing {
+                freezeScrollView()
+            } else if scrollFrozen {
+                scrollFrozen = false
+                scrollView.isScrollEnabled = true
+                scrollView.panGestureRecognizer.isEnabled = true
+            }
         }
 
         // MARK: 定位 UIScrollView
@@ -2047,7 +2142,18 @@ private struct AlbumPullProbe: UIViewRepresentable {
                 return
             }
             lastOverscroll = overscroll
-            if suppressUntilReset { return }
+            if suppressUntilReset {
+                // 会话已收尾（松手轻拉/已触发关闭）但橡皮筋
+                // 还在回弹：继续上报 overscroll 驱动顶栏
+                // 跟随量与网格同源平滑回位，不再由 SwiftUI
+                // 另起动画回零（两套运动不同步 = 来回跳）。
+                // 已触发关闭时 SwiftUI 侧 albumDismissing
+                // 直接忽略；多选禁用时跟随量复位 0
+                if onPullChange(overscroll) {
+                    freezeScrollView()
+                }
+                return
+            }
             if !isEnabled {
                 if sessionActive {
                     endSession(reason: "disabled")
@@ -2069,6 +2175,9 @@ private struct AlbumPullProbe: UIViewRepresentable {
             }
             if onPullChange(overscroll) {
                 sessionFired = true
+                // 拉住过阈值即默认关闭：同帧冻结回弹，
+                // 整页从当前位置连续下滑，不先上弹一跳
+                freezeScrollView()
                 endSession(reason: "dragThreshold")
                 suppressUntilReset = true
             }
@@ -2103,6 +2212,7 @@ private struct AlbumPullProbe: UIViewRepresentable {
                 if isEnabled, overscroll > 0 {
                     if onPullRelease(overscroll) {
                         sessionFired = true
+                        freezeScrollView()
                     }
                 } else {
                     _ = onPullChange(0)
@@ -2116,6 +2226,7 @@ private struct AlbumPullProbe: UIViewRepresentable {
                 sessionActive = true
                 sessionMaxOverscroll = overscroll
                 sessionFired = onPullRelease(overscroll)
+                if sessionFired { freezeScrollView() }
                 endSession(reason: "release")
                 suppressUntilReset = true
                 lastOverscroll = overscroll

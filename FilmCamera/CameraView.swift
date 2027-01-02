@@ -410,6 +410,11 @@ struct ContentView: View {
         .fullScreenCover(isPresented: $showAlbum) {
             AlbumView(cubeCache: cubeCache, stock: stock, adj: adj)
                 .pageEntrance()
+                // 透明呈现背景：相册下拉关闭是整页下滑
+                // 出屏（AlbumView 自带退出动画），相机
+                // 预览须在页后渐进露出；不透明背景会在
+                // 顶部留一条底色带、出屏瞬间硬切预览
+                .presentationBackground(.clear)
         }
         .sheet(isPresented: $showSettings) {
             SettingsView(adj: $adj, onRewatchGuide: {
@@ -607,7 +612,6 @@ struct ContentView: View {
             saveCaptureDirectly(capture)   // 拍完直接保存，不跳编辑页（Fu 反馈）
         }
         camera.onResolutionMessage = { message in showToast(message) }
-        camera.onStabilizationMessage = { message in showToast(message) }
         camera.onVideoMessage = { message in showToast(message) }
         // 首帧只渲染 UI；相机/水平仪/LUT 全部延迟异步初始化，失败走错误界面不崩
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
@@ -1340,16 +1344,11 @@ struct ContentView: View {
         HStack(spacing: 6) { content() }
     }
 
-    /// 防抖菜单只属于 Live 相机；纯视频模式无防抖入口。
+    /// 实况无手动防抖档位、顶栏无入口（Fu 定：不能
+    /// 防抖就不要提示）；旧菜单位保留空视图防悬空，
+    /// 不再出现任何防抖文案
     private var stabilizationMenuCard: some View {
-        menuCard(.stabilization, title: "防抖",
-                 note: "实况片段防抖由系统自动处理，没有手动档位，已屏蔽选择") {
-            menuSegments {
-                segmentButton("系统自动", selected: true) {
-                    closeTopMenu()
-                }
-            }
-        }
+        EmptyView()
     }
 
     private var flashMenuCard: some View {
@@ -1475,8 +1474,8 @@ struct ContentView: View {
         menuCard(.videoFormat,
                  title: captureMode == .live ? "Live 格式" : "视频格式",
                  note: captureMode == .live
-                    ? "点按即拍 Live 动图；片段防抖由系统自动处理"
-                    : "原生相机录制，不套滤镜、不要防抖") {
+                    ? "点按即拍 Live 动图"
+                    : "原生相机录制，不套滤镜") {
             VStack(alignment: .leading, spacing: 10) {
                 menuSegments {
                     ForEach([VideoFormatOption.hd30, .hd60]) { option in
@@ -1562,35 +1561,6 @@ struct ContentView: View {
         // 当帧直达不拖尾；只保留菜单开合与模式切换过渡
         .animation(.tapSelect, value: topMenu)
         .animation(.tapSelect, value: captureMode)
-    }
-
-    /// Live 防抖按钮：点开二级菜单选 关闭/一级/二级/三级。
-    /// 只在 Live 顶栏出现；纯视频模式无此按钮。
-    private var stabilizationTopButton: some View {
-        // 图标显示实际生效档（封顶/降级后如实显示，不拿偏好档冒充）
-        let level = camera.actualStabilization
-        return Button {
-            toggleTopMenu(.stabilization)
-        } label: {
-            VStack(spacing: 1) {
-                ZStack {
-                    Image(systemName: "hand.raised.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                    if level == .off {
-                        Image(systemName: "line.diagonal")
-                            .appIcon(size: 18)
-                    }
-                }
-                Text(level.label)
-                    .font(.system(size: 14, weight: .semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(level != .off ? Color.sunset : .gray)
-            .frame(width: 44, height: 44)
-            .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
-            .contentShape(Rectangle())
-        }
-        .accessibilityLabel("防抖 \(level.label)，点开选择")
     }
 
     private var torchTopButton: some View {
@@ -3659,7 +3629,7 @@ struct ContentView: View {
     /// 恢复模拟走上方胶片预设。防抖/HDR/Live/像素/画幅在顶部调整。
     private var originalPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("\(currentLookName)直拍：胶片与质感不生效，切胶片预设恢复模拟。防抖 / HDR / Live / 像素 / 画幅在主界面顶部调整")
+            Text("\(currentLookName)直拍：胶片与质感不生效，切胶片预设恢复模拟。HDR / Live / 像素 / 画幅在主界面顶部调整")
                 .font(.caption).foregroundStyle(Color.appPrimaryText.opacity(0.6))
                 .fixedSize(horizontal: false, vertical: true)
             // 锐化开关即原生/油润切换：走完整预设（锐化、曝光、

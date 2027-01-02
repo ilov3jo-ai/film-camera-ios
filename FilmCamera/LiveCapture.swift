@@ -330,7 +330,7 @@ extension CameraManager {
             isLiveCameraCapture: true)
         DispatchQueue.main.async {
             self.lastCaptureInfo = liveURL != nil
-                ? "Live · 防抖合成" : "Live 相机照片"
+                ? "Live 动图" : "Live 相机照片"
             self.onCapture?(capture)
         }
     }
