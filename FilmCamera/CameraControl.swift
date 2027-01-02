@@ -265,6 +265,10 @@ final class CameraManager: NSObject, ObservableObject {
     /// queueResolution）
     var actualPhotoTier: PhotoResolution = .mp24
     var isReconciling = false
+    /// 防抖下发代次（会话队列独占）：每次非 quiet 下发递增，
+    /// settled 复核只认最新一次，旧复核（reconcile 后紧跟
+    /// setLiveStabilization 等）直接作废不重复发布/提示
+    var stabilizationApplyGeneration = 0
     static let hlgColorSpace = CGColorSpace(
         name: CGColorSpace.itur_2100_HLG) ?? FilmProcessor.sRGBSpace
     var queueVideoMode = false
@@ -1000,6 +1004,103 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    /// format 是否精确支持某防抖档（Enhanced 为 iOS 18+，
+    /// 部署目标 iOS 17 必须可用性判断；低版本恒不支持）
+    static func formatExactlySupportsStabilization(
+        _ format: AVCaptureDevice.Format,
+        _ mode: AVCaptureVideoStabilizationMode) -> Bool {
+        if #available(iOS 18.0, *) {
+            return format.isVideoStabilizationModeSupported(mode)
+        }
+        // iOS 17 无 Enhanced 档：其余档直接查
+        return mode != .off
+            && format.isVideoStabilizationModeSupported(mode)
+    }
+
+    /// format 是否满足所需防抖档：所需 cinematicExtended 时
+    /// Enhanced 同属三级、亦算满足（下发时再按精确支持选档，
+    /// 见 downgradedStabilizationMode）；off 恒满足。
+    static func formatSupportsRequiredStabilization(
+        _ format: AVCaptureDevice.Format,
+        _ required: AVCaptureVideoStabilizationMode) -> Bool {
+        if required == .off { return true }
+        if formatExactlySupportsStabilization(format, required) {
+            return true
+        }
+        if #available(iOS 18.0, *),
+           required == .cinematicExtended {
+            return format.isVideoStabilizationModeSupported(
+                .cinematicExtendedEnhanced)
+        }
+        return false
+    }
+
+    /// 按 activeFormat 支持矩阵把目标防抖档降到最高可支持档
+    /// （不高于所选）：三级 ext/Enhanced -> 二级 cinematic ->
+    /// 一级 standard，全不支持返回 off。官方口径下 format
+    /// 不支持的档 preferred 下发后 active 恒 off，与其假装
+    /// 下发强档，不如明示降到真能生效的档。
+    static func downgradedStabilizationMode(
+        desired: AVCaptureVideoStabilizationMode,
+        format: AVCaptureDevice.Format?)
+        -> AVCaptureVideoStabilizationMode {
+        guard desired != .off, let format else { return desired }
+        let desiredLevel = LiveStabilizationLevel(mode: desired)
+            .rawValue
+        // 由高到低逐档精确查支持，首个命中即目标档
+        if desiredLevel >= LiveStabilizationLevel.level3.rawValue {
+            if formatExactlySupportsStabilization(
+                format, .cinematicExtended) {
+                return .cinematicExtended
+            }
+            if #available(iOS 18.0, *),
+               format.isVideoStabilizationModeSupported(
+                   .cinematicExtendedEnhanced) {
+                return .cinematicExtendedEnhanced
+            }
+        }
+        if desiredLevel >= LiveStabilizationLevel.level2.rawValue,
+           formatExactlySupportsStabilization(format, .cinematic) {
+            return .cinematic
+        }
+        if desiredLevel >= LiveStabilizationLevel.level1.rawValue,
+           formatExactlySupportsStabilization(format, .standard) {
+            return .standard
+        }
+        return .off
+    }
+
+    /// format 防抖支持矩阵日志串：standard/cinematic/extended
+    /// (+Enhanced，iOS 17 记 na)，判定日志统一口径
+    static func stabilizationMatrixDescription(
+        _ format: AVCaptureDevice.Format) -> String {
+        let std = format.isVideoStabilizationModeSupported(.standard)
+        let cine = format.isVideoStabilizationModeSupported(.cinematic)
+        let ext = format.isVideoStabilizationModeSupported(
+            .cinematicExtended)
+        var enh = "na"
+        if #available(iOS 18.0, *) {
+            enh = "\(format.isVideoStabilizationModeSupported(.cinematicExtendedEnhanced))"
+        }
+        return "std=\(std) cine=\(cine) ext=\(ext) extEnh=\(enh)"
+    }
+
+    /// 选中 format 判定日志串：视频尺寸/fps 区间/最高画质
+    /// 标志/防抖支持矩阵，真机日志据此定位选错 format
+    static func formatJudgeDescription(
+        _ format: AVCaptureDevice.Format) -> String {
+        let video = CMVideoFormatDescriptionGetDimensions(
+            format.formatDescription)
+        let fps = format.videoSupportedFrameRateRanges.map {
+            String(format: "%.1f-%.1f", $0.minFrameRate,
+                   $0.maxFrameRate)
+        }.joined(separator: ",")
+        return "video=\(video.width)x\(video.height) fps=[\(fps)] "
+            + "highestPhoto=\(format.isHighestPhotoQualitySupported) "
+            + "highPhoto=\(format.isHighPhotoQualitySupported) "
+            + "stab[\(stabilizationMatrixDescription(format))]"
+    }
+
     /// 一个 (format, maxPhotoDimensions) 候选。Live 支持没有
     /// per-format 属性可查（isLivePhotoCaptureSupported 只在
     /// AVCapturePhotoOutput 上，反映当前会话最终配置），
@@ -1028,8 +1129,14 @@ final class CameraManager: NSObject, ObservableObject {
     /// 的 format 里，找 supportedMaxPhotoDimensions 与目标像素最接近
     /// 的组合，按评分升序。48MP 档对应 8064×6048，24MP 对应
     /// 5712×4284 一类，12MP 对应 4032×3024。
+    /// requiredStabilizationMode 非 nil/off（Live 且防抖开）时，
+    /// 支持该档的 format 排最前——旧排序只把强防抖作次级条件、
+    /// isHighestPhotoQualitySupported 优先，选中的 24MP format
+    /// 可能连所选 standard/cinematic 都不支持，preferred 下发后
+    /// active 恒 off（Fu 真机「24MP 仍实际关闭」根源之一）。
     static func formatCandidates(
-        device: AVCaptureDevice, resolution: PhotoResolution)
+        device: AVCaptureDevice, resolution: PhotoResolution,
+        requiredStabilizationMode: AVCaptureVideoStabilizationMode? = nil)
         -> [FormatCandidate] {
         let candidates = device.formats.filter { format in
             let video = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
@@ -1065,6 +1172,16 @@ final class CameraManager: NSObject, ObservableObject {
             }
         }
         scored.sort {
+            // 所需防抖档支持优先于一切画质标志：不支持所需档的
+            // format 再「最高画质」，防抖也恒实际关闭
+            if let required = requiredStabilizationMode,
+               required != .off {
+                let aOK = Self.formatSupportsRequiredStabilization(
+                    $0.format, required)
+                let bOK = Self.formatSupportsRequiredStabilization(
+                    $1.format, required)
+                if aOK != bOK { return aOK }
+            }
             // Live/ProRAW 只在 photo format 上可靠（WWDC21:
             // isHighestPhotoQualitySupported==true 即 photo format，
             // isHighPhotoQualitySupported 是 video format 的高画质档）。
@@ -1133,16 +1250,24 @@ final class CameraManager: NSObject, ObservableObject {
     @discardableResult
     static func applyFormat(to device: AVCaptureDevice,
                                     photoOutput: AVCapturePhotoOutput,
-                                    resolution: PhotoResolution)
+                                    resolution: PhotoResolution,
+                                    requiredStabilizationMode:
+                                        AVCaptureVideoStabilizationMode? = nil)
         -> CMVideoDimensions? {
-        let scored = formatCandidates(device: device,
-                                      resolution: resolution)
+        let scored = formatCandidates(
+            device: device, resolution: resolution,
+            requiredStabilizationMode: requiredStabilizationMode)
         guard let best = scored.first else { return nil }
         guard applyCandidate(best, to: device,
                              photoOutput: photoOutput) else {
             return nil
         }
-        BootLog.write("applyFormat colorSpace=\(device.activeColorSpace.rawValue) videoHDR=\(device.isVideoHDREnabled) maxPhoto=\(best.dim.width)x\(best.dim.height) device=\(device.deviceType.rawValue) tier=\(resolution.label)")
+        let requiredText = requiredStabilizationMode
+            .map { "\($0.rawValue)" } ?? "none"
+        let supportsRequired = requiredStabilizationMode.map {
+            Self.formatSupportsRequiredStabilization(best.format, $0)
+        } ?? true
+        BootLog.write("applyFormat chosen \(formatJudgeDescription(best.format)) requiredStab=\(requiredText) supportsRequired=\(supportsRequired) candidates=\(scored.count) colorSpace=\(device.activeColorSpace.rawValue) videoHDR=\(device.isVideoHDREnabled) maxPhoto=\(best.dim.width)x\(best.dim.height) device=\(device.deviceType.rawValue) tier=\(resolution.label)")
         return best.dim
     }
 
@@ -1191,10 +1316,17 @@ final class CameraManager: NSObject, ObservableObject {
         where fallback.rawValue < wanted.rawValue {
             tiers.append(fallback)
         }
+        // Live 且防抖非关时把所需档（4K60 封顶后的
+        // effectiveStabilization）传给选 format：支持该档的
+        // format 优先，不再选到防抖恒关的同像素 format
+        let requiredStab: AVCaptureVideoStabilizationMode? =
+            queueLiveMode && effectiveStabilization != .off
+            ? effectiveStabilization.mode : nil
         for tier in tiers {
             if let dim = Self.applyFormat(
                 to: device, photoOutput: photoOutput,
-                resolution: tier) {
+                resolution: tier,
+                requiredStabilizationMode: requiredStab) {
                 actualPhotoTier = tier
                 DispatchQueue.main.async {
                     if self.displayResolution != tier {
@@ -1202,7 +1334,7 @@ final class CameraManager: NSObject, ObservableObject {
                     }
                 }
                 publishFrameState()
-                BootLog.write("photoTier reason=\(reason) device=\(device.deviceType.rawValue) pos=\(device.position.rawValue) pref=\(queueResolution.label) cap=\(cap.label) actual=\(tier.label) dim=\(dim.width)x\(dim.height)")
+                BootLog.write("photoTier reason=\(reason) device=\(device.deviceType.rawValue) pos=\(device.position.rawValue) pref=\(queueResolution.label) cap=\(cap.label) actual=\(tier.label) dim=\(dim.width)x\(dim.height) liveMode=\(queueLiveMode) selectedStab=\(queueLiveStabilization.label) effectiveStab=\(effectiveStabilization.label) requiredStab=\(requiredStab.map { "\($0.rawValue)" } ?? "none") \(Self.formatJudgeDescription(device.activeFormat))")
                 return tier
             }
         }
@@ -1227,11 +1359,14 @@ final class CameraManager: NSObject, ObservableObject {
 
     // MARK: 照片最终配置（深度交付）
 
-    /// photoLive 连接当前 active 防抖（无连接/不支持恒 off，
-    /// 仅日志/信息展示；照片档防抖定版关闭）。
+    /// photoLive 连接当前 active 防抖（无连接恒 off，仅日志/
+    /// 信息展示；照片档防抖定版关闭）。只认连接 active 本身，
+    /// 不以 supported 标志预判——supported=false 时 active
+    /// 自然为 off，系统若已生效也如实报，不拿标志盖事实。
     var photoLiveActiveStabilizationMode: AVCaptureVideoStabilizationMode {
-        guard let conn = photoOutput.connection(with: .video),
-              conn.isVideoStabilizationSupported else { return .off }
+        guard session.outputs.contains(photoOutput),
+              let conn = photoOutput.connection(with: .video)
+        else { return .off }
         return conn.activeVideoStabilizationMode
     }
 
@@ -1296,7 +1431,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
         isReconciling = true
         defer { isReconciling = false }
-        BootLog.write("reconcile begin reason=\(reason) resolution=\(queueResolution.label) actualTier=\(actualPhotoTier.label) raw=\(queueRawEnabled) device=\(currentDevice.deviceType.rawValue)")
+        BootLog.write("reconcile begin reason=\(reason) resolution=\(queueResolution.label) actualTier=\(actualPhotoTier.label) raw=\(queueRawEnabled) device=\(currentDevice.deviceType.rawValue) liveMode=\(queueLiveMode) selectedStab=\(queueLiveStabilization.label) effectiveStab=\(effectiveStabilization.label) videoFormat=\(queueVideoFormat.label) liveEnabled=\(photoOutput.isLivePhotoCaptureEnabled) \(Self.formatJudgeDescription(currentDevice.activeFormat))")
         session.beginConfiguration()
         if session.sessionPreset != .photo {
             session.sessionPreset = .photo
@@ -1330,8 +1465,21 @@ final class CameraManager: NSObject, ObservableObject {
         // 拍照兜底不重配，卡 12MP 自愈不了。
         let cap = effectiveTierCap(for: currentDevice)
         let wantedTier = min(queueResolution.rawValue, cap.rawValue)
+        // Live+防抖开但当前 activeFormat 不支持所需档：
+        // 即使像素档没变也强制重选 format（已在 24MP 时旧
+        // 逻辑不重选，防抖恒实际关闭）。重选时 applyPhotoTier
+        // 按所需档优先挑 format；全档无一支持时保留最优
+        // format，applyStabilization 再按矩阵降档/明示关闭。
+        let stabFormatMismatch = queueLiveMode
+            && effectiveStabilization != .off
+            && !Self.formatSupportsRequiredStabilization(
+                currentDevice.activeFormat,
+                effectiveStabilization.mode)
+        if stabFormatMismatch {
+            BootLog.write("reconcile stabFormatMismatch reason=\(reason) requiredStab=\(effectiveStabilization.mode.rawValue) effectiveStab=\(effectiveStabilization.label) tier=\(actualPhotoTier.label) \(Self.formatJudgeDescription(currentDevice.activeFormat)) -> force reselect format")
+        }
         if forceSearch || actualPhotoTier.rawValue != wantedTier
-            || photoTierDimMismatch {
+            || photoTierDimMismatch || stabFormatMismatch {
             applyPhotoTier(device: currentDevice,
                            reason: "reconcile:\(reason)")
         }
@@ -1358,6 +1506,16 @@ final class CameraManager: NSObject, ObservableObject {
             BootLog.write("systemLive probe supported=\(liveEnabled) enabled=\(photoOutput.isLivePhotoCaptureEnabled) quality=\(photoOutput.maxPhotoQualityPrioritization.rawValue) tier=\(actualPhotoTier.label) maxPhoto=\(photoOutput.maxPhotoDimensions.width)x\(photoOutput.maxPhotoDimensions.height) mic=\(audioInput != nil) device=\(currentDevice.deviceType.rawValue)")
         }
         session.commitConfiguration()
+        // commit 后 Live 已开启状态下再下发一次防抖：事务内
+        // quiet 下发发生在 isLivePhotoCaptureEnabled=true 之前，
+        // photoLive 连接当时 supported 可能为 false 而被系统
+        // 忽略、之后无人重申，active 恒 off。非 quiet 下发
+        // 同时记判定日志并排 settled 复核（notify=false，
+        // 提示由调用方 setLiveStabilization 等负责）。
+        if queueLiveMode {
+            applyStabilization(effectiveStabilization,
+                               notify: false)
+        }
         // format/配置定版可能把 videoZoomFactor 重置回 1：
         // 按当前显示倍率补下发，镜头档位与画面一致
         // （Live 切档后点 .5/2/5 没效果的修复之一）
@@ -1380,7 +1538,7 @@ final class CameraManager: NSObject, ObservableObject {
         publishPhotoFeatureState()
         applyExposureBiasToDevice()
         captureConfigVerified = true
-        BootLog.write("reconcile end reason=\(reason) liveMode=\(queueLiveMode) liveEnabled=\(liveEnabled) tier=\(actualPhotoTier.label) depth=\(photoOutput.isDepthDataDeliveryEnabled) matte=\(photoOutput.isPortraitEffectsMatteDeliveryEnabled) semantic=\(photoOutput.enabledSemanticSegmentationMatteTypes.count)")
+        BootLog.write("reconcile end reason=\(reason) liveMode=\(queueLiveMode) liveEnabled=\(liveEnabled) tier=\(actualPhotoTier.label) selectedStab=\(queueLiveStabilization.label) effectiveStab=\(effectiveStabilization.label) photoLiveActive=\(photoLiveActiveStabilizationMode.rawValue) \(Self.formatJudgeDescription(currentDevice.activeFormat)) depth=\(photoOutput.isDepthDataDeliveryEnabled) matte=\(photoOutput.isPortraitEffectsMatteDeliveryEnabled) semantic=\(photoOutput.enabledSemanticSegmentationMatteTypes.count)")
         return liveEnabled
     }
 
@@ -1509,11 +1667,14 @@ final class CameraManager: NSObject, ObservableObject {
             self.queueLiveStabilization = level
             guard self.isConfigured, self.queueLiveMode else { return }
             // 防抖改动可能翻转系统 Live 支持性：reconcile
-            // 内先定版防抖再重新探针开启，不假装仍支持
+            // 内先定版防抖再重新探针开启，不假装仍支持。
+            // forceSearch=true：已在 24MP 时也要按新所需档
+            // 重选 format，旧 false 时 format 不重选、选中
+            // format 不支持所选档则防抖恒实际关闭
             self.captureConfigVerified = false
             let liveOK = self.reconcilePhotoFeatures(
                 reason: "setLiveStabilization", notify: true,
-                forceSearch: false)
+                forceSearch: true)
             self.applyStabilization(self.effectiveStabilization,
                                     notify: true, confirm: true)
             if !liveOK {
@@ -1525,23 +1686,20 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     /// 由 Live 连接 active 防抖模式反查实际档并发布给顶栏图标。
-    /// 纯视频/照片模式恒 off；恒认 active，绝不拿偏好/preferred
-    /// 冒充。会话队列调用，返回实际档供 toast 核对。
+    /// 纯视频/照片模式恒 off；只认系统 Live 片段所在的
+    /// photoLive 连接 active，绝不拿偏好/preferred、也不回退
+    /// 预览连接 active 冒充成片防抖（旧回退会让图标显示有
+    /// 防抖而片段实际关闭）。supported 标志不预判：连接在
+    /// 会话内即读 active，真的不支持时 active 自然为 off。
+    /// 会话队列调用，返回实际档供 toast 核对。
     @discardableResult
     func publishActualStabilization() -> LiveStabilizationLevel {
         let actual: LiveStabilizationLevel
         if queueLiveMode,
-           let conn = photoOutput.connection(with: .video),
-           conn.isVideoStabilizationSupported {
-            // 实际档认系统 Live 片段所在的 photoOutput 连接，
-            // 不拿预览连接的 active 冒充成片防抖
+           session.outputs.contains(photoOutput),
+           let conn = photoOutput.connection(with: .video) {
             actual = LiveStabilizationLevel(
                 mode: conn.activeVideoStabilizationMode)
-        } else if queueLiveMode,
-                  let conn = videoOutput.connection(with: .video),
-                  conn.isVideoStabilizationSupported {
-            actual = LiveStabilizationLevel(
-                videoMode: conn.activeVideoStabilizationMode)
         } else {
             actual = .off
         }
@@ -1550,17 +1708,24 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     /// 把防抖应用到三条连接（会话队列调用）：
-    /// 只有 Live 相机给预览连接上所选等级；纯视频模式原生
+    /// 只有 Live 相机给连接上所选等级；纯视频模式原生
     /// 管线不要防抖、照片模式也不开，三条连接恒 off，
     /// 清掉切模式前可能残留的 preferred 档位。
+    /// 目标档先按 activeFormat 支持矩阵降到最高可支持档
+    /// （不高于所选）：format 不支持的档下发后 active 恒
+    /// off，降档后至少真生效一档，全不支持才实际关闭。
+    /// photoLive 连接即使 isVideoStabilizationSupported=false
+    /// 也下发 preferred：该标志在 Live 未开启/format 刚切换
+    /// 时可能为 false，旧逻辑据此跳过下发且无人重申，防抖
+    /// 恒实际关闭；下发后 supported 标志如实记日志判定。
+    /// 其余连接仍只在 supported 时下发。
     /// preferred 只在档位不同时才赋值，不打断已生效管线/
-    /// Live 预录；调用方须保证开 Live 前先调本函数设定
-    /// preferred（probe/reassert 已处理顺序）。
-    /// actualStabilization 立即按 active 发布，0.5 秒后系统
-    /// active 定版再复核发布一次（quiet=true 时跳过日志与
-    /// 复核，供搜索探针高频调用；最终状态由 reconcile 末尾
-    /// 非 quiet 调用发布）。notify=true 时 settled 后按
-    /// active 实际档 toast（confirm=true 时无降级也确认）。
+    /// Live 预录。actualStabilization 立即按 photoLive
+    /// active 发布，0.5 秒后系统 active 定版再复核发布
+    /// 一次（quiet=true 时跳过日志与复核，供事务内预下发；
+    /// 最终状态由 reconcile commit 后非 quiet 调用发布）。
+    /// notify=true 时 settled 后按 active 实际档 toast
+    /// （confirm=true 时无降级也确认）。
     /// 不改用户偏好档位，换镜头/格式后重新应用可能恢复。
     func applyStabilization(_ level: LiveStabilizationLevel,
                                     notify: Bool, confirm: Bool = false,
@@ -1585,55 +1750,97 @@ final class CameraManager: NSObject, ObservableObject {
             DispatchQueue.main.async { self.actualStabilization = .off }
             return
         }
-        for item in existing where item.conn.isVideoStabilizationSupported {
-            // Live 片段由 photoOutput 拍出：photoLive 连接必须
-            // 同样上防抖（强档映射），只给预览连接上档时
-            // 取景稳、成片片段仍抖（Fu 真机反馈防抖未生效）
-            let target: AVCaptureVideoStabilizationMode =
-                queueLiveMode
-                ? (item.name == "photoLive" ? level.mode
-                                            : level.videoMode)
-                : .off
-            if item.conn.preferredVideoStabilizationMode != target {
-                item.conn.preferredVideoStabilizationMode = target
+        let activeFormat = device?.activeFormat
+        // 降档后的真实目标档：三条连接同一 format、同一矩阵，
+        // 预览与 photoLive 片段口径一致，不出现取景稳片段抖
+        let desiredMode: AVCaptureVideoStabilizationMode =
+            queueLiveMode ? level.mode : .off
+        let targetMode = Self.downgradedStabilizationMode(
+            desired: desiredMode, format: activeFormat)
+        for item in existing {
+            let supported = item.conn.isVideoStabilizationSupported
+            // photoLive 即使 supported=false 也下发（见上）；
+            // preview/movie 不支持时跳过，不硬碰连接
+            guard item.name == "photoLive" || supported else {
+                continue
+            }
+            if item.conn.preferredVideoStabilizationMode != targetMode {
+                item.conn.preferredVideoStabilizationMode = targetMode
             }
         }
         if !quiet {
             publishActualStabilization()
+            let liveEnabled = session.outputs.contains(photoOutput)
+                && photoOutput.isLivePhotoCaptureEnabled
+            let formatText = activeFormat.map {
+                Self.formatJudgeDescription($0)
+            } ?? "format=nil"
             for item in existing {
-                BootLog.write("stabilization conn=\(item.name) supported=\(item.conn.isVideoStabilizationSupported) preferred=\(item.conn.preferredVideoStabilizationMode.rawValue) active=\(item.conn.activeVideoStabilizationMode.rawValue) selected=\(queueLiveStabilization.label) applied=\(level.label) videoMode=\(queueVideoMode) liveEnabled=\(queueLiveEnabled)")
+                BootLog.write("stabilization conn=\(item.name) supported=\(item.conn.isVideoStabilizationSupported) preferred=\(item.conn.preferredVideoStabilizationMode.rawValue) active=\(item.conn.activeVideoStabilizationMode.rawValue) target=\(targetMode.rawValue) desired=\(desiredMode.rawValue) selected=\(queueLiveStabilization.label) applied=\(level.label) liveMode=\(queueLiveMode) videoMode=\(queueVideoMode) liveEnabled=\(liveEnabled) tier=\(actualPhotoTier.label) videoFormat=\(queueVideoFormat.label) \(formatText)")
             }
         }
         guard !quiet else { return }
         // 等系统把 active 档位定下来再复核发布，避免图标停在
-        // 切换前的旧 active；期间切档/换模式/Live 开关变化
-        // 则以最新一次应用的复核为准，不发布旧结果
+        // 切换前的旧 active；期间又有新下发则旧复核作废，
+        // 只认最新一次（代次守卫），不发布旧结果/重复提示
+        stabilizationApplyGeneration += 1
+        let generation = stabilizationApplyGeneration
         let selectedSnapshot = queueLiveStabilization
-        let videoModeSnapshot = queueVideoMode
-        let liveSnapshot = queueLiveEnabled
         func settledCheck(attempt: Int) {
-            guard queueLiveStabilization == selectedSnapshot,
-                  queueVideoMode == videoModeSnapshot,
-                  queueLiveEnabled == liveSnapshot else { return }
+            guard generation == stabilizationApplyGeneration else {
+                return
+            }
             let actual = publishActualStabilization()
-            // active 定版可能慢于 0.5 秒：连接支持却读到 off
-            // 时重下发 preferred 并在 0.8 秒后复核一次，
-            // 仍 off 才判定未生效，避免误报实际关闭
+            // active 定版可能慢于 0.5 秒：目标档非 off 却读到
+            // off 时重下发 preferred（photoLive 即使
+            // supported=false 也下发，目标按当前 format 矩阵
+            // 降档、含 4K60 封顶后的 effective 档，不再拿
+            // 未封顶的 selected 直下）并在 0.8 秒后复核一次，
+            // 仍 off 才判定未生效，避免误报实际关闭。目标档
+            // 本就是 off（format 全不支持）时不重试，直接按
+            // 实际关闭明示镜头/像素档。
+            let retryTarget = Self.downgradedStabilizationMode(
+                desired: queueLiveMode
+                    ? effectiveStabilization.mode : .off,
+                format: device?.activeFormat)
             if attempt == 0, actual == .off,
                selectedSnapshot != .off, queueLiveMode,
-               let conn = photoOutput.connection(with: .video),
-               conn.isVideoStabilizationSupported {
-                conn.preferredVideoStabilizationMode =
-                    selectedSnapshot.mode
+               retryTarget != .off,
+               session.outputs.contains(photoOutput),
+               let conn = photoOutput.connection(with: .video) {
+                conn.preferredVideoStabilizationMode = retryTarget
+                BootLog.write("stabilization settled retry preferred=\(retryTarget.rawValue) supported=\(conn.isVideoStabilizationSupported) active=\(conn.activeVideoStabilizationMode.rawValue) selected=\(selectedSnapshot.label) effective=\(effectiveStabilization.label) liveEnabled=\(photoOutput.isLivePhotoCaptureEnabled) tier=\(actualPhotoTier.label)")
                 sessionQueue.asyncAfter(deadline: .now() + 0.8) {
                     settledCheck(attempt: 1)
                 }
                 return
             }
-            BootLog.write("stabilization settled attempt=\(attempt) previewActive=\(videoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) photoLiveActive=\(photoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1) actual=\(actual.label) selected=\(selectedSnapshot.label)")
+            let liveEnabled = session.outputs.contains(photoOutput)
+                && photoOutput.isLivePhotoCaptureEnabled
+            let formatText = device.map {
+                Self.formatJudgeDescription($0.activeFormat)
+            } ?? "format=nil"
+            // 复核时按当前会话输出重建连接清单，卸下的输出
+            // 不触碰（与下发时同一口径）
+            let currentNamed: [(name: String,
+                                conn: AVCaptureConnection?)] = [
+                ("preview", session.outputs.contains(videoOutput)
+                    ? videoOutput.connection(with: .video) : nil),
+                ("photoLive", session.outputs.contains(photoOutput)
+                    ? photoOutput.connection(with: .video) : nil),
+                ("movie", session.outputs.contains(movieOutput)
+                    ? movieOutput.connection(with: .video) : nil),
+            ]
+            let connText = currentNamed.compactMap { item in
+                item.conn.map {
+                    "\(item.name)[supported=\($0.isVideoStabilizationSupported) preferred=\($0.preferredVideoStabilizationMode.rawValue) active=\($0.activeVideoStabilizationMode.rawValue)]"
+                }
+            }.joined(separator: " ")
+            BootLog.write("stabilization settled attempt=\(attempt) previewActive=\(session.outputs.contains(videoOutput) ? videoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1 : -1) photoLiveActive=\(session.outputs.contains(photoOutput) ? photoOutput.connection(with: .video)?.activeVideoStabilizationMode.rawValue ?? -1 : -1) actual=\(actual.label) selected=\(selectedSnapshot.label) effective=\(effectiveStabilization.label) target=\(retryTarget.rawValue) liveMode=\(queueLiveMode) liveEnabled=\(liveEnabled) tier=\(actualPhotoTier.label) videoFormat=\(queueVideoFormat.label) \(connText) \(formatText)")
             guard notify else { return }
             let selected = selectedSnapshot
-            let capped4K60 = queueLiveMode
+            let liveModeSnapshot = queueLiveMode
+            let capped4K60 = liveModeSnapshot
                 && queueVideoFormat == .uhd60
                 && selected.rawValue > LiveStabilizationLevel.level2.rawValue
             let lensName: String
@@ -1645,7 +1852,7 @@ final class CameraManager: NSObject, ObservableObject {
             let tierLabel = actualPhotoTier.label
             // 偏好 48MP 但实况防抖实际切了 24MP：明示自动切档，
             // 不让用户以为还在 48MP 拍
-            let autoDowngraded48 = queueLiveMode
+            let autoDowngraded48 = liveModeSnapshot
                 && queueResolution == .mp48
                 && actualPhotoTier == .mp24
             DispatchQueue.main.async {
@@ -1653,14 +1860,17 @@ final class CameraManager: NSObject, ObservableObject {
                    actual.rawValue >= selected.rawValue {
                     self.onStabilizationMessage?(
                         "48MP 不支持实况防抖，已自动切 24MP · 防抖\(actual.label)")
-                } else if self.queueLiveMode, actual.rawValue < selected.rawValue {
+                } else if liveModeSnapshot,
+                          actual.rawValue < selected.rawValue {
+                    // 实际关闭优先于 4K60 封顶话术：全不支持时
+                    // 明示镜头/像素档，不拿封顶二级冒充生效
                     self.onStabilizationMessage?(
-                        capped4K60
-                        ? "4K60 防抖最高二级，已按\(actual.label)生效"
-                        : actual == .off
-                            ? "\(lensName) \(tierLabel) 格式不支持防抖（实际关闭）"
+                        actual == .off
+                        ? "\(lensName) \(tierLabel) 格式不支持防抖（实际关闭）"
+                        : capped4K60
+                            ? "4K60 防抖最高二级，已按\(actual.label)生效"
                             : "\(lensName) \(tierLabel) 防抖最高\(actual.label)，已按\(actual.label)生效")
-                } else if confirm, self.queueLiveMode {
+                } else if confirm, liveModeSnapshot {
                     self.onStabilizationMessage?(
                         level == .off ? "防抖已关闭" : "防抖\(actual.label)")
                 }
@@ -2213,6 +2423,14 @@ final class CameraManager: NSObject, ObservableObject {
                     self.applyPhotoTier(
                         device: device, reason: "setDisplayZoom")
                     self.session.commitConfiguration()
+                    // format 已重选：防抖目标档按新 format 矩阵
+                    // 重申，避免 preferred 停在旧 format 的
+                    // 降档值上（新 format 支持强档也不升级）
+                    if self.queueLiveMode {
+                        self.applyStabilization(
+                            self.effectiveStabilization,
+                            notify: false)
+                    }
                     self.updateMaxPhotoText()
                 }
             }

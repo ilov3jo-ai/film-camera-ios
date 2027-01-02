@@ -734,11 +734,13 @@ struct AlbumView: View {
     @State private var isImporting = false
     @State private var exportDone = 0
     @State private var exportTotal = 0
-    /// 网格滚动偏移（顶端约 0，下滑内容时为负）与下拉返回跟随量：
-    /// 只在网格位于顶部时下拉才触发返回，网格内正常滚动不误触
-    /// 滚动偏移存引用盒子：@State 每帧变化会让整个相册页
-    /// 每帧重绘 = 滚动卡顿不跟手；盒子赋值不触发 SwiftUI 刷新，
-    /// 下拉手势起手时读当前值即可。
+    /// 网格滚动偏移（顶端约 0，下滑内容时为负）：只供快速
+    /// 滚动检测与拖选自动滚动定位。下拉返回不再依赖这个
+    /// Preference 偏移（真机上它在 overscroll 时不越过阈值，
+    /// 见 AlbumPullProbe），改由 UIKit 桥接直读 UIScrollView
+    /// 的 contentOffset 判定。滚动偏移存引用盒子：@State
+    /// 每帧变化会让整个相册页每帧重绘 = 滚动卡顿不跟手；
+    /// 盒子赋值不触发 SwiftUI 刷新，用时读当前值即可。
     @State private var scrollBox = AlbumScrollBox()
     /// 长按滑动拖选：格子 frame 表 + 锚点/模式/拖选前选中集
     /// 格子 frame 表存引用盒子：滚动每帧 preference 更新，
@@ -794,16 +796,28 @@ struct AlbumView: View {
             .offset(y: albumPullOffset * 0.4)
         }
         // 根视图不挂任何拖动手势、不套玻璃容器：下拉返回
-        // 改由滚动偏移（overscroll）判定，见 content 的
-        // onPreferenceChange。旧版根 simultaneous DragGesture
-        // 与 ScrollView 的 pan 抢触摸，是不能滚动的拦截层
+        // 由 AlbumPullProbe 只读观察 UIScrollView 的
+        // contentOffset + pan 状态判定（不拦截触摸、不改
+        // ScrollView 任何属性），见 content 的 overlay。
+        // 旧版根 simultaneous DragGesture 与 ScrollView 的
+        // pan 抢触摸，是不能滚动的拦截层
         .appAppearance()
         .buttonStyle(TapPressButtonStyle())
         // 多选模式/选中数切换平滑过渡，不生硬跳变
         .animation(.tapSelect, value: isSelecting)
         .animation(.tapSelect, value: selectedPaths.count)
         .task { await load() }
-        .onDisappear { dragSelecting = false }
+        .onAppear {
+            // 每次打开相册下拉判定从零开始：旧版
+            // pullDismissFired 触发后从不复位，@State 盒子
+            // 若跨次打开存活，后续下拉永远不再触发
+            scrollBox.pullDismissFired = false
+            if albumPullOffset != 0 { albumPullOffset = 0 }
+        }
+        .onDisappear {
+            dragSelecting = false
+            if albumPullOffset != 0 { albumPullOffset = 0 }
+        }
         .fullScreenCover(item: $editingCapture) { capture in
             EditView(capture: capture, cubeCache: cubeCache, stock: stock, adj: adj)
         }
@@ -1181,9 +1195,18 @@ struct AlbumView: View {
             }
             .coordinateSpace(name: "albumScroll")
             .onPreferenceChange(AlbumScrollOffsetKey.self) { value in
-                // 滚动速度打点（只写引用盒子、不触发刷新）：
-                // 甩动超过约 1000pt/s 视为快速滚动，经过的
-                // 格子与预取暂停解码，停稳后只解可见格
+                // 只做滚动速度打点（只写引用盒子、不触发
+                // 刷新）：甩动超过约 1000pt/s 视为快速
+                // 滚动，经过的格子与预取暂停解码，停稳后
+                // 只解可见格。下拉返回判定已迁到
+                // AlbumPullProbe 直读 UIScrollView，不再
+                // 依赖这里的偏移值：旧版靠网格 minY>56
+                // 触发，真机下拉关不掉且无日志可查——
+                // 命名坐标系挂在 ScrollView 上时内容 frame
+                // 在 overscroll 回弹区不保证越过阈值上报，
+                // pullDismissFired 又从不复位，两个失效
+                // 点叠加且不可观测。offsetY 仍供拖选近
+                // 边缘自动滚动定位（autoScrollIfNeeded）
                 let now = Date()
                 let dt = now.timeIntervalSince(scrollBox.lastTime)
                 if dt > 0.001, dt < 0.5,
@@ -1192,31 +1215,6 @@ struct AlbumView: View {
                 }
                 scrollBox.lastTime = now
                 scrollBox.offsetY = value
-                // 下拉返回（无手势版）：网格在顶部被下拉
-                // overscroll 时 minY 为正，跟随下移，拉过
-                // 56pt 即返回；正常滚动 minY<=0 不写状态。
-                // 阈值不能定 100：橡皮筋回弹有阻尼，手指
-                // 拉 200pt 内容也只 overscroll 约 60-80pt，
-                // 100pt 永远达不到（Fu 2027-01-01 真机
-                // 下拉关不掉相册）。多选/导出/拖选中禁用
-                guard !isSelecting, !isExportingBatch,
-                      !dragSelecting else {
-                    if albumPullOffset != 0 { albumPullOffset = 0 }
-                    return
-                }
-                if value > 0 {
-                    let pull = min(value, 120)
-                    if abs(albumPullOffset - pull) > 1 {
-                        albumPullOffset = pull
-                    }
-                    if value > 56, !scrollBox.pullDismissFired {
-                        scrollBox.pullDismissFired = true
-                        Haptics.impact(.medium)
-                        dismiss()
-                    }
-                } else if albumPullOffset != 0 {
-                    albumPullOffset = 0
-                }
             }
             .scrollDisabled(dragSelecting)
             // 顶部下拉 overscroll 必须能回弹，下拉返回靠它判定
@@ -1225,6 +1223,27 @@ struct AlbumView: View {
             // 内容再多也在此区域内滚动
             .frame(width: gridGeo.size.width,
                    height: gridGeo.size.height)
+            // 下拉返回探针：透明、零命中，只读观察真正的
+            // UIScrollView（KVO contentOffset + pan 状态），
+            // 不挂手势、不改 ScrollView 属性，普通模式
+            // 滚动路径与之前完全一致。多选/导出/拖选中
+            // isEnabled=false，探针不跟随、不触发
+            .overlay {
+                AlbumPullProbe(
+                    isEnabled: !isSelecting && !isExportingBatch
+                        && !dragSelecting,
+                    onPullChange: { overscroll in
+                        handleAlbumPullChange(overscroll)
+                    },
+                    onPullRelease: { overscroll in
+                        handleAlbumPullRelease(overscroll)
+                    })
+                    // 探针铺满视口：定位 UIScrollView 时
+                    // 靠与探针区域的重叠面积选候选
+                    .frame(maxWidth: .infinity,
+                           maxHeight: .infinity)
+                    .allowsHitTesting(false)
+            }
             }
             // 网格下方空白区也属 ScrollView 区域，下拉手势可达；
             // 背景跟随外观（续批四十：写死黑色时浅色模式
@@ -1239,6 +1258,62 @@ struct AlbumView: View {
             }
         }
     }
+    /// 下拉跟随 + 拉过阈值即返回（AlbumPullProbe 回调，
+    /// overscroll = -(contentOffset.y + adjustedContentInset.top)，
+    /// 顶部静止为 0、下拉回弹区为正）。返回本次是否已
+    /// 触发 dismiss，供探针写会话日志。overscroll 回到
+    /// <=0 时复位 pullDismissFired，下一次下拉可再触发
+    /// （旧版从不复位是真机失效点之一）。多选/导出/
+    /// 拖选中禁用（探针 isEnabled 已挡一层，这里再挡
+    /// 状态切换竞态）
+    private func handleAlbumPullChange(_ overscroll: CGFloat) -> Bool {
+        guard !isSelecting, !isExportingBatch, !dragSelecting else {
+            if albumPullOffset != 0 { albumPullOffset = 0 }
+            return false
+        }
+        if overscroll <= 0 {
+            scrollBox.pullDismissFired = false
+            if albumPullOffset != 0 { albumPullOffset = 0 }
+            return false
+        }
+        let pull = min(overscroll, 120)
+        if abs(albumPullOffset - pull) > 1 {
+            albumPullOffset = pull
+        }
+        if overscroll > 56, !scrollBox.pullDismissFired {
+            scrollBox.pullDismissFired = true
+            Haptics.impact(.medium)
+            dismiss()
+            return true
+        }
+        return scrollBox.pullDismissFired
+    }
+
+    /// 松手判定（下拉返回主路径）：pan 结束瞬间直读的
+    /// overscroll 超过 28 即返回——橡皮筋有阻尼，手指
+    /// 拉 100pt 内容也只 overscroll 约 30-50pt，只靠
+    /// 拉动中越过 56 太苛刻，松手判定才是确定性主路。
+    /// 未触发则跟随量动画回零。返回是否已触发 dismiss
+    private func handleAlbumPullRelease(_ overscroll: CGFloat) -> Bool {
+        guard !isSelecting, !isExportingBatch, !dragSelecting else {
+            if albumPullOffset != 0 { albumPullOffset = 0 }
+            return false
+        }
+        if overscroll > 28, !scrollBox.pullDismissFired {
+            scrollBox.pullDismissFired = true
+            Haptics.impact(.medium)
+            dismiss()
+            return true
+        }
+        if scrollBox.pullDismissFired { return true }
+        if albumPullOffset != 0 {
+            withAnimation(.easeOut(duration: 0.25)) {
+                albumPullOffset = 0
+            }
+        }
+        return false
+    }
+
     /// 滑动拖选（系统相册式）：只在多选模式挂载（普通
     /// 模式网格零自定义手势，滚动不被任何一层拦截——
     /// Fu 2027-01-01 真机两批仍不能滚，拦截层就是根
@@ -1644,7 +1719,9 @@ private final class AlbumScrollBox {
     var offsetY: CGFloat = 0
     /// 上次偏移上报时刻（算滚动速度用）
     var lastTime = Date.distantPast
-    /// 下拉返回已触发（防 overscroll 连续上报重复 dismiss）
+    /// 下拉返回已触发（防 overscroll 连续上报重复
+    /// dismiss）；overscroll 回到 <=0 或相册重开时复位，
+    /// 绝不跨次下拉锁死（旧版从不复位，真机失效点）
     var pullDismissFired = false
 }
 
@@ -1660,11 +1737,380 @@ private final class AlbumCellFrameBox {
     var lastDragIndex: Int?
 }
 
-/// 相册网格滚动偏移上报（下拉返回判断是否位于顶部）
+/// 相册网格滚动偏移上报（只供快速滚动检测与拖选
+/// 自动滚动定位；下拉返回已改 AlbumPullProbe 直读
+/// UIScrollView，不再依赖此偏移）
 private struct AlbumScrollOffsetKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = nextValue()
+    }
+}
+
+/// 下拉返回探针（UIKit 桥接，确定性判定）：透明零命中
+/// 视图挂在 ScrollView 的 overlay 上，找到真正的
+/// UIScrollView 后只读观察——KVO contentOffset +
+/// panGestureRecognizer 状态，不挂手势、不改 ScrollView
+/// 任何属性、不做 delegate，普通模式滚动路径零影响。
+/// overscroll = -(contentOffset.y + adjustedContentInset.top)：
+/// 顶部静止为 0，下拉回弹区为正，正常下滚为负。
+/// 判定：拉动中 overscroll>56 即触发（onPullChange），
+/// 松手瞬间 overscroll>28 即触发（onPullRelease，主
+/// 路径）；overscroll 回到 <=0 复位。每次下拉会话
+/// （overscroll>0 的连续一段）结束写一行 BootLog：
+/// albumPull maxOverscroll=<pt> fired=<bool> reason=<...>
+/// 找不到 UIScrollView 同样写 BootLog，不再静默失效。
+/// 多选/导出/拖选中 isEnabled=false：不跟随、不触发、
+/// 不记会话（进行中的会话以 reason=disabled 收尾）
+private struct AlbumPullProbe: UIViewRepresentable {
+    var isEnabled: Bool
+    /// 拉动中 overscroll 上报（<=0 为回到顶部复位信号），
+    /// 返回是否已触发 dismiss
+    var onPullChange: (CGFloat) -> Bool
+    /// 松手瞬间 overscroll 上报，返回是否已触发 dismiss
+    var onPullRelease: (CGFloat) -> Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isEnabled: isEnabled,
+                    onPullChange: onPullChange,
+                    onPullRelease: onPullRelease)
+    }
+
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.coordinator = context.coordinator
+        context.coordinator.probe = view
+        // 首帧层级可能还没挂到 window，下一轮再找一次
+        DispatchQueue.main.async { [weak coordinator = context.coordinator] in
+            coordinator?.probeMoved()
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        uiView.coordinator = context.coordinator
+        context.coordinator.probe = uiView
+        context.coordinator.update(isEnabled: isEnabled,
+                                   onPullChange: onPullChange,
+                                   onPullRelease: onPullRelease)
+        context.coordinator.probeMoved()
+    }
+
+    static func dismantleUIView(_ uiView: ProbeView,
+                                coordinator: Coordinator) {
+        coordinator.teardown()
+        uiView.coordinator = nil
+    }
+
+    /// 探针视图：透明、零命中；进 window / 布局变化时
+    /// 通知 coordinator 尝试定位 UIScrollView
+    final class ProbeView: UIView {
+        weak var coordinator: Coordinator?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            isUserInteractionEnabled = false
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+            backgroundColor = .clear
+            isUserInteractionEnabled = false
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            coordinator?.probeMoved()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            coordinator?.probeMoved()
+        }
+    }
+
+    /// 全部回调都在主线程（KVO contentOffset 与 pan
+    /// target 均由 UIKit 在主线程投递）
+    final class Coordinator: NSObject {
+        private var isEnabled: Bool
+        private var onPullChange: (CGFloat) -> Bool
+        private var onPullRelease: (CGFloat) -> Bool
+
+        weak var probe: ProbeView?
+        private weak var scrollView: UIScrollView?
+        private var offsetObservation: NSKeyValueObservation?
+        private var notFoundLogged = false
+        private var notFoundCheckScheduled = false
+
+        /// 下拉会话状态：overscroll>0 的连续一段为一次
+        /// 会话，结束时写一行 BootLog（见 endSession）
+        private var sessionActive = false
+        private var sessionMaxOverscroll: CGFloat = 0
+        private var sessionFired = false
+        /// 会话已收尾（触发/松手）但 overscroll 还没回
+        /// 到 <=0：回弹过程的 KVO 不再开启新会话，
+        /// overscroll<=0 或下一次 pan began 时解除
+        private var suppressUntilReset = false
+        private var lastOverscroll: CGFloat = 0
+
+        init(isEnabled: Bool,
+             onPullChange: @escaping (CGFloat) -> Bool,
+             onPullRelease: @escaping (CGFloat) -> Bool) {
+            self.isEnabled = isEnabled
+            self.onPullChange = onPullChange
+            self.onPullRelease = onPullRelease
+            super.init()
+        }
+
+        func update(isEnabled: Bool,
+                    onPullChange: @escaping (CGFloat) -> Bool,
+                    onPullRelease: @escaping (CGFloat) -> Bool) {
+            self.onPullChange = onPullChange
+            self.onPullRelease = onPullRelease
+            guard isEnabled != self.isEnabled else { return }
+            self.isEnabled = isEnabled
+            if !isEnabled, sessionActive {
+                // 多选/导出/拖选在下拉中途开启：会话收尾
+                // 不触发，跟随量复位。updateUIView 在视图
+                // 更新期调用，状态写入延后一轮避免警告
+                endSession(reason: "disabled")
+                suppressUntilReset = true
+                DispatchQueue.main.async { [weak self] in
+                    _ = self?.onPullChange(0)
+                }
+            }
+        }
+
+        func teardown() {
+            if sessionActive { endSession(reason: "dismantle") }
+            detach()
+            probe = nil
+        }
+
+        // MARK: 定位 UIScrollView
+
+        func probeMoved() {
+            guard let probe, probe.window != nil else { return }
+            if let scrollView {
+                if scrollView.window != nil { return }
+                detach()
+            }
+            guard let found = findScrollView(from: probe) else {
+                scheduleNotFoundCheck()
+                return
+            }
+            attach(to: found)
+        }
+
+        /// 先查祖先链（探针若在 ScrollView 内容内，祖先
+        /// 即是它）；否则逐层向上在祖先子树里找与探针
+        /// 区域重叠的 UIScrollView，最近一层优先——
+        /// 探针 overlay 与 ScrollView 同属一个容器，
+        /// 第一层就能命中，不会误抓下层页面的滚动视图
+        private func findScrollView(from probe: UIView) -> UIScrollView? {
+            var node = probe.superview
+            while let current = node {
+                if let scrollView = current as? UIScrollView {
+                    return scrollView
+                }
+                node = current.superview
+            }
+            let probeFrame = probe.convert(probe.bounds, to: nil)
+            guard probeFrame.width > 0, probeFrame.height > 0 else {
+                return nil
+            }
+            var ancestor = probe.superview
+            while let container = ancestor {
+                var best: UIScrollView?
+                var bestOverlap: CGFloat = 0
+                var queue = container.subviews
+                var index = 0
+                var visited = 0
+                while index < queue.count, visited < 4000 {
+                    let view = queue[index]
+                    index += 1
+                    visited += 1
+                    if view === probe { continue }
+                    if let candidate = view as? UIScrollView {
+                        if candidate.isScrollEnabled,
+                           !candidate.isHidden,
+                           candidate.alpha > 0.01,
+                           candidate.bounds.width > 100,
+                           candidate.bounds.height > 100 {
+                            let frame = candidate.convert(
+                                candidate.bounds, to: nil)
+                            let overlap = frame.intersection(probeFrame)
+                            let area = overlap.isNull
+                                ? 0 : overlap.width * overlap.height
+                            if area > bestOverlap {
+                                bestOverlap = area
+                                best = candidate
+                            }
+                        }
+                        // 不深入已找到的滚动视图内部，
+                        // 避免误抓嵌套滚动视图、也省遍历
+                        continue
+                    }
+                    queue.append(contentsOf: view.subviews)
+                }
+                if let best { return best }
+                ancestor = container.superview
+            }
+            return nil
+        }
+
+        private func scheduleNotFoundCheck() {
+            guard !notFoundLogged, !notFoundCheckScheduled else {
+                return
+            }
+            notFoundCheckScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                [weak self] in
+                guard let self else { return }
+                self.notFoundCheckScheduled = false
+                guard self.scrollView == nil,
+                      let probe = self.probe,
+                      probe.window != nil else { return }
+                self.probeMoved()
+                if self.scrollView == nil, !self.notFoundLogged {
+                    self.notFoundLogged = true
+                    BootLog.write("albumPull scrollViewNotFound probeFrame=\(Int(probe.bounds.width))x\(Int(probe.bounds.height))")
+                }
+            }
+        }
+
+        private func attach(to found: UIScrollView) {
+            scrollView = found
+            offsetObservation = found.observe(
+                \.contentOffset, options: [.new]) { [weak self] scrollView, _ in
+                guard let self else { return }
+                self.handleOverscroll(
+                    Self.overscroll(of: scrollView),
+                    isDragging: scrollView.isDragging)
+            }
+            found.panGestureRecognizer.addTarget(
+                self, action: #selector(panChanged(_:)))
+            BootLog.write("albumPull scrollViewFound class=\(String(describing: type(of: found))) bounds=\(Int(found.bounds.width))x\(Int(found.bounds.height)) insetTop=\(Int(found.adjustedContentInset.top.rounded())) contentHeight=\(Int(found.contentSize.height.rounded()))")
+            handleOverscroll(Self.overscroll(of: found),
+                             isDragging: found.isDragging)
+        }
+
+        private func detach() {
+            offsetObservation?.invalidate()
+            offsetObservation = nil
+            if let scrollView {
+                scrollView.panGestureRecognizer.removeTarget(
+                    self, action: #selector(panChanged(_:)))
+            }
+            scrollView = nil
+        }
+
+        // MARK: overscroll 判定
+
+        private static func overscroll(of scrollView: UIScrollView) -> CGFloat {
+            -(scrollView.contentOffset.y
+              + scrollView.adjustedContentInset.top)
+        }
+
+        private func handleOverscroll(_ overscroll: CGFloat,
+                                      isDragging: Bool) {
+            if overscroll <= 0 {
+                if sessionActive {
+                    endSession(reason: "returnToTop")
+                }
+                suppressUntilReset = false
+                // 只在从回弹区回到顶部这一跳上报复位，
+                // 正常下滚的每帧 KVO 不进 SwiftUI
+                if lastOverscroll > 0 {
+                    _ = onPullChange(overscroll)
+                }
+                lastOverscroll = overscroll
+                return
+            }
+            lastOverscroll = overscroll
+            if suppressUntilReset { return }
+            if !isEnabled {
+                if sessionActive {
+                    endSession(reason: "disabled")
+                    suppressUntilReset = true
+                    _ = onPullChange(0)
+                }
+                return
+            }
+            if !sessionActive {
+                // 回弹/减速中的残余 overscroll 不是下拉
+                // 会话；只有手指拖动中进入回弹区才开启
+                guard isDragging else { return }
+                sessionActive = true
+                sessionMaxOverscroll = overscroll
+                sessionFired = false
+            } else {
+                sessionMaxOverscroll = max(sessionMaxOverscroll,
+                                           overscroll)
+            }
+            if onPullChange(overscroll) {
+                sessionFired = true
+                endSession(reason: "dragThreshold")
+                suppressUntilReset = true
+            }
+        }
+
+        @objc private func panChanged(
+            _ recognizer: UIPanGestureRecognizer) {
+            guard let scrollView else { return }
+            let overscroll = Self.overscroll(of: scrollView)
+            switch recognizer.state {
+            case .began:
+                // 新一次触摸：解除上一会话的抑制；已在
+                // 顶部则顺手复位触发标志，确定性清零
+                suppressUntilReset = false
+                if overscroll <= 0 {
+                    _ = onPullChange(overscroll)
+                }
+            case .ended, .cancelled, .failed:
+                handleRelease(overscroll: overscroll)
+            default:
+                break
+            }
+        }
+
+        /// 松手判定（主路径）：pan 结束瞬间直读
+        /// overscroll 交 SwiftUI 按 >28 判定，不依赖
+        /// KVO 是否恰好在松手帧上报过
+        private func handleRelease(overscroll: CGFloat) {
+            if sessionActive {
+                sessionMaxOverscroll = max(sessionMaxOverscroll,
+                                           overscroll)
+                if isEnabled, overscroll > 0 {
+                    if onPullRelease(overscroll) {
+                        sessionFired = true
+                    }
+                } else {
+                    _ = onPullChange(0)
+                }
+                endSession(reason: "release")
+                suppressUntilReset = overscroll > 0
+                lastOverscroll = overscroll
+            } else if !suppressUntilReset, isEnabled, overscroll > 0 {
+                // KVO 没开启过会话（探针中途挂载等）：
+                // 松手 overscroll 本身即证据，补记一次
+                sessionActive = true
+                sessionMaxOverscroll = overscroll
+                sessionFired = onPullRelease(overscroll)
+                endSession(reason: "release")
+                suppressUntilReset = true
+                lastOverscroll = overscroll
+            }
+        }
+
+        private func endSession(reason: String) {
+            guard sessionActive else { return }
+            BootLog.write("albumPull maxOverscroll=\(Int(sessionMaxOverscroll.rounded())) fired=\(sessionFired) reason=\(reason)")
+            sessionActive = false
+            sessionMaxOverscroll = 0
+            sessionFired = false
+        }
     }
 }
 

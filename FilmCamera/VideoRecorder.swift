@@ -79,7 +79,14 @@ extension CameraManager {
         isLiveMode = live
         if !video && !live && torchOn { setTorch(false) }
         BootLog.write("setPipelineMode video=\(video) live=\(live)")
-        let format = live ? VideoFormatOption.uhd30 : videoFormat
+        // 所选格式如实带入 queueVideoFormat：旧版进 Live
+        // 硬编码 uhd30 覆盖用户选择，4K60 防抖封顶二级
+        // 因此永不触发。注意 Live 片段是系统 Live 默认
+        // 格式、不可调，所选格式在 Live 下只决定防抖封顶
+        // 口径（4K60 封顶二级），不冒充改变片段格式；
+        // video=false 时不走 applyVideoFormat，不碰
+        // device format（照片/Live format 由 applyPhotoTier 管）
+        let format = videoFormat
         sessionQueue.async {
             self.queueVideoMode = video
             self.queueLiveMode = live
@@ -381,7 +388,34 @@ extension CameraManager {
     func setVideoFormat(_ option: VideoFormatOption) {
         guard option != videoFormat else { return }
         videoFormat = option
-        BootLog.write("setVideoFormat \(option.label)")
+        BootLog.write("setVideoFormat \(option.label) liveMode=\(isLiveMode) videoMode=\(isVideoMode)")
+        if isLiveMode {
+            // Live 下选格式：片段是系统 Live 默认格式、不可
+            // 调，绝不冒充改片段格式；但 queueVideoFormat
+            // 必须真实更新并重申防抖，否则 4K60 封顶二级
+            // 只是摆设（旧版 guard isVideoMode 直接返回，
+            // Live 下选档什么都不更新）。reconcile 按新
+            // 所需档（封顶后 effective）核对 activeFormat，
+            // 不支持所需档时强制重选 format，commit 后
+            // Live 已开启状态下重申防抖；随后 notify 下发
+            // 一次，settled 按 photoLive active 明示实际档。
+            sessionQueue.async {
+                self.queueVideoFormat = option
+                self.publishFrameState()
+                self.captureConfigVerified = false
+                BootLog.write("setVideoFormat live queueVideoFormat=\(option.label) selectedStab=\(self.queueLiveStabilization.label) effectiveStab=\(self.effectiveStabilization.label) note=systemLiveClipFormatUnchanged")
+                if self.isConfigured {
+                    self.reconcilePhotoFeatures(
+                        reason: "setVideoFormatLive",
+                        notify: false, forceSearch: false)
+                    self.applyStabilization(
+                        self.effectiveStabilization,
+                        notify: true, confirm: true)
+                }
+            }
+            onVideoMessage?("已选 \(option.label)；实况片段为系统格式，所选格式仅决定防抖封顶")
+            return
+        }
         guard isVideoMode, !isRecording else {
             onVideoMessage?("视频格式 \(option.label)")
             return
