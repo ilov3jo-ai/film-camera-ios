@@ -805,7 +805,7 @@ final class CameraManager: NSObject, ObservableObject {
     func syncQueueCopies() {
         let res = resolution, raw = rawEnabled
         let mirror = mirrorFront, live = false
-        let liveStab = liveStabilization
+        let liveStab = LiveStabilizationLevel.off // 防抖已屏蔽
         let original = originalMode, sharpen = sharpeningEnabled
         let frontSim = frontLandscapeSim
         sessionQueue.async {
@@ -827,7 +827,8 @@ final class CameraManager: NSObject, ObservableObject {
     /// 这是偏好侧等级；实际生效看 actualStabilization
     /// （由连接 active 模式反查，不拿此值冒充）。
     var effectiveStabilization: LiveStabilizationLevel {
-        guard queueLiveMode else { return .off }
+        // 实况防抖已屏蔽，系统自动处理，恒 off
+        guard false, queueLiveMode else { return .off }
         if queueVideoFormat == .uhd60,
            queueLiveStabilization.rawValue > LiveStabilizationLevel.level2.rawValue {
             return .level2
@@ -1659,12 +1660,18 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Live 档防抖开关（默认关、手动开；纯视频无此逻辑）
+    /// 实况防抖已屏蔽：WWDC2017 起系统 Live 片段防抖由
+    /// 系统管线自动处理，AVCapturePhotoOutput 连接没有公开
+    /// 的手动档位接口（isVideoStabilizationSupported 要求
+    /// 输出支持防抖，photo 输出不暴露此能力；真机多轮验证
+    /// preferred 下发后 active 恒 off）。任何档位一律强制
+    /// off，不再让用户选了没生效；预览连接也不上防抖，
+    /// 取景与片段口径一致。
     func setLiveStabilization(_ level: LiveStabilizationLevel) {
-        liveStabilization = level
-        BootLog.write("setLiveStabilization \(level.label)")
+        liveStabilization = .off
+        BootLog.write("setLiveStabilization shielded requested=\(level.label) forced=off")
         sessionQueue.async {
-            self.queueLiveStabilization = level
+            self.queueLiveStabilization = .off
             guard self.isConfigured, self.queueLiveMode else { return }
             // 防抖改动可能翻转系统 Live 支持性：reconcile
             // 内先定版防抖再重新探针开启，不假装仍支持。

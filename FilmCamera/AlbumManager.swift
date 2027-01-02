@@ -752,6 +752,9 @@ struct AlbumView: View {
     @State private var dragSelectMode = true
     @State private var dragBaseSelection: Set<String> = []
     @State private var albumPullOffset: CGFloat = 0
+    /// 下拉关闭已触发：冻结跟随量、忽略探针后续回调，
+    /// 防 dismiss 动画期间 offset 被回弹/复位改写跳帧闪烁
+    @State private var albumDismissing = false
     @State private var suppressTapUntil = Date.distantPast
 
     /// 网格列数随宽度（横屏相册）：竖屏 3 列、横屏
@@ -794,6 +797,9 @@ struct AlbumView: View {
             }
             .padding(.top, 10).padding(.bottom, 12)
             .offset(y: albumPullOffset * 0.4)
+            // 跟随量逐帧直达，不吃页面其它隐式动画，
+            // 防下拉跟随被动画插值拖尾/跳帧
+            .animation(nil, value: albumPullOffset)
         }
         // 根视图不挂任何拖动手势、不套玻璃容器：下拉返回
         // 由 AlbumPullProbe 只读观察 UIScrollView 的
@@ -812,11 +818,14 @@ struct AlbumView: View {
             // pullDismissFired 触发后从不复位，@State 盒子
             // 若跨次打开存活，后续下拉永远不再触发
             scrollBox.pullDismissFired = false
+            albumDismissing = false
             if albumPullOffset != 0 { albumPullOffset = 0 }
         }
         .onDisappear {
             dragSelecting = false
-            if albumPullOffset != 0 { albumPullOffset = 0 }
+            // 不复位 albumPullOffset：dismiss 动画进行中
+            // 复位会让整页瞬间弹回顶部再消失 = 闪烁；
+            // 下次 onAppear 再复位
         }
         .fullScreenCover(item: $editingCapture) { capture in
             EditView(capture: capture, cubeCache: cubeCache, stock: stock, adj: adj)
@@ -1266,7 +1275,19 @@ struct AlbumView: View {
     /// （旧版从不复位是真机失效点之一）。多选/导出/
     /// 拖选中禁用（探针 isEnabled 已挡一层，这里再挡
     /// 状态切换竞态）
+    /// 下拉关闭统一入口：先冻结跟随量并置 albumDismissing
+    /// 挡住探针后续回调，再 dismiss。旧版 dismiss 后
+    /// overscroll 回弹与 onDisappear 复位继续改 offset，
+    /// 整页在消失动画中弹回/跳帧，Fu 真机见闪烁
+    private func beginPullDismiss() {
+        scrollBox.pullDismissFired = true
+        albumDismissing = true
+        Haptics.impact(.medium)
+        dismiss()
+    }
+
     private func handleAlbumPullChange(_ overscroll: CGFloat) -> Bool {
+        if albumDismissing { return true }
         guard !isSelecting, !isExportingBatch, !dragSelecting else {
             if albumPullOffset != 0 { albumPullOffset = 0 }
             return false
@@ -1281,9 +1302,7 @@ struct AlbumView: View {
             albumPullOffset = pull
         }
         if overscroll > 56, !scrollBox.pullDismissFired {
-            scrollBox.pullDismissFired = true
-            Haptics.impact(.medium)
-            dismiss()
+            beginPullDismiss()
             return true
         }
         return scrollBox.pullDismissFired
@@ -1295,14 +1314,13 @@ struct AlbumView: View {
     /// 拉动中越过 56 太苛刻，松手判定才是确定性主路。
     /// 未触发则跟随量动画回零。返回是否已触发 dismiss
     private func handleAlbumPullRelease(_ overscroll: CGFloat) -> Bool {
+        if albumDismissing { return true }
         guard !isSelecting, !isExportingBatch, !dragSelecting else {
             if albumPullOffset != 0 { albumPullOffset = 0 }
             return false
         }
         if overscroll > 28, !scrollBox.pullDismissFired {
-            scrollBox.pullDismissFired = true
-            Haptics.impact(.medium)
-            dismiss()
+            beginPullDismiss()
             return true
         }
         if scrollBox.pullDismissFired { return true }

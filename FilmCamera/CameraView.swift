@@ -13,7 +13,7 @@ import CoreLocation
 
 /// 拍摄页：按原生相机排布——顶栏小图标、全屏取景（网格/水平仪/变焦胶囊）、
 /// 曝光补偿 / 大快门 / 六点面板、相册缩略图 / 模式胶囊 / 翻转。
-/// Live 防抖在 Live 顶栏；纯视频顶栏只有常亮灯/格式/设置。
+/// 实况防抖已屏蔽（系统自动、无手动档位接口）；纯视频顶栏只有常亮灯/格式/设置。
 /// 所有面板/胶囊/弹窗统一液态玻璃，呼出走玻璃形变动画。
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
@@ -46,7 +46,7 @@ struct ContentView: View {
     @State private var panelCollapsedAt = Date.distantPast
     /// 顶栏二级菜单（一次只开一个，见 TopMenu）
     @State private var topMenu: TopMenu?
-    /// 拍摄模式（视频=原始录制；照片=胶片；Live=防抖滤镜相机）
+    /// 拍摄模式（视频=原始录制；照片=胶片；Live=系统实况）
     @State private var captureMode: CaptureMode = .photo
 
     /// 任一菜单/面板打开：底部主界面控件整体隐藏，防透底重合（Fu 反馈）
@@ -316,9 +316,10 @@ struct ContentView: View {
             .onChange(of: mirrorFront) { _, v in camera.setMirrorFront(v) }
             .onChange(of: shutterSound) { _, v in camera.shutterSound = v }
             .onChange(of: preferLiveStab) { _, v in
-                if let level = LiveStabilizationLevel(rawValue: v) {
-                    camera.setLiveStabilization(level)
-                }
+                // 实况防抖已屏蔽：系统自动处理、无手动档位
+                // 接口，旧偏好一律清零，不再下发无效档位
+                if v != 0 { preferLiveStab = 0 }
+                camera.setLiveStabilization(.off)
             }
             .onChange(of: preferHDR) { _, v in camera.hdrEnabled = v }
             .onChange(of: adj.originalMode) { _, v in
@@ -739,7 +740,8 @@ struct ContentView: View {
         camera.rawEnabled = preferRaw
         camera.resolution = PhotoResolution(rawValue: preferResolution) ?? .mp24
         camera.displayResolution = camera.resolution
-        camera.liveStabilization = LiveStabilizationLevel(rawValue: preferLiveStab) ?? .off
+        preferLiveStab = 0 // 实况防抖已屏蔽，旧偏好清零
+        camera.liveStabilization = .off
         camera.hdrEnabled = preferHDR
         camera.mirrorFront = mirrorFront
         camera.shutterSound = shutterSound
@@ -1341,14 +1343,10 @@ struct ContentView: View {
     /// 防抖菜单只属于 Live 相机；纯视频模式无防抖入口。
     private var stabilizationMenuCard: some View {
         menuCard(.stabilization, title: "防抖",
-                 note: "Live 防抖默认关闭，手动开启；48MP 不支持实况防抖，开防抖自动切 24MP，关防抖恢复") {
+                 note: "实况片段防抖由系统自动处理，没有手动档位，已屏蔽选择") {
             menuSegments {
-                ForEach(LiveStabilizationLevel.allCases) { level in
-                    segmentButton(level.label,
-                                  selected: camera.liveStabilization == level) {
-                        camera.setLiveStabilization(level)
-                        closeTopMenu()
-                    }
+                segmentButton("系统自动", selected: true) {
+                    closeTopMenu()
                 }
             }
         }
@@ -1477,7 +1475,7 @@ struct ContentView: View {
         menuCard(.videoFormat,
                  title: captureMode == .live ? "Live 格式" : "视频格式",
                  note: captureMode == .live
-                    ? "点按即拍 Live 动图；防抖在顶栏手动开"
+                    ? "点按即拍 Live 动图；片段防抖由系统自动处理"
                     : "原生相机录制，不套滤镜、不要防抖") {
             VStack(alignment: .leading, spacing: 10) {
                 menuSegments {
@@ -1522,8 +1520,7 @@ struct ContentView: View {
                 }
                 videoFormatTopButton
                     .transition(.opacity)
-                stabilizationTopButton
-                    .transition(.opacity)
+                // 实况防抖入口已屏蔽：系统自动、无手动档位
             } else if captureMode == .video {
                 // 视频顶栏：闪光灯常亮 + 视频格式；不显示拍照的 Live/画幅/HEIF/HDR
                 torchTopButton
